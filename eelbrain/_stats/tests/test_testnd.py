@@ -527,6 +527,8 @@ def test_tfce_e_h():
 
     # defaults match Smith & Nichols (2009)
     res_default = testnd.TTestOneSample('utsnd', data=dss, tfce=True, samples=0)
+    assert res_default.tfce_e == 0.5
+    assert res_default.tfce_h == 2.0
     assert res_default._cdist.tfce_e == 0.5
     assert res_default._cdist.tfce_h == 2.0
     assert repr(res_default) == "<TTestOneSample 'utsnd', samples=0, tfce=True>"
@@ -562,6 +564,11 @@ def test_tfce_e_h():
     old_res.__setstate__(state)
     assert old_res.tfce_e == 0.5
     assert old_res.tfce_h == 2.0
+
+    # non-positive exponents are rejected
+    for kwargs in [{'tfce_e': 0}, {'tfce_h': -1}]:
+        with pytest.raises(ValueError):
+            testnd.TTestOneSample('utsnd', data=dss, tfce=True, samples=0, **kwargs)
 
     # accepted (and forwarded) by other test classes
     testnd.ANOVA('utsnd', 'A*B', data=ds, tfce=True, tfce_e=0.4, tfce_h=1.5, samples=0)

@@ -107,7 +107,7 @@ class NDTest:
     def _attributes(self):
         return self._state_common + self._state_specific
 
-    def __init__(self, y, match, sub, samples, tfce, pmin, cdist, tstart, tstop, tfce_e=0.5, tfce_h=2.0):
+    def __init__(self, y, match, sub, samples, tfce, pmin, cdist, tstart, tstop, tfce_e, tfce_h):
         self.y = dataobj_repr(y)
         self.match = dataobj_repr(match, True)
         self.sub = sub
@@ -130,10 +130,8 @@ class NDTest:
             state['y'] = state.pop('Y')
         if 'X' in state:
             state['x'] = state.pop('X')
-        if 'tfce_e' not in state:
-            state['tfce_e'] = 0.5
-        if 'tfce_h' not in state:
-            state['tfce_h'] = 2.0
+        state.setdefault('tfce_e', 0.5)
+        state.setdefault('tfce_h', 2.0)
 
         for name in self._attributes:
             setattr(self, name, state.get(name))
@@ -2977,10 +2975,10 @@ class NDPermutationDistribution:
         Threshold-based clustering.
     tfce : bool | scalar
         Threshold-free cluster enhancement.
-    tfce_e : scalar
-        TFCE extent exponent (default 0.5, as in Smith & Nichols, 2009).
-    tfce_h : scalar
-        TFCE height exponent (default 2.0, as in Smith & Nichols, 2009).
+    tfce_e : scalar > 0
+        TFCE extent exponent.
+    tfce_h : scalar > 0
+        TFCE height exponent.
     tail : 1 | 0 | -1
         Which tail(s) of the distribution to consider. 0 is two-tailed,
         whereas 1 only considers positive values and -1 only considers
@@ -3031,6 +3029,8 @@ class NDPermutationDistribution:
             if tfce is not True:
                 tfce = abs(tfce)
             kind = 'tfce'
+            if tfce_e <= 0 or tfce_h <= 0:
+                raise ValueError(f"{tfce_e=}, {tfce_h=}: TFCE exponents need to be > 0")
         elif threshold:
             threshold = float(threshold)
             kind = 'cluster'
