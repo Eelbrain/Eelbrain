@@ -9,6 +9,7 @@ concrete artifacts from these configurations live in
 :mod:`._experiment.preprocessing.nodes`.
 """
 from __future__ import annotations
+from curses import raw
 import fnmatch
 import logging
 from pathlib import Path
@@ -1049,6 +1050,8 @@ class RawMaxwell(CachedRawPipe):
         logging.getLogger('mne').addFilter(mne_log)
         phase = 'detection'
         try:
+            origin = raw.info['dev_head_t']['trans'][:3, 3]  if raw.info['dev_head_t'] else 'auto'
+            shared_kwargs.update(origin=origin)
             # find bad channels
             detector_kwargs = {key: value for key, value in self.kwargs.items() if key in self._detector_only_kwargs}
             noisy_chs, flat_chs = mne.preprocessing.find_bad_channels_maxwell(raw, h_freq=self.h_freq, verbose='DEBUG', **shared_kwargs, **detector_kwargs)
