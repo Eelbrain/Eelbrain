@@ -43,15 +43,13 @@ jobs:
         init-shell: bash
         cache-environment: true
         post-cleanup: 'all'
-        # Speed up env creation by pinning a couple of packages
-        # Limit to NumPy 2.2.6 to avoid in1d -> isin removal not fixed in PySurfer
         create-args: |
-          python=${{ matrix.python }} vtk=9.4.2 mayavi=4.8.3=pyside6_* qt6-main=6.9.2 noqt5 pysurfer=0.11.2 numpy=2.2.6 -v
+          python=${{ matrix.python }} -v
     - name: Set up OpenGL and headless displays
       uses: pyvista/setup-headless-display-action@v5
       with:
-        qt: true
-        pyvista: false
+        qt: false
+        pyvista: true
         wm: false
     - name: Build eelbrain
       run: pip install --no-deps -e .

@@ -1,19 +1,19 @@
 # Author: Christian Brodbeck <christianbrodbeck@nyu.edu>
-"""PySurfer Brain subclass to embed in Eelbrain"""
+"""MNE-Python :class:`mne.viz.Brain` subclass to embed in Eelbrain"""
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from functools import cached_property, partial
+from contextlib import contextmanager
+from functools import cached_property
 import os
-import packaging.version
-import sys
 from tempfile import mkdtemp
 from time import time, sleep
 from typing import Any, Literal
-from warnings import warn
 
+import matplotlib
 from matplotlib.colors import ListedColormap, Colormap, to_rgb, to_rgba
 from matplotlib.image import imsave
+import mne
 from mne.io.constants import FIFF
 import numpy as np
 import scipy.ndimage
@@ -23,40 +23,11 @@ from .._exceptions import KeysMissing
 from .._stats.testnd import NDTest
 from .._text import ms
 from .._types import ColorArg, PathArg
-from .._utils import IS_OSX
 from ..fmtxt import Image
-from ..mne_fixes import reset_logger
-from ._base import CONFIG, TimeSlicer, AxisScale, do_autorun, find_fig_cmaps, find_fig_vlims, fix_vlim_for_cmap, use_inline_backend
+from ._base import TimeSlicer, AxisScale, find_fig_cmaps, find_fig_vlims, fix_vlim_for_cmap, use_inline_backend
 from ._color_luts import p_lut
 from ._colors import ColorBar, ColorList
 from ._styles import colors_for_oneway
-
-# Traits-GUI related imports
-# --------------------------
-# - Set ETS toolkit before importing traits-GUI
-# - Readthedocs does not support mayavi import, so we can't use surfer
-# - if this is the first surfer import, lower screen logging level
-first_import = 'surfer' not in sys.modules
-INLINE_DISPLAY = False
-try:
-    from traits.trait_base import ETSConfig
-    if use_inline_backend() or not CONFIG['eelbrain']:
-        ETSConfig.toolkit = 'qt'
-        INLINE_DISPLAY = True
-        from mayavi import mlab
-        mlab.options.offscreen = True
-    else:
-        ETSConfig.toolkit = 'wx'
-    import surfer
-except ImportError as exception:
-    from . import _mock_surfer as surfer
-    warn(f"Error importing PySurfer: {exception}")
-    SURFER_IMPORTED = False
-else:
-    SURFER_IMPORTED = True
-    if first_import:
-        reset_logger(surfer.utils.logger)
-del first_import
 
 
 HEMI_ID_TO_STR = {FIFF.FIFFV_MNE_SURF_LEFT_HEMI: 'lh',
@@ -65,6 +36,9 @@ OTHER_HEMI = {'lh': 'rh', 'rh': 'lh'}
 # default size
 BRAIN_H = 250
 BRAIN_W = 300
+# camera parallel scale (half of the view height in mm)
+PARALLEL_SCALE = {'inflated': 95}
+DEFAULT_PARALLEL_SCALE = 75
 
 
 def get_source_dim(ndvar):
@@ -79,11 +53,13 @@ def get_source_dim(ndvar):
         raise TypeError(f"{ndvar=}; needs to be NDVar or surface-based SourceSpace")
 
 
-class Brain(TimeSlicer, surfer.Brain):
-    """PySurfer :class:`surfer.Brain` subclass returned by :mod:`plot.brain` functions
+class Brain(TimeSlicer, mne.viz.Brain):
+    """:class:`mne.viz.Brain` subclass returned by :mod:`plot.brain` functions
 
-    PySurfer :class:`surfer.Brain` subclass adding Eelbrain GUI integration and
-    methods to visualize data in :class:`NDVar` format.
+    :class:`mne.viz.Brain` subclass adding Eelbrain time-axis integration and
+    methods to visualize data in :class:`NDVar` format. The brain is rendered
+    off-screen with PyVista; retrieve images with :meth:`.image`,
+    :meth:`.screenshot` or :meth:`.save_image`.
 
     Parameters
     ----------
@@ -104,21 +80,12 @@ class Brain(TimeSlicer, surfer.Brain):
                ``'classic'`` (default), ``'high_contrast'``,
                ``'low_contrast'``, or ``'bone'``.
             2. A color-like argument to render the cortex as a single
-               color, e.g. ``'red'`` or ``(0.1, 0.4, 1.)``. Setting
-               this to ``None`` is equivalent to ``(0.5, 0.5, 0.5)``.
-            3. The name of a colormap used to render binarized
-               curvature values, e.g., ``Grays``.
-            4. A list of colors used to render binarized curvature
-               values. Only the first and last colors are used. E.g.,
-               ['red', 'blue'] or [(1, 0, 0), (0, 0, 1)].
-            5. A container with four entries for colormap (string
-               specifiying the name of a colormap), vmin (float
-               specifying the minimum value for the colormap), vmax
-               (float specifying the maximum value for the colormap),
-               and reverse (bool specifying whether the colormap
-               should be reversed. E.g., ``('Greys', -1, 2, False)``.
-            6. A dict of keyword arguments that is passed on to the
-               call to surface.
+               color, e.g. ``'red'`` or ``(0.1, 0.4, 1.)``.
+            3. A list of two colors used to render binarized curvature
+               values, e.g. ``['red', 'blue']`` or ``[(1, 0, 0), (0, 0, 1)]``.
+            4. A dict with keys ``colormap``, ``vmin`` and ``vmax`` for
+               rendering curvature values with a colormap, e.g.,
+               ``{'colormap': 'Greys', 'vmin': -1, 'vmax': 2}``.
     alpha
         Alpha level to control opacity of the cortical surface
         (``0 <= alpha <= 1``).
@@ -134,11 +101,10 @@ class Brain(TimeSlicer, surfer.Brain):
         If True, aligs origin with medial wall. Useful for viewing inflated
         surface where hemispheres typically overlap (Default: True)
     show_toolbar
-        If True, toolbars will be shown for each view.
+        Ignored (kept for backwards compatibility).
     offscreen
-        If True, rendering will be done offscreen (not shown). Useful
-        mostly for generating images or screenshots, but can be buggy.
-        Use at your own risk.
+        Ignored (kept for backwards compatibility; rendering is always
+        off-screen).
     interaction
         Can be "trackball" (default) or "terrain", i.e. a turntable-style
         camera.
@@ -150,19 +116,17 @@ class Brain(TimeSlicer, surfer.Brain):
         Window title (alternative to ``title`` for consistency with other
         Eelbrain figures).
     pos
-        Position of the new window on the screen.
+        Position of the new window on the screen (currently ignored).
     show
-        Currently meaningless due to limitation in VTK that does not allow
-        hidden plots.
+        Currently ignored.
     run
-        Run the Eelbrain GUI app (default is True for interactive plotting and
-        False in scripts).
+        Currently ignored.
 
     Notes
     -----
     The documentation lists only the methods that Eelbrain adds to or overrides
-    from the PySurfer :class:`~surfer.Brain` super-class. For complete PySurfer
-    functionality see te PySurfer documentation.
+    from the :class:`mne.viz.Brain` super-class. For complete functionality see
+    the MNE-Python documentation.
 
     Initializing a :class:`Brain` object is expensive. When plotting multiple
     overlays on the same brain, it is more economical to initialize only one
@@ -209,17 +173,18 @@ class Brain(TimeSlicer, surfer.Brain):
             show: bool = True,
             run: bool = None,
     ):
-        if not SURFER_IMPORTED:
-            raise RuntimeError("PySurfer import failed. You should have seen a warning 'Error importing PySurfer' earlier.")
-
-        from ._wx_brain import BrainFrame
-
         self.__data = []
+        self.__n_layers = 0
         self.__annot = None
         self.__labels = {}  # {name: color}
+        self.__label_names = {}  # {name: [mne label names]}
         self.__time_index = 0
         self.__source_space = source_space
+        self.__subject = subject
+        self.__surf = surf
+        self.__closed = False
         self.hemi = hemi
+        self._frame = None  # no window (TimeSlicer)
 
         if isinstance(views, str):
             views = [views]
@@ -269,35 +234,25 @@ class Brain(TimeSlicer, surfer.Brain):
         if background is None:
             background = 'white'
 
-        if INLINE_DISPLAY:
-            self._frame = figure = None
-            self._png_repr_meta = {'height': h, 'width': w}
-        else:
-            self._frame = BrainFrame(None, self, title, w, h, n_rows, n_columns, surf, pos)
-            figure = self._frame.figure
-            self._png_repr_meta = None
-
         if subjects_dir is not None:
             subjects_dir = os.path.expanduser(subjects_dir)
-        surfer.Brain.__init__(self, subject, hemi, surf, '', cortex, alpha, (w, h), background, foreground, figure, subjects_dir, views, offset, show_toolbar, offscreen, interaction)
-        TimeSlicer.__init__(self)
+        self.__subjects_dir = mne.utils.get_subjects_dir(subjects_dir, raise_error=True)
+        self.__title = title
 
-        if self._frame and CONFIG['show'] and show:
-            self._frame.Show()
-            if CONFIG['eelbrain'] and do_autorun(run):
-                from .._wxgui import run as run_gui  # lazy import for docs
-                run_gui()
+        with mne.viz.use_3d_backend('offscreen'):
+            mne.viz.Brain.__init__(self, subject, hemi, surf, title, cortex, alpha, (w, h), background, foreground, subjects_dir=subjects_dir, views=views, offset=offset, interaction=interaction, show=False)
+        TimeSlicer.__init__(self)
+        self._png_repr_meta = {'height': h, 'width': w}
 
     def __repr__(self):
-        args = [self.subject_id, self._hemi, self.surf]
-        if self.n_times:
-            args.append(f"{self.n_times} time points {ms(self._time_dim.tmin)}-{ms(self._time_dim.tstop)} ms")
+        args = [self.__subject, self.hemi, self.__surf]
+        if isinstance(self._time_dim, UTS):
+            args.append(f"{len(self._time_dim)} time points {ms(self._time_dim.tmin)}-{ms(self._time_dim.tstop)} ms")
         return f"<plot.brain.Brain: {', '.join(args)}>"
 
     def _asfmtext(self, **_):
         return self.image()
 
-    # pysurfer 0.10
     def _ipython_display_(self):
         """Called by Jupyter notebook to display a brain."""
         if use_inline_backend():
@@ -309,22 +264,21 @@ class Brain(TimeSlicer, surfer.Brain):
     def _check_source_space(self, source):
         "Make sure SourceSpace is compatible"
         source = get_source_dim(source)
-        if source.subject != self.subject_id:
-            raise ValueError(f"Trying to plot NDVar with {source.subject=} on Brain with subject={self.subject_id!r}")
-        elif self._hemi == 'lh' and source.lh_n == 0:
+        if source.subject != self.__subject:
+            raise ValueError(f"Trying to plot NDVar with {source.subject=} on Brain with subject={self.__subject!r}")
+        elif self.hemi == 'lh' and source.lh_n == 0:
             raise ValueError("Trying to add NDVar without lh data to plot of lh")
-        elif self._hemi == 'rh' and source.rh_n == 0:
+        elif self.hemi == 'rh' and source.rh_n == 0:
             raise ValueError("Trying to add NDVar without rh data to plot of rh")
         return source
 
     def add_label(self, label, color=None, alpha=1, scalar_thresh=None, borders=False, hemi=None, subdir=None, lighting=False, **kwargs):
-        surfer.Brain.add_label(self, label, color, alpha, scalar_thresh,
-                               borders, hemi, subdir)
-        self.labels_dict[label.name][0].actor.property.lighting = lighting
+        mne.viz.Brain.add_label(self, label, color, alpha, scalar_thresh, borders, hemi, subdir)
         if color is None:
             color = getattr(label, 'color', None) or "crimson"
         name = label if isinstance(label, str) else label.name
         self.__labels[name] = color
+        self.__label_names[name] = [name]
 
     def add_mask(
             self,
@@ -364,20 +318,18 @@ class Brain(TimeSlicer, surfer.Brain):
             lut = np.round(lut).astype(np.uint8)
             # generate mask Label
             mask_ndvar = source._mask_ndvar(subjects_dir)
-            self.add_ndvar(mask_ndvar, lut, 0., 1., smoothing_steps, False, None, False)
+            self.add_ndvar(mask_ndvar, lut, 0., 1., smoothing_steps, False, None)
         else:
             lh, rh = source._mask_label(subjects_dir)
-            if self._hemi == 'lh':
+            if self.hemi == 'lh':
                 rh = None
-            elif self._hemi == 'rh':
+            elif self.hemi == 'rh':
                 lh = None
 
             if source.lh_n and lh:
                 self.add_label(lh, color[:3], color[3])
-                self.labels_dict['mask-lh'][0].actor.property.lighting = False
             if source.rh_n and rh:
                 self.add_label(rh, color[:3], color[3])
-                self.labels_dict['mask-rh'][0].actor.property.lighting = False
 
     def add_ndvar(
             self,
@@ -415,7 +367,7 @@ class Brain(TimeSlicer, surfer.Brain):
             ``cmap`` is a LUT array.
         smoothing_steps
             Number of smoothing steps if data is spatially undersampled
-            (PySurfer ``Brain.add_data()`` argument).
+            (:meth:`mne.viz.Brain.add_data` argument).
         colorbar
             Add a colorbar to the figure (use ``.plot_colorbar()`` to plot a
             colorbar separately).
@@ -424,16 +376,17 @@ class Brain(TimeSlicer, surfer.Brain):
             milliseconds or in seconds, or supply a custom formatter for time
             values in seconds (default is ``'ms'``).
         lighting
-            The data overlay is affected by light sources (default ``False``,
-            i.e. data overlays appear luminescent).
+            Ignored (kept for backwards compatibility; all layers are rendered
+            with the same lighting).
         contours
-            Draw contour lines instead of a solid overlay. Set to a list of
-            contour levels or ``True`` for automatic contours.
+            Currently not supported.
         alpha
             Alpha value for the data layer (0 = tranparent, 1 = opaque).
         remove_existing
             Remove data layers that have been added previously (default False).
         """
+        if contours is not None:
+            raise NotImplementedError("contours are not supported with the PyVista-based Brain")
         ndvar = asndvar(ndvar)
         # check input data and dimensions
         source = self._check_source_space(ndvar)
@@ -441,7 +394,7 @@ class Brain(TimeSlicer, surfer.Brain):
         if ndvar.ndim == 1 + ndvar.has_case:
             if ndvar.has_case:
                 ndvar = ndvar.mean('case')
-            time_dim = times = None
+            time_dim = times = time_label = None
             data_dims = (source.name,)
         elif ndvar.ndim != 2:
             if ndvar.has_case:
@@ -478,80 +431,39 @@ class Brain(TimeSlicer, surfer.Brain):
             cmaps = find_fig_cmaps(epochs, cmap, alpha=True)
             vlims = find_fig_vlims(epochs, vmax, vmin, cmaps, unmask=False)
             vmin, vmax = vlims[meas]
-        # colormap
-        if contours is not None:
-            if cmap is None:
-                cmap = ('w', 'w')
-            elif isinstance(cmap, str) and len(cmap) > 1:
-                cmap = cmaps[meas]
-            else:
-                contour_color = to_rgb(cmap)
-                cmap = (contour_color, contour_color)
-        elif cmap is None or isinstance(cmap, str):
             cmap = cmaps[meas]
+        if isinstance(cmap, str):
+            cmap = matplotlib.colormaps[cmap]
+        elif not isinstance(cmap, Colormap):
+            cmap = ListedColormap(np.asarray(cmap) / 255., ndvar.name or 'LUT')
 
-        # general PySurfer data args
         if smoothing_steps is None and source.kind == 'ico':
             smoothing_steps = source.grade + 1
 
-        # determine which hemi we're adding data to
-        if self._hemi in ('lh', 'rh'):
-            data_hemi = self._hemi
-        elif not source.lh_n:
-            data_hemi = 'rh'
-        elif not source.rh_n:
-            data_hemi = 'lh'
-        else:
-            data_hemi = 'both'
-        # remember where to find data_dict
-        dict_hemi = 'rh' if data_hemi == 'rh' else 'lh'
-        data_index = len(self._data_dicts[dict_hemi])
+        # determine which hemispheres we're adding data to
+        hemis = [hemi for hemi in ('lh', 'rh') if self.hemi in (hemi, 'both', 'split') and getattr(source, f'{hemi}_n')]
+        data_hemi = hemis[0] if len(hemis) == 1 else 'both'
 
         # add data
-        new_surfaces = []
-        if data_hemi != 'rh':
-            if self._hemi == 'lh':
-                colorbar_ = colorbar
-                colorbar = False
-                time_label_ = time_label
-                time_label = None
-            else:
-                colorbar_ = False
-                time_label_ = None
-
-            src_hemi = ndvar.sub(**{source.name: 'lh'})
-            data = src_hemi.get_data(data_dims, 0)
-            vertices = source.lh_vertices
-            self.add_data(data, vmin, vmax, None, cmap, alpha, vertices, smoothing_steps, times, time_label_, colorbar_, 'lh')
-            new_surfaces.extend(self.data_dict['lh']['surfaces'])
-
-        if data_hemi != 'lh':
-            src_hemi = ndvar.sub(**{source.name: 'rh'})
-            data = src_hemi.get_data(data_dims, 0)
-            vertices = source.rh_vertices
-            self.add_data(data, vmin, vmax, None, cmap, alpha, vertices, smoothing_steps, times, time_label, colorbar, 'rh')
-            new_surfaces.extend(self.data_dict['rh']['surfaces'])
-
-        # update surfaces
-        for surface in new_surfaces:
-            if contours is not None:
-                surface.enable_contours = True
-                # http://code.enthought.com/projects/files/ets_api/enthought.mayavi.components.contour.Contour.html
-                surface.contour.auto_update_range = False
-                # surface.contour.maximum_contour = ndvar.max()
-                # surface.contour.minimum_contour = ndvar.min()
-                if contours is not True:
-                    surface.contour.contours = contours
-                    surface.contour.auto_contours = False
-
-            if not lighting:
-                surface.actor.property.lighting = False
+        key = f'eelbrain-{self.__n_layers}'
+        self.__n_layers += 1
+        fmid = (vmin + vmax) / 2
+        if colorbar and self.hemi == 'split' and hemis == ['rh']:
+            colorbar = (self.plotter.shape[0] - 1, 1)  # the default, bottom left, is a view of the left hemisphere
+        with self._keep_view():
+            for hemi in hemis:
+                data = ndvar.sub(**{source.name: hemi}).get_data(data_dims, 0)
+                vertices = source.lh_vertices if hemi == 'lh' else source.rh_vertices
+                # MNE adds the time label and colorbar once, to the bottom left view
+                self.add_data(data, fmin=vmin, fmid=fmid, fmax=vmax, center=None, transparent=False, colormap=cmap, alpha=alpha, vertices=vertices, smoothing_steps=smoothing_steps, time=times, time_label=time_label, colorbar=colorbar, hemi=hemi, remove_existing=False, key=key)
+            # MNE shows all data layers at the first time point after adding data
+            if self.__time_index:
+                self.set_time_point(self.__time_index)
 
         self.__data.append({
             'hemi': data_hemi,
             'data': ndvar,
-            'dict_hemi': dict_hemi,
-            'dict_index': data_index,
+            'key': key,
             'cmap': cmap,
             'vmin': vmin,
             'vmax': vmax,
@@ -582,7 +494,7 @@ class Brain(TimeSlicer, surfer.Brain):
         alpha
             Opacity of the labels (``0 <= alpha <= 1``; default 1).
         lighting
-            Labels are affected by lights (default True).
+            Ignored (kept for backwards compatibility).
         """
         source = self._check_source_space(ndvar)
         x = ndvar.get_data(source.name)
@@ -592,66 +504,33 @@ class Brain(TimeSlicer, surfer.Brain):
         label_values = np.unique(x)
         if colors is None or isinstance(colors, str):
             cells = np.setdiff1d(label_values, [0], assume_unique=True)
-            colors = plot_colors = colors_for_oneway(cells, cmap=colors)
+            colors = colors_for_oneway(cells, cmap=colors)
         elif isinstance(colors, dict):
-            missing = np.setdiff1d(label_values, colors)
-            # if 0 should be plotted, we need to shift values
-            if 0 in colors and 0 in label_values:
-                plot_colors = {k + 1: v for k, v in colors.items()}
-                x = x + 1
-                label_values += 1
-            else:
-                plot_colors = colors
+            missing = np.setdiff1d(label_values, list(colors))
+            if 0 not in colors:
                 missing = np.setdiff1d(missing, [0], assume_unique=True)
-            if missing:
+            if len(missing):
                 raise KeysMissing(missing, 'colors', colors)
         else:
             raise TypeError(f"colors={colors}")
-        # generate color table
-        ctab = np.zeros((len(label_values), 5), int)
-        ctab[:, 4] = label_values
-        for i, v in enumerate(label_values):
-            if v == 0:
-                continue
-            ctab[i, :4] = [int(round(c * 255.)) for c in to_rgba(plot_colors[v])]
-        # generate annotation
+        # generate labels
         sss = source.get_source_space()
         indexes = (slice(None, source.lh_n), slice(source.lh_n, None))
-        annot = []
-        has_annot = []
+        labels = []
         for ss, vertices, index in zip(sss, source.vertices, indexes):
             hemi = HEMI_ID_TO_STR[ss['id']]
-            if self._hemi == OTHER_HEMI[hemi]:
+            if self.hemi == OTHER_HEMI[hemi]:
                 continue
-            # expand to full source space
-            ss_map = np.zeros(ss['nuse'], int)
-            ss_map[np.isin(ss['vertno'], vertices)] = x[index]
-            # select only the used colors; Mayavi resets the range of the data-
-            # to-LUT mapping to the extrema of the data at various points, so it
-            # is safer to restrict the LUT to used colors
-            ctab_index = np.isin(ctab[:, 4], ss_map)
-            hemi_ctab = ctab[ctab_index]
-            if np.any(hemi_ctab):
-                # map nearest from vertex to index
-                nearest = np.searchsorted(ss['vertno'], ss['nearest'])
-                # expand to full brain
-                full_map = ss_map[nearest]
-                annot.append((full_map, hemi_ctab))
-                has_annot.append(hemi)
+            x_hemi = x[index]
+            for value in np.unique(x_hemi):
+                if value not in colors:
+                    continue
+                label = mne.Label(vertices[x_hemi == value], hemi=hemi, color=to_rgba(colors[value]), subject=source.subject)
+                labels.append(label.fill(sss, f'{value}-{hemi}'))
 
-        if len(annot) == 0:
-            return
-        elif len(annot) == 1:
-            annot = annot[0]
-            hemi = has_annot[0]
-        else:
-            hemi = None
-
-        self.add_annotation(annot, borders, alpha, hemi)
+        if labels:
+            self.add_annotation(labels, borders, alpha, hover=False)
         self.__annot = colors
-        if not lighting:
-            for annot in self.annot_list:
-                annot['surface'].actor.property.lighting = False
 
     def add_ndvar_label(
             self,
@@ -680,13 +559,11 @@ class Brain(TimeSlicer, surfer.Brain):
         alpha
             Alpha level to control opacity (``0 <= alpha <= 1``).
         lighting
-            Whether label should be affected by lighting (default False).
+            Ignored (kept for backwards compatibility).
 
         Notes
         -----
-        To remove previously added labels, run Brain.remove_labels(). This
-        method can only plot static labels; to plot a contour that varies over
-        time, use :meth:`Brain.add_ndvar` with the ``contours`` parameter.
+        To remove previously added labels, run Brain.remove_labels().
         """
         if color is None:
             color = (1, 0, 0)
@@ -700,17 +577,17 @@ class Brain(TimeSlicer, surfer.Brain):
         lh_vertices = source.lh_vertices[x[:source.lh_n]]
         rh_vertices = source.rh_vertices[x[source.lh_n:]]
         lh, rh = source._label((lh_vertices, rh_vertices), name, color[:3])
-        if lh and self._hemi != 'rh':
-            while lh.name in self.labels_dict:
-                lh.name += '_'
-            self.add_label(lh, color[:3], color[3], borders=borders)
-            self.labels_dict[lh.name][0].actor.property.lighting = lighting
-        if rh and self._hemi != 'lh':
-            while rh.name in self.labels_dict:
-                rh.name += '_'
-            self.add_label(rh, color[:3], color[3], borders=borders)
-            self.labels_dict[rh.name][0].actor.property.lighting = lighting
+        mne_names = []
+        for hemi, label in (('lh', lh), ('rh', rh)):
+            if not label or self.hemi == OTHER_HEMI[hemi]:
+                continue
+            existing = [l.name for l in self.labels[hemi]]
+            while label.name in existing:
+                label.name += '_'
+            mne.viz.Brain.add_label(self, label, color[:3], color[3], borders=borders)
+            mne_names.append(label.name)
         self.__labels[name] = color
+        self.__label_names.setdefault(name, []).extend(mne_names)
 
     def add_ndvar_p_map(
             self,
@@ -756,18 +633,15 @@ class Brain(TimeSlicer, surfer.Brain):
         self.add_ndvar(p_map, cmap, -vmax, vmax, *args, **kwargs)
 
     def close(self):
-        "Close the figure window"
-        if self._frame:
-            self._frame.Close()
-        else:
-            self._surfer_close()
+        "Close the figure"
+        if self.__closed:
+            return
+        mne.viz.Brain.close(self)
+        self.__closed = True
 
     @property
     def closed(self):
-        return self._figures[0][0] is None
-
-    def _surfer_close(self):
-        surfer.Brain.close(self)
+        return self.__closed
 
     def copy_screenshot(self):
         "Copy the currently shown image to the clipboard"
@@ -775,7 +649,7 @@ class Brain(TimeSlicer, surfer.Brain):
 
         tempdir = mkdtemp()
         tempfile = os.path.join(tempdir, "brain.png")
-        self.save_image(tempfile, 'rgba', True)
+        self.save_image(tempfile, 'rgba')
 
         bitmap = wx.Bitmap(tempfile, wx.BITMAP_TYPE_PNG)
         bitmap_obj = wx.BitmapDataObject(bitmap)
@@ -790,9 +664,7 @@ class Brain(TimeSlicer, surfer.Brain):
     def _get_cmap_params(self, layer=0, label=True):
         """Return parameters required to plot a colorbar"""
         data = self.__data[layer]
-        data_dict = self._data_dicts[data['dict_hemi']][data['dict_index']]
-        colormap = ListedColormap(data_dict['orig_ctable'] / 255., label)
-        return colormap, data_dict['fmin'], data_dict['fmax']
+        return data['cmap'], data['vmin'], data['vmax']
 
     def _has_annot(self):
         return bool(self.__annot)
@@ -806,29 +678,9 @@ class Brain(TimeSlicer, surfer.Brain):
     def enable_vertex_selection(self, color: ColorArg = 'red'):
         """Find source space vertice by right-clicking on the brain
 
-        After enabling this functionality, each right-click on the brain will
-        mark the closest vertex and the vertex number will be printed in the
-        terminal.
-
-        Parameters
-        ----------
-        color
-            Color for the vertex marker.
-
-        Examples
-        --------
-        Load a source space and plot it to be able to select vertices::
-
-            ss = SourceSpace.from_file('directory/mri_subjects', 'fsaverage', 'ico-4')
-            brain = plot.brain.brain(ss)
-            brain.enable_vertex_selection()
-
+        Not yet available with the PyVista-based Brain.
         """
-        if self.__source_space is None:
-            raise RuntimeError("Can't enable vertex selection for brian without source space")
-        for brain in self.brains:
-            func = partial(self._select_nearest_source, hemi=brain.hemi, color=color)
-            brain._f.on_mouse_pick(func, button="Right")
+        raise NotImplementedError("Vertex selection requires an interactive window, which is not yet available with the PyVista-based Brain")
 
     @cached_property
     def _tris_lh(self):
@@ -857,8 +709,6 @@ class Brain(TimeSlicer, surfer.Brain):
             else:
                 print("No vertex found in 7 iterations")
 
-        if 'selection' in self.foci_dict:
-            self.foci_dict.pop('selection')[0].remove()
         self.add_foci([vertex], True, hemi=hemi, scale_factor=0.5, name='selection', color=color)
         tag = 'L' if hemi == 'lh' else 'R'
         print(f'{tag}{vertex}')
@@ -893,18 +743,11 @@ class Brain(TimeSlicer, surfer.Brain):
                     break
             else:
                 name = 'brain'
-        im = self.screenshot(mode, True)
-        if self._png_repr_meta is None:
-            w, h = self._frame.GetClientSize()
-            meta = {'height': h, 'width': w}
-        else:
-            meta = self._png_repr_meta
-        return Image.from_array(im, name, format, alt, **meta)
+        im = self.screenshot(mode)
+        return Image.from_array(im, name, format, alt, **self._png_repr_meta)
 
     def _im_array(self):
-        im = self.screenshot('rgba', True)
-        im *= 255
-        return im.astype(np.int8)
+        return self.screenshot('rgba')
 
     def plot_colorbar(
             self,
@@ -981,17 +824,17 @@ class Brain(TimeSlicer, surfer.Brain):
 
     def _set_annot(self, annot, borders, alpha):
         "Store annot name to enable plot_legend()"
-        self.add_annotation(annot, borders, alpha)
+        self.add_annotation(annot, borders, alpha, hover=False)
         self.__annot = annot
 
     def play_movie(self, tstart=None, tstop=None, fps=10):
         """Play an animation by setting time"""
         max_wait = 1 / fps
-        start = 0 if tstart is None else self.index_for_time(tstart)
-        stop = self.n_times if tstop is None else self.index_for_time(tstop)
+        start = 0 if tstart is None else self._time_dim._array_index(tstart)
+        stop = len(self._time_dim) if tstop is None else self._time_dim._array_index(tstop)
         for i in range(start, stop):
             t0 = time()
-            self.set_data_time_index(i)
+            self.set_time_point(i)
             dt = time() - t0
             if dt < max_wait:
                 sleep(max_wait - dt)
@@ -1020,20 +863,20 @@ class Brain(TimeSlicer, surfer.Brain):
         if self.__labels:
             return ColorList(self.__labels, self.__labels.keys(), *args, **kwargs)
         elif self.__annot is None:
-            raise RuntimeError("Can only plot legend for brain displaying "
-                               "parcellation")
+            raise RuntimeError("Can only plot legend for brain displaying parcellation")
         elif isinstance(self.__annot, str):
-            lh = os.path.join(self.subjects_dir, self.subject_id, 'label', f'lh.{self.__annot}.annot')
-            rh = os.path.join(self.subjects_dir, self.subject_id, 'label', f'rh.{self.__annot}.annot')
+            lh = self.__subjects_dir / self.__subject / 'label' / f'lh.{self.__annot}.annot'
+            rh = self.__subjects_dir / self.__subject / 'label' / f'rh.{self.__annot}.annot'
             return annot_legend(lh, rh, *args, **kwargs)
         else:
             return ColorList(self.__annot, sorted(self.__annot), *args, **kwargs)
 
     def remove_data(self, hemi=None):
         """Remove data shown with ``Brain.add_ndvar``"""
-        surfer.Brain.remove_data(self, None)
+        mne.viz.Brain.remove_data(self)
         del self.__data[:]
         self._time_dim = None
+        self.__time_index = 0
 
     def remove_labels(
             self,
@@ -1045,22 +888,23 @@ class Brain(TimeSlicer, surfer.Brain):
         Parameters
         ----------
         labels
-            Labels to remove.
+            Labels to remove (default is all labels except the mask).
         mask
             Also remove the mask (labels with names starting with ``mask-``).
         """
-        if labels is None and not mask:
-            labels = [l for l in self.__labels if not l.startswith('mask-')]
+        if labels is None:
+            labels = [l for l in self.__labels if mask or not l.startswith('mask-')]
         elif isinstance(labels, str):
             labels = [labels]
         else:
             labels = list(labels)
             if not all(isinstance(l, str) for l in labels):
                 raise TypeError(f"{labels=}")
-        surfer_labels = set(labels).intersection(self._label_dicts)
-        surfer.Brain.remove_labels(self, surfer_labels)
+        mne_names = []
         for label in labels:
-            del self.__labels[label]
+            mne_names.extend(self.__label_names.pop(label, [label]))
+            self.__labels.pop(label, None)
+        mne.viz.Brain.remove_labels(self, mne_names)
 
     def save_image(
             self,
@@ -1079,13 +923,7 @@ class Brain(TimeSlicer, surfer.Brain):
             ``'rgb'`` to render solid background (default), or ``'rgba'`` to
             include alpha channel for a transparent background.
         antialiased
-            Antialias the image (see :func:`mayavi.mlab.screenshot`
-            for details; default False).
-
-            .. warning::
-               Antialiasing can interfere with ``rgba`` mode, leading to opaque
-               background.
-
+            Ignored (kept for backwards compatibility).
         fake_transparency
             Use this color as background color and make it transparent.
             Workaround if ``mode='rgba'`` is broken.
@@ -1093,34 +931,72 @@ class Brain(TimeSlicer, surfer.Brain):
         See also
         --------
         .screenshot : grab current image as array
-
-        Notes
-        -----
-        Due to limitations in TraitsUI, if multiple views or hemi='split'
-        is used, there is no guarantee painting of the windows will
-        complete before control is returned to the command line. Thus
-        we strongly recommend using only one figure window (which uses
-        a Mayavi figure to plot instead of TraitsUI) if you intend to
-        script plotting commands.
         """
         if fake_transparency is not None:
             bg_color = to_rgb(fake_transparency)
-            for figures in self._figures:
-                for figure in figures:
-                    figure.scene.background = bg_color
+            for renderer in self.plotter.renderers:
+                renderer.set_background(bg_color)
         else:
             bg_color = None
-        im: np.ndarray = self.screenshot(mode, antialiased)
+        im: np.ndarray = self.screenshot(mode)
         if bg_color is not None:
             seed = np.zeros(im.shape[:2], bool)
             seed[0, 0] = True
             seed[0, -1] = True
             seed[-1, 0] = True
             seed[-1, -1] = True
-            mask = np.all(im[:, :, :3] == [[bg_color]], 2)
+            mask = np.all(im[:, :, :3] == [[np.round(np.multiply(bg_color, 255))]], 2)
             transparent = scipy.ndimage.binary_propagation(seed, mask=mask)
-            im[:, :, 3] = ~transparent
+            im[:, :, 3] = ~transparent * 255
         imsave(filename, im)
+
+    def screenshot(
+            self,
+            mode: Literal['rgb', 'rgba'] = 'rgb',
+            antialiased: bool = None,
+            *,
+            time_viewer: bool = False,
+            scale: int = 1,
+    ) -> np.ndarray:
+        """Generate a screenshot of current view
+
+        Parameters
+        ----------
+        mode
+            ``'rgb'`` (default) or ``'rgba'`` for a transparent background.
+        antialiased
+            Ignored (kept for backwards compatibility).
+        time_viewer
+            Ignored (:class:`mne.viz.Brain` parameter; there is no time viewer).
+        scale
+            Scale factor for the image resolution (default 1).
+
+        Returns
+        -------
+        screenshot
+            Image pixel values (``uint8``), shape ``(height, width, n_channels)``.
+        """
+        return mne.viz.Brain.screenshot(self, mode, scale=scale)
+
+    def set_time_point(self, time_idx: float):
+        """Set the time point to display by index
+
+        Parameters
+        ----------
+        time_idx
+            Index of the time point (can be a float to interpolate).
+        """
+        mne.viz.Brain.set_time_point(self, time_idx)
+        self.__time_index = time_idx
+
+    @contextmanager
+    def _keep_view(self):
+        "Restore the cameras on exit (MNE resets the view when adding data or foci)"
+        views = [renderer.camera_position for renderer in self.plotter.renderers]
+        yield
+        for renderer, view in zip(self.plotter.renderers, views):
+            renderer.camera_position = view
+        self.plotter.render()
 
     def set_parallel_view(self, forward: float = None, up: float = None, scale: float = None):
         """Set view to parallel projection
@@ -1132,71 +1008,37 @@ class Brain(TimeSlicer, surfer.Brain):
         up
             Move the view upward (mm).
         scale
-            Mayavi parallel_scale parameter. Default is 95 for the inflated
-            surface, 75 otherwise. Smaller numbers correspond to zooming in.
+            Camera parallel scale (half of the visible height in mm). Default is
+            95 for the inflated surface, 75 otherwise. Smaller numbers
+            correspond to zooming in.
         """
-        import mayavi
-        from mayavi import mlab
-        from traits.trait_base import ETSConfig
-
         if scale is True:
-            surf = self.geo['rh' if self._hemi == 'rh' else 'lh'].surf
-            if surf == 'inflated':
-                scale = 95 if ETSConfig.toolkit == 'wx' else 115
-            else:
-                scale = 75
-
-        # Which mayavi scaling issues are we dealing with
-        if IS_OSX and self._frame and scale is not None:
-            scale_bug = packaging.version.parse(mayavi.__version__) < packaging.version.parse('4.8.2')
-            position_bug = not scale_bug
-        else:
-            scale_bug = position_bug = 0
-
-        i = 0
-        for figs in self._figures:
-            for fig in figs:
-                if forward is not None or up is not None:
-                    mlab.view(focalpoint=(0, forward or 0, up or 0), figure=fig)
-                if scale is not None:
-                    if scale_bug and i == 0:
-                        fig.scene.camera.parallel_scale = 2 * scale
-                    else:
-                        fig.scene.camera.parallel_scale = scale
-                fig.scene.camera.parallel_projection = True
-                fig.render()
-                i += 1
-
-        if position_bug:
-            fig = self._figures[0][0]
-            is_rh = self.hemi == 'rh'
-            if is_rh:
-                is_lateral = mlab.view(figure=fig)[0] < 90
-            else:
-                is_lateral = mlab.view(figure=fig)[0] > 90
-            if is_rh == is_lateral:
-                mlab.view(focalpoint=(0, -57, -47), figure=fig)
-            else:
-                mlab.view(focalpoint=(0, 57, -47), figure=fig)
+            scale = PARALLEL_SCALE.get(self.__surf, DEFAULT_PARALLEL_SCALE)
+        for renderer in self.plotter.renderers:
+            camera = renderer.camera
+            if forward is not None or up is not None:
+                focal_point = np.array([0., forward or 0., up or 0.])
+                position = np.asarray(camera.position) - np.asarray(camera.focal_point) + focal_point
+                camera.focal_point = focal_point
+                camera.position = position
+            if scale is not None:
+                camera.parallel_scale = scale
+            camera.enable_parallel_projection()
+        self.plotter.render()
 
     def set_size(self, width, height):
         """Set image size in pixels"""
-        self._frame.SetImageSize(width, height)
+        self.plotter.window_size = (width, height)
+        self._png_repr_meta = {'height': height, 'width': width}
 
     def set_surf(self, surf):
-        from ._wx_brain import SURFACES
-
-        self._set_surf(surf)
-        if self._frame and surf in SURFACES:
-            self._frame._surf_selector.SetSelection(SURFACES.index(surf))
-
-    def _set_surf(self, surf):
-        surfer.Brain.set_surf(self, surf)
+        mne.viz.Brain.set_surf(self, surf)
+        self.__surf = surf
         self.set_parallel_view(scale=True)
 
     def set_title(self, title):
         "Set the window title"
-        self._frame.SetTitle(str(title))
+        self.__title = str(title)
 
     def set_vlim(self, v: float = None, vmax: float = None):
         """Change the colormap limits
@@ -1218,28 +1060,16 @@ class Brain(TimeSlicer, surfer.Brain):
         -----
         Only affects the most recently added data layer.
         """
-        if self.__data:
-            data = self.__data[-1]
-            cmap = data['cmap']
-            if vmax is None:
-                vmin, vmax = fix_vlim_for_cmap(None, abs(v), cmap)
-            else:
-                vmin = v
+        if not self.__data:
+            raise RuntimeError('No data added with Brain.add_ndvar()')
+        data = self.__data[-1]
+        if vmax is None:
+            vmin, vmax = fix_vlim_for_cmap(None, abs(v), data['cmap'])
         else:
-            data = None
-            if vmax is None:
-                surfer_data = self.data_dict.values()[0]
-                vmax = abs(v)
-                if surfer_data['fmin'] >= 0:
-                    vmin = surfer_data['fmin']
-                else:
-                    vmin = -vmax
-            else:
-                vmin = v
-        self.scale_data_colormap(vmin, (vmin + vmax) / 2, vmax, False)
-        if data is not None:
-            data['vmin'] = vmin
-            data['vmax'] = vmax
+            vmin = v
+        self.update_lut(fmin=vmin, fmid=(vmin + vmax) / 2, fmax=vmax)
+        data['vmin'] = vmin
+        data['vmax'] = vmax
 
     def get_vlim(self):
         "``(vmin, vmax)`` for the most recently added data layer"
@@ -1249,14 +1079,8 @@ class Brain(TimeSlicer, surfer.Brain):
         return data['vmin'], data['vmax']
 
     def _update_time(self, t, fixate):
+        if self._time_dim is None or self.__closed:
+            return
         index = self._time_dim._array_index(t)
-        if index == self.__time_index:
-            return
-        elif self.closed:
-            return
-        self.set_data_time_index(index)
-        self.__time_index = index
-
-
-if hasattr(surfer.Brain, 'add_label'):
-    Brain.add_label.__doc__ = surfer.Brain.add_label.__doc__  # py3
+        if index != self.__time_index:
+            self.set_time_point(index)
