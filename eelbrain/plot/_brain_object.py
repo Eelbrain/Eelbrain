@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
+from io import BytesIO
 import os
 from tempfile import mkdtemp
 from time import time, sleep
@@ -276,6 +277,12 @@ class Brain(TimeSlicer, mne.viz.Brain):
             IPython.display.display(self.image())
         else:
             print(repr(self))
+
+    def _repr_png_(self) -> bytes:
+        "PNG representation (e.g., for marimo notebooks)"
+        buf = BytesIO()
+        imsave(buf, self.screenshot(), format='png')
+        return buf.getvalue()
 
     def _check_source_space(self, source):
         "Make sure SourceSpace is compatible"
