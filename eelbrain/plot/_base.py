@@ -708,7 +708,7 @@ def brain_data(
         dataset: Dataset = None,
         sig: bool = True,
 ) -> NDVar:
-    """Data for brain plots (GlassBrain and surfer brain)
+    """Data for brain plots (GlassBrain and surface brain)
 
     For a test result, the map of the tested effect: the difference for a
     difference test, otherwise the test statistic; ``sig`` masks the map by

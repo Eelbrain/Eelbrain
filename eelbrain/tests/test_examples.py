@@ -43,9 +43,9 @@ def test_example(tmp_path, path: Path):
             importlib.import_module(module)
         except ImportError:
             pytest.skip(f"required module {module} not available")
-    if 'mayavi' in required_modules:
-        if conftest.SKIP_MAYAVI:
-            pytest.skip("requires mayavi")
+    if 'pyvista' in required_modules:
+        if conftest.SKIP_BRAIN:
+            pytest.skip("requires pyvista")
         elif os.getenv("GITHUB_ACTIONS") == "true" and sys.platform == "darwin":
             pytest.skip("TODO: Segfaults on macOS GitHub Actions")
     # check for required datasets
