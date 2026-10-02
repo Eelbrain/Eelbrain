@@ -85,6 +85,7 @@ def test_plot_brain(tmp_path):
     # image
     image = brain.image()
     assert image.name == 'brain'
+    assert brain._repr_png_().startswith(b'\x89PNG')
     # remove data and add time course
     brain.remove_data()
     brain.add_ndvar(stc)
