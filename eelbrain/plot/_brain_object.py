@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
-from functools import cached_property
 import os
 from tempfile import mkdtemp
 from time import time, sleep
@@ -24,7 +23,7 @@ from .._stats.testnd import NDTest
 from .._text import ms
 from .._types import ColorArg, PathArg
 from ..fmtxt import Image
-from ._base import TimeSlicer, AxisScale, find_fig_cmaps, find_fig_vlims, fix_vlim_for_cmap, use_inline_backend
+from ._base import CONFIG, TimeSlicer, AxisScale, do_autorun, find_fig_cmaps, find_fig_vlims, fix_vlim_for_cmap, use_inline_backend
 from ._color_luts import p_lut
 from ._colors import ColorBar, ColorList
 from ._styles import colors_for_oneway
@@ -56,10 +55,10 @@ def get_source_dim(ndvar):
 class Brain(TimeSlicer, mne.viz.Brain):
     """:class:`mne.viz.Brain` subclass returned by :mod:`plot.brain` functions
 
-    :class:`mne.viz.Brain` subclass adding Eelbrain time-axis integration and
+    :class:`mne.viz.Brain` subclass adding Eelbrain GUI integration and
     methods to visualize data in :class:`NDVar` format. The brain is rendered
-    off-screen with PyVista; retrieve images with :meth:`.image`,
-    :meth:`.screenshot` or :meth:`.save_image`.
+    off-screen with PyVista and displayed in an Eelbrain window; retrieve
+    images with :meth:`.image`, :meth:`.screenshot` or :meth:`.save_image`.
 
     Parameters
     ----------
@@ -116,11 +115,13 @@ class Brain(TimeSlicer, mne.viz.Brain):
         Window title (alternative to ``title`` for consistency with other
         Eelbrain figures).
     pos
-        Position of the new window on the screen (currently ignored).
+        Position of the new window on the screen.
     show
-        Currently ignored.
+        Show the brain in a window (default ``True``; the brain is rendered
+        off-screen in any case, the window displays the rendered image).
     run
-        Currently ignored.
+        Run the Eelbrain GUI app (default is True for interactive plotting and
+        False in scripts).
 
     Notes
     -----
@@ -183,8 +184,11 @@ class Brain(TimeSlicer, mne.viz.Brain):
         self.__subject = subject
         self.__surf = surf
         self.__closed = False
+        self.__vertex_selection_color = None
+        self.__has_vertex_selection = False
+        self._smoothing_steps = None
         self.hemi = hemi
-        self._frame = None  # no window (TimeSlicer)
+        self._frame = None
 
         if isinstance(views, str):
             views = [views]
@@ -243,6 +247,18 @@ class Brain(TimeSlicer, mne.viz.Brain):
             mne.viz.Brain.__init__(self, subject, hemi, surf, title, cortex, alpha, (w, h), background, foreground, subjects_dir=subjects_dir, views=views, offset=offset, interaction=interaction, show=False)
         TimeSlicer.__init__(self)
         self._png_repr_meta = {'height': h, 'width': w}
+
+        if show and CONFIG['eelbrain'] and not use_inline_backend():
+            from .._wxgui.app import get_app  # lazy import: wxPython is optional
+            from ._wx_brain import BrainFrame
+
+            get_app()
+            self._frame = BrainFrame(None, self, title, w, h, surf, pos)
+            if CONFIG['show']:
+                self._frame.Show()
+                if do_autorun(run):
+                    from .._wxgui import run as run_gui  # lazy import for docs
+                    run_gui()
 
     def __repr__(self):
         args = [self.__subject, self.hemi, self.__surf]
@@ -439,6 +455,7 @@ class Brain(TimeSlicer, mne.viz.Brain):
 
         if smoothing_steps is None and source.kind == 'ico':
             smoothing_steps = source.grade + 1
+        self._smoothing_steps = smoothing_steps
 
         # determine which hemispheres we're adding data to
         hemis = [hemi for hemi in ('lh', 'rh') if self.hemi in (hemi, 'both', 'split') and getattr(source, f'{hemi}_n')]
@@ -636,8 +653,12 @@ class Brain(TimeSlicer, mne.viz.Brain):
         "Close the figure"
         if self.__closed:
             return
-        mne.viz.Brain.close(self)
         self.__closed = True
+        if self._frame is not None:
+            frame = self._frame
+            self._frame = None
+            frame.Close()
+        mne.viz.Brain.close(self)
 
     @property
     def closed(self):
@@ -678,25 +699,64 @@ class Brain(TimeSlicer, mne.viz.Brain):
     def enable_vertex_selection(self, color: ColorArg = 'red'):
         """Find source space vertice by right-clicking on the brain
 
-        Not yet available with the PyVista-based Brain.
+        After enabling this functionality, each right-click on the brain will
+        mark the closest vertex and the vertex number will be printed in the
+        terminal.
+
+        Parameters
+        ----------
+        color
+            Color for the vertex marker.
+
+        Examples
+        --------
+        Load a source space and plot it to be able to select vertices::
+
+            ss = SourceSpace.from_file('directory/mri_subjects', 'fsaverage', 'ico-4')
+            brain = plot.brain.brain(ss)
+            brain.enable_vertex_selection()
+
         """
-        raise NotImplementedError("Vertex selection requires an interactive window, which is not yet available with the PyVista-based Brain")
+        if self.__source_space is None:
+            raise RuntimeError("Can't enable vertex selection for brain without source space")
+        elif self._frame is None:
+            raise RuntimeError("Vertex selection requires a brain window")
+        self.__vertex_selection_color = color
 
-    @cached_property
-    def _tris_lh(self):
-        return self.__source_space._read_surf('lh')[1]
+    def _pick_vertex(self, x: float, y: float):
+        "Select the vertex at display coordinates ``(x, y)`` (origin at the bottom left)"
+        if self.__vertex_selection_color is None:
+            return
+        from vtkmodules.vtkRenderingCore import vtkCellPicker
 
-    @cached_property
-    def _tris_rh(self):
-        return self.__source_space._read_surf('rh')[1]
+        width, height = self.plotter.window_size
+        picker = vtkCellPicker()
+        picker.SetTolerance(0.0005)
+        for i, renderer in enumerate(self.plotter.renderers):
+            x0, y0, x1, y1 = renderer.GetViewport()
+            if not (x0 * width <= x <= x1 * width and y0 * height <= y <= y1 * height):
+                continue
+            if not picker.Pick(x, y, 0, renderer):
+                return
+            vertex = picker.GetPointId()
+            if self.hemi in ('lh', 'rh'):
+                hemi = self.hemi
+            elif self.hemi == 'split':
+                hemi = 'rh' if self.plotter.renderers.index_to_loc(i)[1] else 'lh'
+            else:  # both hemispheres in one view: find the surface the picked point is on
+                dataset = picker.GetDataSet()
+                rh_coords = self.geo['rh'].coords
+                if dataset.GetNumberOfPoints() == len(rh_coords) and np.allclose(dataset.GetPoint(vertex), rh_coords[vertex], atol=1e-3):
+                    hemi = 'rh'
+                else:
+                    hemi = 'lh'
+            self._select_nearest_source(vertex, hemi, self.__vertex_selection_color)
+            return
 
     def _select_nearest_source(self, vertex, hemi, color='red'):
-        if not isinstance(vertex, int):
-            vertex = vertex.point_id
-
         ss_vertices = self.__source_space.vertices[hemi == 'rh']
         if vertex not in ss_vertices:
-            tris = self._tris_lh if hemi == 'lh' else self._tris_rh
+            tris = self.geo[hemi].faces
             selected = np.any(tris == vertex, 1)
             for i in range(7):
                 selected_v = np.unique(tris[selected])
@@ -709,7 +769,11 @@ class Brain(TimeSlicer, mne.viz.Brain):
             else:
                 print("No vertex found in 7 iterations")
 
-        self.add_foci([vertex], True, hemi=hemi, scale_factor=0.5, name='selection', color=color)
+        with self._keep_view():
+            if self.__has_vertex_selection:
+                self.remove_foci('selection')
+            self.add_foci([vertex], True, hemi=hemi, scale_factor=0.5, color=color, name='selection')
+        self.__has_vertex_selection = True
         tag = 'L' if hemi == 'lh' else 'R'
         print(f'{tag}{vertex}')
 
@@ -998,6 +1062,36 @@ class Brain(TimeSlicer, mne.viz.Brain):
             renderer.camera_position = view
         self.plotter.render()
 
+    def _rotate(self, azimuth: float, elevation: float):
+        "Rotate the camera of all views (degrees)"
+        for renderer in self.plotter.renderers:
+            camera = renderer.camera
+            camera.Azimuth(azimuth)
+            camera.Elevation(elevation)
+            camera.OrthogonalizeViewUp()
+        self.plotter.render()
+
+    def _zoom(self, factor: float):
+        "Zoom all views (``factor > 1`` zooms in)"
+        for renderer in self.plotter.renderers:
+            camera = renderer.camera
+            if camera.parallel_projection:
+                camera.parallel_scale = camera.parallel_scale / factor
+            else:
+                camera.zoom(factor)
+        self.plotter.render()
+
+    def set_smoothing_steps(self, n_steps: int):
+        """Set the number of smoothing steps for the data layers
+
+        Parameters
+        ----------
+        n_steps
+            Number of smoothing steps.
+        """
+        self.set_data_smoothing(n_steps)
+        self._smoothing_steps = n_steps
+
     def set_parallel_view(self, forward: float = None, up: float = None, scale: float = None):
         """Set view to parallel projection
 
@@ -1028,17 +1122,24 @@ class Brain(TimeSlicer, mne.viz.Brain):
 
     def set_size(self, width, height):
         """Set image size in pixels"""
-        self.plotter.window_size = (width, height)
+        if self._frame is not None:
+            self._frame.SetImageSize(width, height)
+        else:
+            self.plotter.window_size = (width, height)
         self._png_repr_meta = {'height': height, 'width': width}
 
     def set_surf(self, surf):
         mne.viz.Brain.set_surf(self, surf)
         self.__surf = surf
         self.set_parallel_view(scale=True)
+        if self._frame is not None:
+            self._frame.SetSurface(surf)
 
     def set_title(self, title):
         "Set the window title"
         self.__title = str(title)
+        if self._frame is not None:
+            self._frame.SetTitle(self.__title)
 
     def set_vlim(self, v: float = None, vmax: float = None):
         """Change the colormap limits

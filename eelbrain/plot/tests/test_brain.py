@@ -25,16 +25,39 @@ def test_plot_brain(tmp_path):
 
     # size
     b = plot.brain.brain(stc.source, hemi='rh', w=400, h=300, mask=False)
-    assert b.screenshot().shape == (300, 400, 3)
-    assert b.screenshot('rgba').shape == (300, 400, 4)
+    scale = 1 if b._frame is None else b._frame.GetContentScaleFactor()  # HiDPI window
+    assert b.screenshot().shape == (300 * scale, 400 * scale, 3)
+    assert b.screenshot('rgba').shape == (300 * scale, 400 * scale, 4)
     b.set_size(200, 150)
-    assert b.screenshot().shape == (150, 200, 3)
+    assert b.screenshot().shape == (150 * scale, 200 * scale, 3)
+    # window
+    if b._frame is not None:
+        bitmap = b._frame.panel.GetBitmap()
+        assert bitmap.GetSize().Get() == (200 * scale, 150 * scale)
+        im = b.screenshot()
+        b._rotate(20, 5)
+        assert not np.array_equal(b.screenshot(), im)
+        b._zoom(1.5)
+        # selecting a vertex replaces the previous marker and keeps the view
+        b.enable_vertex_selection()
+        renderer = b.plotter.renderers[0]
+        position = renderer.camera.position
+        width, height = b.plotter.window_size
+        b._pick_vertex(width / 2, height / 2)
+        n_actors = len(renderer.actors)
+        b._pick_vertex(width / 2 + 10, height / 2)
+        assert len(renderer.actors) == n_actors
+        assert np.allclose(renderer.camera.position, position)
+        # surface
+        b.set_surf('white')
+        assert b._frame._surf_selector.GetStringSelection() == 'White'
     b.close()
+    assert b.closed
     # both hemispheres
     b = plot.brain.brain(stc.source, w=600, h=300, mask=False)
-    assert b.screenshot().shape == (300, 600, 3)
+    assert b.screenshot().shape == (300 * scale, 600 * scale, 3)
     b.set_size(400, 150)
-    assert b.screenshot().shape == (150, 400, 3)
+    assert b.screenshot().shape == (150 * scale, 400 * scale, 3)
     b.close()
 
     # standard plot
