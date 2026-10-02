@@ -480,6 +480,7 @@ def brain(
         subjects_dir: PathArg = None,
         name: str = None,
         pos: tuple[int, int] = None,
+        show: bool = True,
 ):
     """Create a :class:`~plot._brain_object.Brain` object with a data layer
 
@@ -546,6 +547,8 @@ def brain(
         Equivalent to ``title``, for consistency with other plotting functions.
     pos
         Position of the new window on the screen.
+    show
+        Show the brain in a window (default ``True``).
 
     Returns
     -------
@@ -605,7 +608,7 @@ def brain(
     if subjects_dir is None:
         subjects_dir = source.subjects_dir
 
-    brain = Brain(subject, hemi, surf, title, cortex, views=views, w=w, h=h, axw=axw, axh=axh, foreground=foreground, background=background, subjects_dir=subjects_dir, name=name, pos=pos, source_space=source)
+    brain = Brain(subject, hemi, surf, title, cortex, views=views, w=w, h=h, axw=axw, axh=axh, foreground=foreground, background=background, subjects_dir=subjects_dir, name=name, pos=pos, source_space=source, show=show)
 
     if ndvar is not None:
         if ndvar.x.dtype.kind == 'b':
@@ -1077,8 +1080,7 @@ def _dspm_bin_table_ims(fmin, fmax, fmid, data, surf, views, hemi, axw, axh,
         fmax = max(data.max(), -data.min())
 
     def brain_(hemi_):
-        return dspm(data, fmin, fmax, fmid, surf, views[0], hemi_, False, None,
-                    axw, axh, *args, **kwargs)
+        return dspm(data, fmin, fmax, fmid, surf, views[0], hemi_, False, None, axw, axh, *args, show=False, **kwargs)
 
     return _bin_table_ims(data, hemi, views, brain_)
 
@@ -1095,8 +1097,7 @@ def _cluster_bin_table_ims(vmax, data, surf, views, hemi, axw, axh, *args,
         vmax = -vmax
 
     def brain_(hemi_):
-        return cluster(data, vmax, surf, views[0], hemi_, False, None, axw,
-                       axh, None, None, *args, **kwargs)
+        return cluster(data, vmax, surf, views[0], hemi_, False, None, axw, axh, None, None, *args, show=False, **kwargs)
 
     return _bin_table_ims(data, hemi, views, brain_)
 
@@ -1763,7 +1764,7 @@ class SequencePlotter:
         source_space = self._source or self._subject
         for hemi in hemis:
             # plot brain
-            b = brain(source_space, hemi=hemi, views='lateral', w=w, h=h, time_label='', subjects_dir=self._subjects_dir, **self._brain_args)
+            b = brain(source_space, hemi=hemi, views='lateral', w=w, h=h, time_label='', subjects_dir=self._subjects_dir, show=False, **self._brain_args)
 
             if self._bin_kind == SPLayer.SEQUENCE:
                 for l in self._data:
