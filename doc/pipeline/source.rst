@@ -160,9 +160,9 @@ surf : 'inflated' | 'pial' | 'smoothwm' | 'sphere' | 'white'
 views : :class:`str` | iterator of :class:`str`
     View or views to show in the figure. Can also be set for each parcellation,
     see :attr:`Pipeline.parcs`.
-foreground : mayavi color
+foreground : matplotlib color
     Figure foreground color (i.e., the text color).
-background : mayavi color
+background : matplotlib color
     Figure background color.
 smoothing_steps : ``None`` | :class:`int`
     Number of smoothing steps to display data.

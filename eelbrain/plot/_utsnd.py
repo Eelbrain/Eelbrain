@@ -549,7 +549,7 @@ class Butterfly(TimeSlicerEF, LegendMixin, TopoMapKey, YLimMixin, XAxisMixin, Ee
         self._frame.SetPosition((px, py))
         self._OPEN_PLOTS.append(self)
 
-        if p2:  # secondary plot
+        if p2 and p2._frame is not None:  # secondary plot
             p2w, _ = p2._frame.GetSize()
             p2x = min(px + pw, display_w - p2w)
             p2._frame.SetPosition((p2x, py))

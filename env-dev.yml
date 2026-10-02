@@ -22,7 +22,7 @@ dependencies:
 - appnope
 - psutil
 # mne-python
-- mne >= 1.13
+- mne >= 1.13  # TODO: >= 1.14 once released (plot.brain needs its offscreen 3D backend)
 - h5py
 - h5io  # for mne.SourceMorph.save()
 - pandas
@@ -55,9 +55,8 @@ dependencies:
 #- pytest-sugar  # errors on Linux
 # plotting brains
 - nibabel >= 2.5
-- mayavi >= 4.6.2  # conda-forge pinning faulty
-- vtk >= 8.1.1
-- pysurfer >= 0.11.2
+- pyvista >= 0.44
+- vtk >= 9.4
+- imageio-ffmpeg
 - nilearn >=0.10.4
-- pyface != 7.2.0  # 7.2.0 causes RuntimeError: No traitsui.toolkits plugin could be loaded for wx
 - mne-bids >= 0.17

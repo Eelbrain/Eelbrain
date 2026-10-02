@@ -315,7 +315,6 @@ intersphinx_mapping = {
     'pandas': ('https://pandas.pydata.org/docs', None),
     'scipy': ('https://docs.scipy.org/doc/scipy', None),
     'sklearn': ('https://scikit-learn.org/stable', None),
-    'surfer': ('https://pysurfer.github.io', None),
 }
 # http://sphinx.pocoo.org/ext/intersphinx.html
 
@@ -346,7 +345,7 @@ def resolve_build_urls(app, docname, source):
     source[0] = source[0].replace(_environment_yml_url_placeholder, environment_yml_url)
 
 
-# Types that are rendered without their module, in type hints (see autodoc_typehints_format) and in docstrings inherited from PySurfer
+# Types that are rendered without their module, in type hints (see autodoc_typehints_format) and in docstrings inherited from MNE-Python
 QUALIFIED_NAMES = {
     'BaseEstimator': 'sklearn.base.BaseEstimator',
     'Label': 'mne.Label',

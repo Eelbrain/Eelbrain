@@ -93,7 +93,7 @@ def p_lut(pmap, tmap=None, p0=0.05, p1=0.01, p0alpha=0.5, n=256):
     if tmap is not None:
         pmap.x *= np.sign(tmap.x)
 
-    # http://docs.enthought.com/mayavi/mayavi/auto/example_custom_colormap.html
+    # lookup table with RGBA values between 0 and 255
     lut = np.zeros((n, 4), dtype=np.uint8)
 
     middle = n // 2

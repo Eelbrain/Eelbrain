@@ -15,6 +15,8 @@ dependencies:
 - libclang
 - nibabel >2.3.0  # read_annot bug
 - nilearn >=0.10.4
+- pyvista >=0.44
+- vtk >=9.4=*osmesa*  # off-screen rendering without a display
 - numpy >=1.11, <2
 - pillow
 - pip
