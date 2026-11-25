@@ -412,12 +412,6 @@ class InvDerivative(Derivative[mne.minimum_norm.InverseOperator]):
             fields.append('epoch_rejection')
         return tuple(fields)
 
-    def normalize_stored_key(self, key: dict[str, Any]) -> None:
-        # <= 0.43.0b6: keyed on 'epoch', and on 'epoch_rejection' regardless of the covariance
-        key.pop('epoch', None)
-        if not isinstance(self._covs.get(key.get('cov')), EpochCovariance):
-            key.pop('epoch_rejection', None)
-
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
         # Only the raw sensor info is used (see build), so pin a canonical
         # recording rather than key on the ambient task/run.

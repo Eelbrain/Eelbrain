@@ -1848,18 +1848,13 @@ def test_override_fixed_state():
     assert registry.resolve('parent', state=state).load() == 'x'
 
 
-def test_normalize_stored_key():
-    "A node that drops a key field keeps the artifacts depending on it valid by migrating the key they recorded"
+def test_dropped_key_field():
+    "A node that drops a key field declares that its artifact never depended on it, so artifacts depending on it stay valid"
     root, registry = make_empty_registry()
 
     class Child(_Leaf):
         name = 'child'
         key_fields = ('subject', 'mode')
-        migrate = False
-
-        def normalize_stored_key(self, key: dict) -> None:
-            if self.migrate:
-                key.pop('mode', None)
 
     class Parent(_Leaf):
         name = 'parent'
@@ -1877,13 +1872,20 @@ def test_normalize_stored_key():
     state = {'subject': 's1', 'mode': 'a'}
     registry.resolve('parent', state=state).load()
     old_child_path = registry.resolve('child', state=state).artifact_path
-    child.key_fields = ('subject',)  # the child turns out not to depend on 'mode'
-    assert not registry.resolve('parent', state=state).is_valid()
-    child.migrate = True
-    # garbage collection: the child's artifact under the old key is superseded, but the parent does not depend on a stale artifact
+    child.key_fields = ('subject',)
+    # garbage collection: the child's artifact under the old key is superseded, but the parent is not stale
     report = registry.scan_cache()
     assert [(entry.category, entry.path) for entry in report.entries] == [(GCCategory.SUPERSEDED_KEY, old_child_path)]
+    # unless the field was dropped because the child now pins it to a different value
+    child.fixed_state = {'mode': 'b'}
+    assert not registry.resolve('parent', state=state).is_valid()
+    assert GCCategory.REVALIDATION_STALE in [entry.category for entry in registry.scan_cache().entries]
+    child.fixed_state = {'mode': 'a'}
     assert registry.resolve('parent', state=state).is_valid()
+    # a field added to the key invalidates (the validity check above stored the key without 'mode')
+    child.fixed_state = {}
+    child.key_fields = ('subject', 'mode')
+    assert not registry.resolve('parent', state=state).is_valid()
 
 
 def test_edge_key_coverage_enforces_uncached_child():

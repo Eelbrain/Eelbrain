@@ -494,14 +494,15 @@ def _find_stale_dependency(
         stale = None
         # only cached derivatives record a manifest (relative to the cache dir — the same key scanned/deletable use)
         if manifest_path := entry.get('manifest'):
-            if manifest_path in deletable:
+            item = scanned.get(manifest_path)
+            if item is not None and item.entry is not None and item.entry.category is GCCategory.SUPERSEDED_KEY:
+                pass  # a node that drops a key field declares that its artifact never depended on it; revalidation decides whether the parent is still valid
+            elif manifest_path in deletable:
                 stale = name
-            else:
-                item = scanned.get(manifest_path)
-                if item is not None and entry.get('view') is None and isinstance(entry.get('dependencies'), dict):
-                    if child_node is not None and type(child_node).dependency_fingerprint is DependencyNode.dependency_fingerprint:
-                        if entry.get('key') != item.manifest.key or entry.get('fingerprint') != item.manifest.fingerprint:
-                            stale = name
+            elif item is not None and entry.get('view') is None and isinstance(entry.get('dependencies'), dict):
+                if child_node is not None and type(child_node).dependency_fingerprint is DependencyNode.dependency_fingerprint:
+                    if entry.get('key') != item.manifest.key or entry.get('fingerprint') != item.manifest.fingerprint:
+                        stale = name
         definite = True
         if stale is None:
             nested = entry.get('dependencies')
