@@ -57,6 +57,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 import hashlib
@@ -731,6 +732,23 @@ class DependencyNode(Generic[T]):
         ----------
         dependencies
             The stored dependency manifest of this node, keyed by edge label; modify in place.
+        """
+
+    def normalize_stored_key(self, key: dict[str, Any]) -> None:
+        """Update a stored cache key of this node to the current schema, in place.
+
+        Called by :meth:`DerivativeRegistry.read_manifest` on the key that
+        dependents' manifests record for this node. Override to migrate stored
+        keys after a change to the node's key fields or key options (e.g., drop
+        a field that turned out not to affect the artifact), so that artifacts
+        depending on this node stay valid. The artifact of this node itself is
+        rebuilt, because its path derives from the key. The default does
+        nothing.
+
+        Parameters
+        ----------
+        key
+            A stored (canonicalized) key of this node; modify in place.
         """
 
     def dependency_fingerprint(self, ctx: Request, view: str | None = None) -> dict[str, Any]:
@@ -2538,6 +2556,12 @@ class DerivativeRegistry:
             fingerprint = entry.get('fingerprint')
             if node is not None and isinstance(fingerprint, dict):
                 node.normalize_stored_fingerprint(fingerprint)
+            key = entry.get('key')
+            if node is not None and isinstance(key, dict):
+                stored_key = deepcopy(key)
+                node.normalize_stored_key(key)
+                if key != stored_key:
+                    entry.pop('manifest', None)  # the artifact with the migrated key is not the recorded one, which may be garbage collected
             sub = entry.get('dependencies')
             if isinstance(sub, dict):
                 if node is not None:

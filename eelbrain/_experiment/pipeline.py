@@ -612,7 +612,7 @@ class Pipeline(StateModel):
         self._derivatives.register(SrcDerivative())
         self._derivatives.register(SourceMorphDerivative())
         self._derivatives.register(FwdDerivative(self._raw, self._references, self._recordings))
-        self._derivatives.register(InvDerivative(self._raw, self._references, self._recordings, self.cache_inv))
+        self._derivatives.register(InvDerivative(self._covs, self._raw, self._references, self._recordings, self.cache_inv))
         self._derivatives.register(AnnotDerivative(self._parcs))
 
         # --- Source-space: epochs/evoked projected to source space ---

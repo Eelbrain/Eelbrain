@@ -1848,6 +1848,44 @@ def test_override_fixed_state():
     assert registry.resolve('parent', state=state).load() == 'x'
 
 
+def test_normalize_stored_key():
+    "A node that drops a key field keeps the artifacts depending on it valid by migrating the key they recorded"
+    root, registry = make_empty_registry()
+
+    class Child(_Leaf):
+        name = 'child'
+        key_fields = ('subject', 'mode')
+        migrate = False
+
+        def normalize_stored_key(self, key: dict) -> None:
+            if self.migrate:
+                key.pop('mode', None)
+
+    class Parent(_Leaf):
+        name = 'parent'
+        key_fields = ('subject', 'mode')
+
+        def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
+            return (Dependency('child'),)
+
+        def build(self, ctx: Request) -> str:
+            return ctx.load('child')
+
+    child = Child(root)
+    registry.register(child)
+    registry.register(Parent(root))
+    state = {'subject': 's1', 'mode': 'a'}
+    registry.resolve('parent', state=state).load()
+    old_child_path = registry.resolve('child', state=state).artifact_path
+    child.key_fields = ('subject',)  # the child turns out not to depend on 'mode'
+    assert not registry.resolve('parent', state=state).is_valid()
+    child.migrate = True
+    # garbage collection: the child's artifact under the old key is superseded, but the parent does not depend on a stale artifact
+    report = registry.scan_cache()
+    assert [(entry.category, entry.path) for entry in report.entries] == [(GCCategory.SUPERSEDED_KEY, old_child_path)]
+    assert registry.resolve('parent', state=state).is_valid()
+
+
 def test_edge_key_coverage_enforces_uncached_child():
     root, registry = make_empty_registry()
 

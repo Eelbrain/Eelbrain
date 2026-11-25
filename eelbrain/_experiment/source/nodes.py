@@ -32,6 +32,7 @@ from ..derivative_cache import CachePolicy, Dependency, Derivative, ExternalArti
 from ..pathing import (
     MRI_SDIR, bem_dir, bem_file_path, mri_dir, src_file_path, trans_file_path,
 )
+from ..covariance import Covariance, EpochCovariance
 from ..preprocessing import Reference, canonical_recording, raw_node_name
 from ..data import DataSpec
 from ..variable_def import Variables
@@ -394,15 +395,28 @@ class FwdDerivative(Derivative[mne.Forward]):
 
 class InvDerivative(Derivative[mne.minimum_norm.InverseOperator]):
     name = 'inv'
-    key_fields = ('subject', 'session', 'acquisition', 'raw', 'epoch', 'epoch_rejection', 'cov', 'mrisubject', 'src', 'inv')
     cache_suffix = '-inv.fif'
 
-    def __init__(self, raw, references: dict[str, Reference | None], recordings: frozenset[tuple[str, str, str, str, str]], cache: bool = True):
+    def __init__(self, covs: dict[str, Covariance], raw, references: dict[str, Reference | None], recordings: frozenset[tuple[str, str, str, str, str]], cache: bool = True):
+        self._covs = covs
         self.raw = raw
         self._references = references
         self._recordings = recordings
         if not cache:
             self.cache_policy = CachePolicy.NEVER
+
+    def override_key_fields(self, ctx: Request) -> tuple[str, ...]:
+        # Epochs only enter through the covariance, which pins its own epoch and depends on ``epoch_rejection`` only when it is epoch-based (see CovDerivative)
+        fields = ['subject', 'session', 'acquisition', 'raw', 'cov', 'mrisubject', 'src', 'inv']
+        if isinstance(self._covs[ctx.state['cov']], EpochCovariance):
+            fields.append('epoch_rejection')
+        return tuple(fields)
+
+    def normalize_stored_key(self, key: dict[str, Any]) -> None:
+        # <= 0.43.0b6: keyed on 'epoch', and on 'epoch_rejection' regardless of the covariance
+        key.pop('epoch', None)
+        if not isinstance(self._covs.get(key.get('cov')), EpochCovariance):
+            key.pop('epoch_rejection', None)
 
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
         # Only the raw sensor info is used (see build), so pin a canonical
