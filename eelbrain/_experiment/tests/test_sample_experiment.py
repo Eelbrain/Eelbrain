@@ -2801,6 +2801,13 @@ def test_trf_ncrf_dependencies(samples_trf_experiment):
     assert 'annot' in deps  # the parc state masks the source space
     assert 'reference' not in ctx.node._get_key_fields(ctx)
     assert 'parc' in ctx.node._get_key_fields(ctx)
+    # NCRF ignores the inv state, so the request is the same, and the pipeline state is unchanged
+    e.set(inv='free-6-MNE')
+    assert e._trf_options('env', 0., 0.1, 'ncrf', None, None, False) == options
+    assert e._resolve_derivative('trf', options=options).key() == ctx.key()
+    assert e._derivatives.resolve('trf-group-dataset', state={**e.state, 'group': 'all'}, options=options).state['inv'] == ''
+    assert e.get('inv') == 'free-6-MNE-0'
+    e.set(inv='')
     # boosting on sensor data is keyed on the reference
     boosting_ctx = e._resolve_derivative('trf', options=e._trf_options('env', 0., 0.1, 'boosting', None, None, False))
     assert 'reference' in boosting_ctx.node._get_key_fields(boosting_ctx)

@@ -512,7 +512,8 @@ class DependencyNode(Generic[T]):
         declarations targeting this node need not redundantly repeat a
         ``state`` override. The counterpart to :attr:`key_fields`: where
         ``key_fields`` declares polymorphism over state keys, ``fixed_state``
-        pins them.
+        pins them. For a pin that depends on the request's options, see
+        :meth:`override_fixed_state`.
     cache_policy
         Whether this node has a tracked artifact and manifest. The default
         (:attr:`CachePolicy.NEVER`) means it has neither, so
@@ -624,6 +625,19 @@ class DependencyNode(Generic[T]):
             assert self.key_fields is not UNSET
             return self.key_fields
         return fields
+
+    def override_fixed_state(self, options: dict[str, Any]) -> dict[str, Any]:
+        """Pin state entries depending on the request's key options.
+
+        Override this when a pin depends on an option — for example a node that
+        always uses sensor data for some values of an ``estimator`` option, so
+        that ``inv`` does not apply. Return the entries to force in addition to
+        the static :attr:`fixed_state`.
+        """
+        return {}
+
+    def _get_fixed_state(self, options: dict[str, Any]) -> dict[str, Any]:
+        return {**self.fixed_state, **self.override_fixed_state(options)}
 
     def override_key_options(self, ctx: Request) -> tuple[str, ...] | None:
         """Dynamically choose the options that enter the cache key for this request.
@@ -1520,7 +1534,7 @@ class Request(Generic[T]):
         # key_fields. Every node must declare one or the other (an Input with
         # no identity fields declares key_fields=()); a node whose identity
         # fields and fixed_state are both empty is not read-restricted.
-        allowed = frozenset(node._get_key_fields(self)) | frozenset(node.fixed_state)
+        allowed = frozenset(node._get_key_fields(self)) | frozenset(node._get_fixed_state(options))
         self._restricted_state = _RestrictedStateView(state, allowed) if allowed else None
         with self._state_check_context():
             node.validate_options(self)
@@ -2321,7 +2335,7 @@ class DerivativeRegistry:
         return Request(
             node=node,
             registry=self,
-            state={**(state or {}), **node.fixed_state},
+            state={**(state or {}), **node._get_fixed_state(options)},
             options=options,
             view_options=view_options,
             controls=controls,
@@ -2467,10 +2481,10 @@ class DerivativeRegistry:
         # collect child key fields
         fields = set(child._get_key_fields(dep_ctx))
         # collect parent key fields
-        pinned = set(dep.state or ()) | set(child.fixed_state)
+        pinned = set(dep.state or ()) | set(child._get_fixed_state(dep_ctx.options))
         parent = ctx.node
         parent_fields = parent._get_key_fields(ctx)
-        coverage = set(parent_fields) | set(parent.fixed_state)
+        coverage = set(parent_fields) | set(parent._get_fixed_state(ctx.options))
         missing = fields.difference(pinned | coverage)
         if missing:
             raise RuntimeError(f"{parent.name!r} depends on {child.name!r}, whose output depends on state field(s) {missing}, but {parent.name!r} neither keys or pins these on this edge. Fix by adding {missing} to {parent.name!r}.key_fields, or pin it via Dependency({child.name!r}, state=...).")

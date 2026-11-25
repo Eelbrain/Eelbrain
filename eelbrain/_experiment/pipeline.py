@@ -1396,9 +1396,7 @@ class Pipeline(StateModel):
         # Resolve the data kind against the analysis space (inv state) and the estimator.
         est = self._estimators[estimator]
         if est.requires_sensor_space:
-            if inv := self.get('inv'):
-                raise ValueError(f"{inv=} for {estimator=}: {estimator} uses sensor data and localizes internally; set inv='' for sensor-space analysis")
-            elif data is not None:
+            if data is not None:
                 raise ValueError(f"{data=}: estimator {estimator!r} uses all sensor data; leave data unset")
             data_string = 'sensor'
         else:
@@ -1442,8 +1440,7 @@ class Pipeline(StateModel):
             (e.g. ``'eeg.rms'``/``'eeg.mean'``). The default (``None``) uses
             :attr:`default_data`. The analysis *space* is set by the ``inv``
             state (``inv=''`` for sensor space; a non-empty inverse for source
-            space); in source space leave ``data`` unset. NCRF requires
-            ``inv=''`` and leaves ``data`` unset. In source space, the ``parc``
+            space); in source space leave ``data`` unset. In source space, the ``parc``
             state masks the source space: sources labeled ``"unknown"`` are
             excluded.
         samplingrate

@@ -223,7 +223,17 @@ def _normalize_trf_options(options: dict) -> None:
     options.update(x=x.sorted(), tstart=tstart, tstop=tstop)
 
 
-class TRFDerivative(Derivative[object]):
+class EstimatorNode:
+    "Mixin for nodes with an ``estimator`` option"
+    estimators: dict[str, Estimator]
+
+    def override_fixed_state(self, options: dict[str, Any]) -> dict[str, Any]:
+        if self.estimators[options['estimator']].requires_sensor_space:
+            return {'inv': ''}
+        return {}
+
+
+class TRFDerivative(EstimatorNode, Derivative[object]):
     """Fit and cache a TRF for one subject
 
     Parameters
@@ -530,7 +540,7 @@ _TRF_DATASET_OPTIONS = {
 }
 
 
-class TRFDatasetDerivative(UncachedDerivative[Dataset]):
+class TRFDatasetDerivative(EstimatorNode, UncachedDerivative[Dataset]):
     """Assemble one subject's TRF result(s) into a :class:`Dataset`
 
     Wraps the cached :class:`TRFDerivative` result into a single-case dataset of
@@ -624,7 +634,7 @@ class TRFDatasetDerivative(UncachedDerivative[Dataset]):
         return self.apply_view_options(ctx, Dataset())
 
 
-class TRFGroupDatasetDerivative(UncachedDerivative[Dataset]):
+class TRFGroupDatasetDerivative(EstimatorNode, UncachedDerivative[Dataset]):
     """Combine per-subject TRF datasets for a group into one :class:`Dataset`
 
     Parameters
@@ -722,7 +732,7 @@ class TRFGroupDatasetDerivative(UncachedDerivative[Dataset]):
         return self.apply_view_options(ctx, combine(dss))
 
 
-class TRFModelTestDerivative(Derivative[Any]):
+class TRFModelTestDerivative(EstimatorNode, Derivative[Any]):
     """Cache a statistical comparison of TRF model-fit metrics.
 
     The derivative depends on group-level metric datasets for the test and,

@@ -1813,6 +1813,41 @@ def test_edge_key_coverage_dynamic_fields():
     assert registry.resolve('parent', state={'subject': 's1', 'mode': 'a'}).load() == 'x'
 
 
+def test_override_fixed_state():
+    "A pin that depends on an option applies to every request for the node, and covers the field on edges to it"
+    root, registry = make_empty_registry()
+
+    class Child(_Leaf):
+        name = 'child'
+        key_fields = ('subject', 'mode')
+        key_options = {'pin': False}
+
+        def override_fixed_state(self, options: dict) -> dict:
+            if options['pin']:
+                return {'mode': 'fixed'}
+            return {}
+
+    class Parent(_Leaf):
+        name = 'parent'
+        key_fields = ('subject',)
+
+        def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
+            return (Dependency('child', options={'pin': True}),)
+
+        def build(self, ctx: Request) -> str:
+            return ctx.load('child')
+
+    registry.register(Child(root))
+    registry.register(Parent(root))
+    state = {'subject': 's1', 'mode': 'a'}
+    assert registry.resolve('child', state=state).state['mode'] == 'a'
+    pinned = registry.resolve('child', state=state, options={'pin': True})
+    assert pinned.state['mode'] == 'fixed'
+    assert pinned.key() == registry.resolve('child', state={'subject': 's1', 'mode': 'b'}, options={'pin': True}).key()
+    # the child pins 'mode' → covered even though the parent does not key on it
+    assert registry.resolve('parent', state=state).load() == 'x'
+
+
 def test_edge_key_coverage_enforces_uncached_child():
     root, registry = make_empty_registry()
 
