@@ -1128,9 +1128,11 @@ class Pipeline(StateModel):
         """Resolve the ``data`` argument into a :class:`DataSpec` for analysis.
 
         :class:`DataSpec` parses the value; this method supplies the default for
-        ``data=None`` and checks the parsed *space* against the ``inv`` state
-        (``inv=''`` → sensor, non-empty → source). Must be called after
-        ``**state`` has been applied so that ``self.get('inv')`` is current.
+        ``data=None`` from the ``inv`` state (``inv=''`` → sensor, non-empty →
+        source). Explicit sensor data selects sensor space regardless of
+        ``inv`` (nodes do not use ``inv`` for sensor data, or pin ``inv=''``);
+        source data requires an inverse. Must be called after ``**state`` has
+        been applied so that ``self.get('inv')`` is current.
 
         Parameters
         ----------
@@ -1143,9 +1145,7 @@ class Pipeline(StateModel):
         if data is None:
             data = 'source' if source_space else self._default_data
         spec = DataSpec.coerce(data)
-        if source_space and not spec.source:
-            raise ValueError(f"data={data!r} is sensor-space data, but the analysis is in source space (inv={self.get('inv')!r}); set inv='' for sensor-space analysis")
-        if not source_space and spec.source:
+        if spec.source and not source_space:
             raise ValueError(f"data={data!r} is source-space data, but the analysis is in sensor space (inv=''); set a non-empty inverse for source-space analysis")
         if spec.sensor and spec.string.split('.', 1)[0] == 'sensor':
             raise ValueError(f"data={data!r}: 'sensor' selects all sensor types; specify a single type ('mag', 'grad', 'eeg') for analysis")
@@ -1437,12 +1437,12 @@ class Pipeline(StateModel):
         data
             Sensor-space data *kind* to fit: a sensor type
             (``'meg'``/``'mag'``/``'grad'``/``'eeg'``), optionally aggregated
-            (e.g. ``'eeg.rms'``/``'eeg.mean'``). The default (``None``) uses
-            :attr:`default_data`. The analysis *space* is set by the ``inv``
-            state (``inv=''`` for sensor space; a non-empty inverse for source
-            space); in source space leave ``data`` unset. In source space, the ``parc``
-            state masks the source space: sources labeled ``"unknown"`` are
-            excluded.
+            (e.g. ``'eeg.rms'``/``'eeg.mean'``). The default (``None``) follows
+            the ``inv`` state: :attr:`default_data` in sensor space
+            (``inv=''``), source estimates with a non-empty inverse. Sensor
+            data is always fit in sensor space, regardless of ``inv``. In
+            source space, the ``parc`` state masks the source space: sources
+            labeled ``"unknown"`` are excluded.
         samplingrate
             Samplingrate in Hz for the analysis.
         filter_x
@@ -2303,17 +2303,17 @@ class Pipeline(StateModel):
             number ≥ ``samples`` the cached version is returned, otherwise the
             test is recomputed.
         data
-            Data *kind* to test (the analysis *space* is set by the ``inv``
-            state: ``inv=''`` for sensor space, a non-empty inverse for source
-            space). The default (``None``) uses :attr:`default_data` in sensor
-            space, or the full source estimates in source space. Examples:
+            Data *kind* to test. The default (``None``) follows the ``inv``
+            state: :attr:`default_data` in sensor space (``inv=''``), the full
+            source estimates with a non-empty inverse. Sensor data is always
+            tested in sensor space, regardless of ``inv``. Examples:
 
             - ``None`` with ``inv`` set: spatio-temporal test in source space.
             - ``None`` with ``inv=''``: spatio-temporal test in sensor space
               (using :attr:`default_data`, e.g. ``'meg'`` or ``'eeg'``).
             - ``'source.mean'`` with ``inv`` set: ROI mean time course.
-            - ``'eeg.rms'`` with ``inv=''``: RMS across the EEG sensors.
-            - ``'eeg'`` with ``inv=''``: spatio-temporal test of EEG sensors.
+            - ``'eeg.rms'``: RMS across the EEG sensors.
+            - ``'eeg'``: spatio-temporal test of EEG sensors.
 
         baseline
             Apply baseline correction using this period in sensor space.

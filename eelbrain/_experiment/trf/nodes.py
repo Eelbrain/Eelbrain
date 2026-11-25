@@ -224,11 +224,13 @@ def _normalize_trf_options(options: dict) -> None:
 
 
 class EstimatorNode:
-    "Mixin for nodes with an ``estimator`` option"
+    "Mixin for nodes with ``estimator`` and ``data`` options"
     estimators: dict[str, Estimator]
 
     def override_fixed_state(self, options: dict[str, Any]) -> dict[str, Any]:
-        if self.estimators[options['estimator']].requires_sensor_space:
+        # TRFs of sensor data do not depend on the inv state (an estimator that localizes internally always uses sensor data)
+        data = options['data']
+        if self.estimators[options['estimator']].requires_sensor_space or (data is not None and DataSpec.coerce(data).sensor):
             return {'inv': ''}
         return {}
 

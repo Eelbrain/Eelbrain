@@ -292,6 +292,11 @@ def test_sample(samples_experiment):
     remove(test_manifest)
     _ = e.load_test('a>v', 0.05, 0.2, 0.05, samples=100, data='meg.rms', inv='', baseline=False)
     assert exists(test_manifest)
+    # explicit sensor data selects sensor space regardless of the inv state
+    res_inv = e.load_test('a>v', 0.05, 0.2, 0.05, samples=100, data='meg.rms', inv='free-3-dSPM', baseline=False)
+    assert _test_result_manifest_path(e, 'a>v', 0.05, 0.2, 0.05, samples=100, data='meg.rms', baseline=False) == test_manifest
+    assert_dataobj_equal(res_inv.c1_mean, res.c1_mean)
+    e.set(inv='')
 
     meg_rms = combine(meg.rms('sensor') for meg in megs).mean('case', name='auditory')
     assert_dataobj_equal(res.c1_mean, meg_rms, decimal=21)
@@ -2811,6 +2816,14 @@ def test_trf_ncrf_dependencies(samples_trf_experiment):
     # boosting on sensor data is keyed on the reference
     boosting_ctx = e._resolve_derivative('trf', options=e._trf_options('env', 0., 0.1, 'boosting', None, None, False))
     assert 'reference' in boosting_ctx.node._get_key_fields(boosting_ctx)
+    # explicit sensor data selects sensor space regardless of the inv state
+    mag_ctx = e._resolve_derivative('trf', options=e._trf_options('env', 0., 0.1, 'boosting', 'mag', None, False))
+    e.set(inv='free-6-MNE')
+    assert e._resolve_derivative('trf', options=e._trf_options('env', 0., 0.1, 'boosting', 'mag', None, False)).key() == mag_ctx.key()
+    assert e._trf_options('env', 0., 0.1, 'boosting', None, None, False)['data'] == 'source'
+    e.set(inv='')
+    with pytest.raises(ValueError, match='set a non-empty inverse'):
+        e._trf_options('env', 0., 0.1, 'boosting', 'source', None, False)
     # the dataset nodes key the estimator's extra input fields (dependency_tree validates every edge)
     e._derivatives.resolve('trf-group-dataset', state={**e.state, 'group': 'all'}, options=options).dependency_tree()
     # NCRF results are in source space: morphed to the common brain, and smoothing is available

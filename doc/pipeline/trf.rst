@@ -364,6 +364,7 @@ Both estimators use cross-validation, and share the parameters that determine ho
 
 For :class:`Boosting`, the analysis *space* is determined by the :ref:`state-inv` state, as for evoked analysis:
 with ``inv=''`` the TRF is fit to sensor data, with a non-empty inverse solution it is fit to source-localized data (in source space, the :ref:`state-parc` state masks the source space: sources labeled ``"unknown"`` are excluded).
+Specifying sensor data explicitly (e.g., ``data='eeg'``) always fits sensor data, regardless of ``inv``.
 
 .. py:attribute:: Pipeline.default_data
    :type: str
