@@ -1128,9 +1128,10 @@ class Pipeline(StateModel):
         """Resolve the ``data`` argument into a :class:`DataSpec` for analysis.
 
         :class:`DataSpec` parses the value; this method supplies the default for
-        ``data=None`` and checks the parsed *space* against the ``inv`` state
-        (``inv=''`` → sensor, non-empty → source). Must be called after
-        ``**state`` has been applied so that ``self.get('inv')`` is current.
+        ``data=None`` from the ``inv`` state (``inv=''`` → sensor, non-empty →
+        source). Explicit data selects the space regardless of ``inv`` (nodes
+        do not use ``inv`` for sensor data). Must be called after ``**state``
+        has been applied so that ``self.get('inv')`` is current.
 
         Parameters
         ----------
@@ -1139,15 +1140,10 @@ class Pipeline(StateModel):
             sensor type (``'meg'``/``'mag'``/``'grad'``/``'eeg'``) or
             ``'source'``, optionally with a ``'.mean'``/``'.rms'`` aggregation.
         """
-        source_space = bool(self.get('inv'))
         if data is None:
-            data = 'source' if source_space else self._default_data
+            data = 'source' if self.get('inv') else self._default_data
         spec = DataSpec.coerce(data)
-        if source_space and not spec.source:
-            raise ValueError(f"data={data!r} is sensor-space data, but the analysis is in source space (inv={self.get('inv')!r}); set inv='' for sensor-space analysis")
-        if not source_space and spec.source:
-            raise ValueError(f"data={data!r} is source-space data, but the analysis is in sensor space (inv=''); set a non-empty inverse for source-space analysis")
-        if spec.sensor and spec.string.split('.', 1)[0] == 'sensor':
+        if spec.space == 'sensor':
             raise ValueError(f"data={data!r}: 'sensor' selects all sensor types; specify a single type ('mag', 'grad', 'eeg') for analysis")
         return spec
 
@@ -1185,7 +1181,9 @@ class Pipeline(StateModel):
             type (``'meg'``/``'mag'``/``'grad'``/``'eeg'``), optionally aggregated
             (e.g. ``'eeg.rms'``/``'eeg.mean'``), returns a single :class:`NDVar`;
             ``False`` returns :class:`mne.Epochs` with key ``'epochs'``. In source
-            space (``inv`` set) the source estimates are returned as ``'src'``.
+            space (``inv`` set) the source estimates are returned as ``'src'``;
+            a sensor type, or ``'sensor'`` for all sensor types, loads sensor
+            data regardless of ``inv``.
         reject
             Reject bad trials. If ``True`` (default), bad trials are removed
             from the Dataset. Set to ``False`` to ignore the trial rejection.
@@ -1233,11 +1231,12 @@ class Pipeline(StateModel):
                a non-empty inverse for source space)
 
         """
-        if self.get('inv', **state):  # source space
+        sensor_ndvar = isinstance(ndvar, str) and DataSpec(ndvar).sensor
+        if isinstance(ndvar, str) and not sensor_ndvar:
+            raise ValueError(f"{ndvar=}: to load source estimates use ndvar=True or ndvar=False")
+        if self.get('inv', **state) and not sensor_ndvar:  # source space
             if interpolate_bads or tmin is not None or tmax is not None or tstop is not None:
                 raise ValueError("interpolate_bads/tmin/tmax/tstop are not available for source-space epochs; set inv='' for sensor space")
-            if isinstance(ndvar, str):
-                raise ValueError(f"{ndvar=}: a data-kind ndvar is only valid for sensor-space epochs; in source space use ndvar=True or ndvar=False")
             self._current_source_parc()
             options = {
                 'baseline': baseline,
@@ -1256,7 +1255,7 @@ class Pipeline(StateModel):
         if morph:
             raise ValueError(f"{morph=}: morphing is not available for sensor-space epochs; set a non-empty inv for source space")
         if isinstance(ndvar, str):
-            data = self._resolve_data(ndvar)
+            data = DataSpec(ndvar)
             node_ndvar = 'both' if keep_mne else True
         elif ndvar:
             data = DataSpec('sensor')
@@ -1393,12 +1392,9 @@ class Pipeline(StateModel):
         """
         if state:
             self.set(**state)
-        # Resolve the data kind against the analysis space (inv state) and the estimator.
         est = self._estimators[estimator]
-        if est.requires_sensor_space:
-            if inv := self.get('inv'):
-                raise ValueError(f"{inv=} for {estimator=}: {estimator} uses sensor data and localizes internally; set inv='' for sensor-space analysis")
-            elif data is not None:
+        if est.requires_sensor_space:  # uses sensor data regardless of inv
+            if data is not None:
                 raise ValueError(f"{data=}: estimator {estimator!r} uses all sensor data; leave data unset")
             data_string = 'sensor'
         else:
@@ -1439,13 +1435,12 @@ class Pipeline(StateModel):
         data
             Sensor-space data *kind* to fit: a sensor type
             (``'meg'``/``'mag'``/``'grad'``/``'eeg'``), optionally aggregated
-            (e.g. ``'eeg.rms'``/``'eeg.mean'``). The default (``None``) uses
-            :attr:`default_data`. The analysis *space* is set by the ``inv``
-            state (``inv=''`` for sensor space; a non-empty inverse for source
-            space); in source space leave ``data`` unset. NCRF requires
-            ``inv=''`` and leaves ``data`` unset. In source space, the ``parc``
-            state masks the source space: sources labeled ``"unknown"`` are
-            excluded.
+            (e.g. ``'eeg.rms'``/``'eeg.mean'``). The default (``None``) follows
+            the ``inv`` state: :attr:`default_data` in sensor space
+            (``inv=''``), source estimates with a non-empty inverse. Sensor
+            data is always fit in sensor space, regardless of ``inv``. In
+            source space, the ``parc`` state masks the source space: sources
+            labeled ``"unknown"`` are excluded.
         samplingrate
             Samplingrate in Hz for the analysis.
         filter_x
@@ -1753,7 +1748,8 @@ class Pipeline(StateModel):
             (e.g. ``'eeg.rms'``/``'eeg.mean'``), returns a single :class:`NDVar`;
             ``False`` returns the :class:`mne.Evoked` objects as ``'evoked'``. In
             source space (``inv`` set) the source estimates are returned as
-            ``'src'``.
+            ``'src'``; a sensor type, or ``'sensor'`` for all sensor types, loads
+            sensor data regardless of ``inv``.
         cat
             Only load data for these cells (cells of model).
         samplingrate
@@ -1799,11 +1795,12 @@ class Pipeline(StateModel):
         """
         subject, group = self._process_subject_arg(subjects, state)
         model = self._eval_model(model)
-        if inv := self.get('inv'):  # source space
+        sensor_ndvar = isinstance(ndvar, str) and DataSpec(ndvar).sensor
+        if isinstance(ndvar, str) and not sensor_ndvar:
+            raise ValueError(f"{ndvar=}: to load source estimates use ndvar=True or ndvar=False")
+        if self.get('inv') and not sensor_ndvar:  # source space
             if interpolate_bads:
                 raise ValueError("interpolate_bads not available for source-space data; set inv='' for sensor space")
-            if isinstance(ndvar, str):
-                raise ValueError(f"{ndvar=} with {inv=}: a data-kind ndvar is only valid for sensor-space evoked; in source space use ndvar=True or ndvar=False")
             self._current_source_parc()
             if morph is None:
                 morph = group is not None and bool(ndvar)
@@ -1826,7 +1823,7 @@ class Pipeline(StateModel):
         if morph:
             raise ValueError(f"{morph=}: morphing is not available for sensor-space evoked; set a non-empty inv for source space")
         if isinstance(ndvar, str):
-            data = self._resolve_data(ndvar)
+            data = DataSpec(ndvar)
             node_ndvar = 'both' if keep_mne else True
         elif ndvar:
             data = DataSpec('sensor')
@@ -2306,17 +2303,17 @@ class Pipeline(StateModel):
             number ≥ ``samples`` the cached version is returned, otherwise the
             test is recomputed.
         data
-            Data *kind* to test (the analysis *space* is set by the ``inv``
-            state: ``inv=''`` for sensor space, a non-empty inverse for source
-            space). The default (``None``) uses :attr:`default_data` in sensor
-            space, or the full source estimates in source space. Examples:
+            Data *kind* to test. The default (``None``) follows the ``inv``
+            state: :attr:`default_data` in sensor space (``inv=''``), the full
+            source estimates with a non-empty inverse. Sensor data is always
+            tested in sensor space, regardless of ``inv``. Examples:
 
             - ``None`` with ``inv`` set: spatio-temporal test in source space.
             - ``None`` with ``inv=''``: spatio-temporal test in sensor space
               (using :attr:`default_data`, e.g. ``'meg'`` or ``'eeg'``).
             - ``'source.mean'`` with ``inv`` set: ROI mean time course.
-            - ``'eeg.rms'`` with ``inv=''``: RMS across the EEG sensors.
-            - ``'eeg'`` with ``inv=''``: spatio-temporal test of EEG sensors.
+            - ``'eeg.rms'``: RMS across the EEG sensors.
+            - ``'eeg'``: spatio-temporal test of EEG sensors.
 
         baseline
             Apply baseline correction using this period in sensor space.

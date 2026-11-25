@@ -37,7 +37,7 @@ class Estimator(Configuration):
     # the response, loaded by the TRF node and passed as keyword arguments.
     extra_inputs: tuple[str, ...] = ()
     extra_input_fields: tuple[str, ...] = ()
-    # Whether the estimator requires sensor-space data (inv=''; e.g., NCRF)
+    # Whether the estimator requires sensor-space data (e.g., NCRF)
     requires_sensor_space: bool = False
     # Fit-quality metric columns this estimator contributes to the TRFs Dataset.
     metric_keys: tuple[str, ...] = ()
@@ -315,8 +315,9 @@ class NCRF(Estimator):
 
     Fits the TRF directly in source space from sensor data using the ``ncrf``
     package. The ``data`` argument of :meth:`Pipeline.load_trf` must be left
-    unset for NCRF (sensor data is used and localized internally), and the
-    forward solution and noise covariance are loaded automatically.
+    unset for NCRF (sensor data is used and localized internally, regardless
+    of the ``inv`` state), and the forward solution and noise covariance are
+    loaded automatically.
 
     Parameters
     ----------
