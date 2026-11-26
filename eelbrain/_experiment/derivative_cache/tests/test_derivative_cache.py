@@ -767,6 +767,110 @@ def test_nested_load_reuses_cached_derivative_validation():
     assert registry.resolve('pair').load() == ('beta', 'beta')
 
 
+def test_nested_load_reuses_dependency_descriptions():
+    """A dependency is described once per load, but again once an artifact that it describes was written."""
+    root, registry = make_empty_registry()
+    source_path = Path(root) / 'source.txt'
+    source_path.write_text('alpha')
+
+    class CountingSource(Input[str]):
+        name = 'counting-source'
+        key_fields = ()
+        fingerprint_calls = 0
+
+        def path(self, ctx: Request) -> Path:
+            return source_path
+
+        def fingerprint(self, ctx: Request) -> dict[str, str]:
+            self.fingerprint_calls += 1
+            return {'value': source_path.read_text()}
+
+        def load(self, ctx: Request) -> str:
+            return source_path.read_text()
+
+    class Concatenated(Derivative[str]):
+        "Concatenates its dependencies"
+        key_fields = ()
+        cache_suffix = '.txt'
+
+        def __init__(self, name: str, *dependencies: str):
+            self.name = name
+            self._dependencies = dependencies
+            self.build_calls = 0
+
+        def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
+            return tuple(Dependency(name) for name in self._dependencies)
+
+        def build(self, ctx: Request) -> str:
+            self.build_calls += 1
+            return ''.join(ctx.load(name) for name in self._dependencies)
+
+        def load(self, ctx: Request, path: Path) -> str:
+            return path.read_text()
+
+        def save(self, ctx: Request, path: Path, value: str) -> None:
+            path.write_text(value)
+
+    class UncachedConcatenated(UncachedDerivative[str], Concatenated):
+        pass
+
+    class Scaled(Concatenated):
+        "Appears to its dependents through its artifact, as it currently is on disk"
+        dependency_fingerprint_from_artifact = True
+        factor = 1
+
+        def fingerprint(self, ctx: Request) -> dict[str, int]:
+            return {'factor': self.factor}
+
+        def build(self, ctx: Request) -> str:
+            return super().build(ctx) * self.factor
+
+        def artifact_metadata(self, ctx: Request, value: str) -> dict[str, int]:
+            return {'length': len(value)}
+
+        def dependency_fingerprint(self, ctx: Request, view: str | None = None) -> dict[str, int]:
+            return {'length': ctx.artifact_metadata.get('length')}
+
+    class Ensuring(UncachedConcatenated):
+        "Brings 'scaled' up to date while being described"
+
+        def dependency_fingerprint(self, ctx: Request, view: str | None = None) -> dict:
+            ctx.ensure('scaled')
+            return {}
+
+    source = CountingSource()
+    scaled = Scaled('scaled', 'counting-source')
+    second = Concatenated('second', 'scaled')
+    fourth = Concatenated('fourth', 'group')
+    for node in (
+            source, scaled, second, fourth,
+            Concatenated('first', 'scaled'),
+            UncachedConcatenated('pair', 'first', 'scaled', 'second'),
+            Ensuring('ensuring'),
+            UncachedConcatenated('group', 'scaled', 'ensuring'),
+            Concatenated('third', 'group'),
+            UncachedConcatenated('group-pair', 'third', 'fourth'),
+    ):
+        registry.register(node)
+    registry.resolve('pair').load()  # warm the cache
+
+    # The source is reached from three validated artifacts ('first', 'scaled' and 'second'), but fingerprinted once
+    source.fingerprint_calls = 0
+    registry.resolve('pair').load()
+    assert source.fingerprint_calls == 1
+
+    # 'first' is validated with the stale 'scaled', which the pair then rebuilds; 'second' has to see the rebuilt one
+    scaled.factor = 2
+    registry.resolve('pair').load()
+    assert second.build_calls == 2
+
+    # 'scaled' is rebuilt while 'group' is being described for 'third', after 'group' has already described the stale one; 'fourth' has to see the rebuilt one
+    registry.resolve('group-pair').load()  # warm the cache
+    scaled.factor = 3
+    registry.resolve('group-pair').load()
+    assert fourth.build_calls == 2
+
+
 def test_restricted_state_get_is_checked():
     root, registry, _ = make_source_registry()
 
