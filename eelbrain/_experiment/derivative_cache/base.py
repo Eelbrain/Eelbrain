@@ -504,9 +504,10 @@ class DependencyNode(Generic[T]):
         declarations.
     fixed_state
         State entries that this node always forces to specific values,
-        regardless of caller-provided state. Applied by the registry on top
-        of any incoming state when this node is resolved, so conflicting
-        caller state is overridden. Use this when the node name encodes a
+        regardless of caller-provided state. Applied on top of any incoming
+        state by every :class:`Request` for this node (see
+        :attr:`Request.fixed_state`), so conflicting caller state is
+        overridden. Use this when the node name encodes a
         specific state value — e.g. a raw-processing node that always
         implies ``state['raw'] == raw_name`` — so that :class:`Dependency`
         declarations targeting this node need not redundantly repeat a
@@ -631,13 +632,26 @@ class DependencyNode(Generic[T]):
 
         Override this when a pin depends on an option — for example a node that
         always uses sensor data for some values of an ``estimator`` option, so
-        that ``inv`` does not apply. Return the entries to force in addition to
-        the static :attr:`fixed_state`.
+        that ``inv`` does not apply.
+
+        Called once per request, after :class:`OptionSpec` normalization and
+        before :meth:`validate_options` (which already reads the pinned state),
+        so it sees normalized values of the individual options, but not the
+        result of normalization across options. The result must depend on
+        ``options`` only.
+
+        Parameters
+        ----------
+        options
+            The request's key options.
+
+        Returns
+        -------
+        fixed_state
+            State entries to force in addition to the static :attr:`fixed_state`
+            (see :attr:`Request.fixed_state`).
         """
         return {}
-
-    def _get_fixed_state(self, options: dict[str, Any]) -> dict[str, Any]:
-        return {**self.fixed_state, **self.override_fixed_state(options)}
 
     def override_key_options(self, ctx: Request) -> tuple[str, ...] | None:
         """Dynamically choose the options that enter the cache key for this request.
@@ -1470,7 +1484,8 @@ class Request(Generic[T]):
     state
         Fully resolved pipeline state for this request. State defines the
         semantic graph context for the request and propagates automatically to
-        nested dependency loads unless a dependency overrides it.
+        nested dependency loads unless a dependency overrides it. The state
+        entries that ``node`` pins (:attr:`fixed_state`) are applied on top.
     options
         Options declared by ``node`` that affect how the artifact is built.
         These options are node-local: they affect the target node, and only
@@ -1481,6 +1496,13 @@ class Request(Generic[T]):
     controls
         Explicit request controls that are not node options, such as
         permission to overwrite protected artifacts.
+
+    Attributes
+    ----------
+    fixed_state
+        State entries that ``node`` pins for this request: its static
+        :attr:`~DependencyNode.fixed_state` and the result of
+        :meth:`~DependencyNode.override_fixed_state`.
 
     Notes
     -----
@@ -1505,8 +1527,6 @@ class Request(Generic[T]):
         self.registry = registry
         self.root = registry.root
         self.datatype = registry.datatype
-        self._state = state
-        self.state = state
         self.options = options
         self.view_options = view_options
         self.controls = frozenset(controls)
@@ -1519,6 +1539,8 @@ class Request(Generic[T]):
             for option, spec in declared.items():
                 if isinstance(spec, OptionSpec):
                     values[option] = spec.validated(self, option, values[option])
+        self.fixed_state = {**node.fixed_state, **node.override_fixed_state(self.options)}
+        self._state = self.state = {**state, **self.fixed_state}
         self._key: dict[str, Any] | None = None
         self._base_artifact_path: Path | None = None
         self._artifact_path: Path | None = None
@@ -1534,8 +1556,8 @@ class Request(Generic[T]):
         # key_fields. Every node must declare one or the other (an Input with
         # no identity fields declares key_fields=()); a node whose identity
         # fields and fixed_state are both empty is not read-restricted.
-        allowed = frozenset(node._get_key_fields(self)) | frozenset(node._get_fixed_state(options))
-        self._restricted_state = _RestrictedStateView(state, allowed) if allowed else None
+        allowed = frozenset((*node._get_key_fields(self), *self.fixed_state))
+        self._restricted_state = _RestrictedStateView(self._state, allowed) if allowed else None
         with self._state_check_context():
             node.validate_options(self)
         if isinstance(node, Derivative) and node.cache_policy != CachePolicy.NEVER:
@@ -1674,7 +1696,7 @@ class Request(Generic[T]):
         state subset covers the effective key fields, which suffices to
         re-resolve the dependency subtree (see
         :meth:`DerivativeRegistry._check_edge_key_coverage`). ``fixed_state``
-        is not stored; :meth:`DerivativeRegistry.resolve` re-applies it.
+        is not stored; the reconstructed request re-applies it.
         """
         fields = self.node._get_key_fields(self)
         state = canonical_state_subset(self._state, fields)
@@ -1731,7 +1753,7 @@ class Request(Generic[T]):
                 # Cache migration for a node that removed a state field from its key. Here, the field is removed from
                 # the stored key to keep dependents valid, unless the node now pins it to a different value
                 stored_key = stored['key']
-                pinned = self.registry.canonicalize(self.node._get_fixed_state(self.options))
+                pinned = self.registry.canonicalize(self.fixed_state)
                 for name in stored_key.keys() - out['key'].keys() - {'options'}:
                     if name not in pinned or pinned[name] == stored_key[name]:
                         del stored_key[name]
@@ -2343,7 +2365,7 @@ class DerivativeRegistry:
         return Request(
             node=node,
             registry=self,
-            state={**(state or {}), **node._get_fixed_state(options)},
+            state=state or {},
             options=options,
             view_options=view_options,
             controls=controls,
@@ -2489,10 +2511,10 @@ class DerivativeRegistry:
         # collect child key fields
         fields = set(child._get_key_fields(dep_ctx))
         # collect parent key fields
-        pinned = set(dep.state or ()) | set(child._get_fixed_state(dep_ctx.options))
+        pinned = set(dep.state or ()) | set(dep_ctx.fixed_state)
         parent = ctx.node
         parent_fields = parent._get_key_fields(ctx)
-        coverage = set(parent_fields) | set(parent._get_fixed_state(ctx.options))
+        coverage = set(parent_fields) | set(ctx.fixed_state)
         missing = fields.difference(pinned | coverage)
         if missing:
             raise RuntimeError(f"{parent.name!r} depends on {child.name!r}, whose output depends on state field(s) {missing}, but {parent.name!r} neither keys or pins these on this edge. Fix by adding {missing} to {parent.name!r}.key_fields, or pin it via Dependency({child.name!r}, state=...).")

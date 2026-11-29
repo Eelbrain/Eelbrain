@@ -230,7 +230,7 @@ class EstimatorNode:
     def override_fixed_state(self, options: dict[str, Any]) -> dict[str, Any]:
         # TRFs of sensor data do not depend on the inv state (an estimator that localizes internally always uses sensor data)
         data = options['data']
-        if self.estimators[options['estimator']].requires_sensor_space or (data is not None and DataSpec.coerce(data).sensor):
+        if self.estimators[options['estimator']].requires_sensor_space or (data is not None and data.sensor):
             return {'inv': ''}
         return {}
 
