@@ -53,6 +53,35 @@ def get_source_dim(ndvar):
         raise TypeError(f"{ndvar=}; needs to be NDVar or surface-based SourceSpace")
 
 
+class BrainFigure(matplotlib.figure.Figure):
+    "Display the current rendering of a Brain in a matplotlib figure (for interactive notebooks)"
+
+    def __init__(self, brain: Brain):
+        dpi = matplotlib.rcParams['figure.dpi']
+        width, height = brain.plotter.window_size
+        matplotlib.figure.Figure.__init__(self, (width / dpi, height / dpi), dpi)
+        ax = self.add_axes((0, 0, 1, 1))
+        ax.set_axis_off()
+        self._brain = brain
+        self._image = ax.imshow(brain.screenshot())
+        self._image_stale = False
+        # redraw whenever the brain re-renders (data, time, camera, ...)
+        brain.plotter.add_on_render_callback(self._on_render)
+
+    def _on_render(self, plotter):
+        if self._image_stale:  # includes the render for the screenshot itself
+            return
+        self._image_stale = True
+        self.canvas.draw_idle()
+
+    def draw(self, renderer):
+        # Retrieve the image only when the figure is drawn, because one update of the brain can render several times
+        if self._image_stale:
+            self._image.set_data(self._brain.screenshot())
+            self._image_stale = False
+        matplotlib.figure.Figure.draw(self, renderer)
+
+
 class Brain(TimeSlicer, mne.viz.Brain):
     """:class:`mne.viz.Brain` subclass returned by :mod:`plot.brain` functions
 
@@ -123,6 +152,11 @@ class Brain(TimeSlicer, mne.viz.Brain):
     run
         Run the Eelbrain GUI app (default is True for interactive plotting and
         False in scripts).
+    interactive
+        Make the brain interactive when it is displayed in a notebook: in
+        `marimo <https://marimo.io>`_, the displayed image is updated whenever
+        the brain changes (e.g., when the time is set through a linked plot).
+        The default is ``False`` and can be changed with :func:`configure`.
 
     Notes
     -----
@@ -174,7 +208,12 @@ class Brain(TimeSlicer, mne.viz.Brain):
             source_space: SourceSpace = None,
             show: bool = True,
             run: bool = None,
+            interactive: bool = None,
     ):
+        if interactive is None:
+            interactive = CONFIG['interactive']
+        self.__interactive = interactive
+        self.__figure = None
         self.__data = []
         self.__n_layers = 0
         self.__annot = None
@@ -278,8 +317,17 @@ class Brain(TimeSlicer, mne.viz.Brain):
         else:
             print(repr(self))
 
+    def _mime_(self) -> tuple[str, str | bytes]:
+        "Display protocol of marimo"
+        if not self.__interactive:
+            return 'image/png', self._repr_png_()
+        import marimo
+        if self.__figure is None:
+            self.__figure = BrainFigure(self)
+        return marimo.mpl.interactive(self.__figure)._mime_()
+
     def _repr_png_(self) -> bytes:
-        "PNG representation (e.g., for marimo notebooks)"
+        "PNG representation for notebooks that use neither IPython nor marimo"
         buf = BytesIO()
         imsave(buf, self.screenshot(), format='png')
         return buf.getvalue()
