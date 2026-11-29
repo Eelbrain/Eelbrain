@@ -296,6 +296,10 @@ def test_sample(samples_experiment):
     res_inv = e.load_test('a>v', 0.05, 0.2, 0.05, samples=100, data='meg.rms', inv='free-3-dSPM', baseline=False)
     assert _test_result_manifest_path(e, 'a>v', 0.05, 0.2, 0.05, samples=100, data='meg.rms', baseline=False) == test_manifest
     assert_dataobj_equal(res_inv.c1_mean, res.c1_mean)
+    assert_dataobj_equal(e.load_evoked(ndvar='mag'), e.load_evoked(ndvar='mag', inv=''))
+    assert_dataobj_equal(e.load_epochs(ndvar='mag', inv='free-3-dSPM'), e.load_epochs(ndvar='mag', inv=''))
+    with pytest.raises(ValueError, match='to load source estimates'):
+        e.load_evoked(ndvar='source', inv='free-3-dSPM')
     e.set(inv='')
 
     meg_rms = combine(meg.rms('sensor') for meg in megs).mean('case', name='auditory')
