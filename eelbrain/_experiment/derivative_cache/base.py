@@ -1759,15 +1759,22 @@ class Request(Generic[T]):
             out['view'] = view
         if isinstance(self.node, Derivative) and self.node.cache_policy != CachePolicy.NEVER:
             out['key'] = self.key()
-            if self.node.removed_key_fields and stored is not None and isinstance(stored.get('key'), dict):
-                # Cache migration (see DependencyNode.removed_key_fields): the field is removed from the stored key to keep dependents valid, unless the node now pins it to a different value
-                stored_key = stored['key']
-                pinned = self.registry.canonicalize(self.fixed_state)
-                for name in self.node.removed_key_fields:
-                    if name in stored_key and name not in out['key'] and (name not in pinned or pinned[name] == stored_key[name]):
-                        del stored_key[name]
+            if stored is not None and isinstance(stored.get('key'), dict):
+                self._migrate_stored_key(stored['key'])
             out['manifest'] = self.manifest_path.relative_to(self.registry.cache_dir).as_posix()
         return out
+
+    def _migrate_stored_key(self, stored_key: dict[str, Any]) -> None:
+        """Remove the node's :attr:`~DependencyNode.removed_key_fields` from a stored key of this request, in place.
+
+        A field stays in the key if this request still keys on it, or if the
+        node now pins it to a different value, so that the stored key keeps
+        differing from the current one.
+        """
+        key = self.key()
+        for name in self.node.removed_key_fields:
+            if name in stored_key and name not in key and (name not in self.fixed_state or self.registry.canonicalize(self.fixed_state[name]) == stored_key[name]):
+                del stored_key[name]
 
     def _require_derivative(self) -> Derivative[T]:
         if isinstance(self.node, Derivative):

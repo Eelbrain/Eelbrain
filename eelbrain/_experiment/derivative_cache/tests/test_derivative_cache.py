@@ -1875,14 +1875,17 @@ def test_dropped_key_field():
     child.key_fields = ('subject',)
     # a change in the key that is not declared invalidates
     assert not registry.resolve('parent', state=state).is_valid()
+    assert {entry.category for entry in registry.scan_cache(revalidate=False).entries} == {GCCategory.SUPERSEDED_KEY, GCCategory.STALE_DEPENDENCY}
     child.removed_key_fields = ('mode',)
     # garbage collection: the child's artifact under the old key is superseded, but the parent is not stale
-    report = registry.scan_cache()
-    assert [(entry.category, entry.path) for entry in report.entries] == [(GCCategory.SUPERSEDED_KEY, old_child_path)]
+    for revalidate in (True, False):
+        report = registry.scan_cache(revalidate)
+        assert [(entry.category, entry.path) for entry in report.entries] == [(GCCategory.SUPERSEDED_KEY, old_child_path)]
     # unless the field was dropped because the child now pins it to a different value
     child.fixed_state = {'mode': 'b'}
     assert not registry.resolve('parent', state=state).is_valid()
     assert GCCategory.REVALIDATION_STALE in [entry.category for entry in registry.scan_cache().entries]
+    assert GCCategory.STALE_DEPENDENCY in [entry.category for entry in registry.scan_cache(revalidate=False).entries]
     child.fixed_state = {'mode': 'a'}
     assert registry.resolve('parent', state=state).is_valid()
     # a field added to the key invalidates (the validity check above stored the key without 'mode')
