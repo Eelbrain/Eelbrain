@@ -481,6 +481,7 @@ def brain(
         name: str = None,
         pos: tuple[int, int] = None,
         show: bool = True,
+        interactive: bool = None,
 ):
     """Create a :class:`~plot._brain_object.Brain` object with a data layer
 
@@ -549,6 +550,9 @@ def brain(
         Position of the new window on the screen.
     show
         Show the brain in a window (default ``True``).
+    interactive
+        Make the brain interactive when it is displayed in a notebook (see
+        :class:`~plot._brain_object.Brain`).
 
     Returns
     -------
@@ -608,7 +612,7 @@ def brain(
     if subjects_dir is None:
         subjects_dir = source.subjects_dir
 
-    brain = Brain(subject, hemi, surf, title, cortex, views=views, w=w, h=h, axw=axw, axh=axh, foreground=foreground, background=background, subjects_dir=subjects_dir, name=name, pos=pos, source_space=source, show=show)
+    brain = Brain(subject, hemi, surf, title, cortex, views=views, w=w, h=h, axw=axw, axh=axh, foreground=foreground, background=background, subjects_dir=subjects_dir, name=name, pos=pos, source_space=source, show=show, interactive=interactive)
 
     if ndvar is not None:
         if ndvar.x.dtype.kind == 'b':
@@ -1857,6 +1861,7 @@ def butterfly(
         mask: bool | ColorArg = True,
         xlim: float | tuple[float, float] = None,
         name: str = None,
+        interactive: bool = None,
 ):
     """Shortcut for a Butterfly-plot with a time-linked brain plot
 
@@ -1900,6 +1905,10 @@ def butterfly(
         scalar (default is the full x-axis in the data).
     name
         The window title (default is y.name).
+    interactive
+        Make both plots interactive when they are displayed in a notebook
+        (e.g., click on the butterfly plot to set the time of the brain plot;
+        see :ref:`general-layout-parameters`).
 
     Returns
     -------
@@ -1914,11 +1923,11 @@ def butterfly(
         name = brain_data.name
 
     # butterfly-plot
-    p = Butterfly(bfly_data, vmin=vmin, vmax=vmax, xlim=xlim, h=h, w=w, columns=1, name=name, color='black', ylabel=hemis, axtitle=False)
+    p = Butterfly(bfly_data, vmin=vmin, vmax=vmax, xlim=xlim, h=h, w=w, columns=1, name=name, color='black', ylabel=hemis, axtitle=False, interactive=interactive)
 
     # Brain plot
     brain_h = h * p._layout.dpi
-    p_brain = brain(brain_data, cmap, vmin, vmax, surf, views, hemi, mask=mask, smoothing_steps=smoothing_steps, axh=brain_h, name=name)
+    p_brain = brain(brain_data, cmap, vmin, vmax, surf, views, hemi, mask=mask, smoothing_steps=smoothing_steps, axh=brain_h, name=name, interactive=interactive)
 
     p._auto_position(p_brain)
     p.link_time_axis(p_brain)
