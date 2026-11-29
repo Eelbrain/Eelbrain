@@ -398,7 +398,14 @@ class InvDerivative(Derivative[mne.minimum_norm.InverseOperator]):
     cache_suffix = '-inv.fif'
     removed_key_fields = ('epoch', 'epoch_rejection')  # <= 0.43.0b6
 
-    def __init__(self, covs: dict[str, Covariance], raw, references: dict[str, Reference | None], recordings: frozenset[tuple[str, str, str, str, str]], cache: bool = True):
+    def __init__(
+            self,
+            covs: dict[str, Covariance],
+            raw,
+            references: dict[str, Reference | None],
+            recordings: frozenset[tuple[str, str, str, str, str]],
+            cache: bool = True,
+    ):
         self._covs = covs
         self.raw = raw
         self._references = references
