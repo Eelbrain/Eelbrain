@@ -396,6 +396,7 @@ class FwdDerivative(Derivative[mne.Forward]):
 class InvDerivative(Derivative[mne.minimum_norm.InverseOperator]):
     name = 'inv'
     cache_suffix = '-inv.fif'
+    removed_key_fields = ('epoch', 'epoch_rejection')  # <= 0.43.0b6
 
     def __init__(self, covs: dict[str, Covariance], raw, references: dict[str, Reference | None], recordings: frozenset[tuple[str, str, str, str, str]], cache: bool = True):
         self._covs = covs

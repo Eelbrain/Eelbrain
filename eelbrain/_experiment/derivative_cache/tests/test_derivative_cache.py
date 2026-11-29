@@ -1849,7 +1849,7 @@ def test_override_fixed_state():
 
 
 def test_dropped_key_field():
-    "A node that drops a key field declares that its artifact never depended on it, so artifacts depending on it stay valid"
+    "A node that declares a key field as removed declares that its artifact never depended on it, so artifacts depending on it stay valid"
     root, registry = make_empty_registry()
 
     class Child(_Leaf):
@@ -1873,6 +1873,9 @@ def test_dropped_key_field():
     registry.resolve('parent', state=state).load()
     old_child_path = registry.resolve('child', state=state).artifact_path
     child.key_fields = ('subject',)
+    # a change in the key that is not declared invalidates
+    assert not registry.resolve('parent', state=state).is_valid()
+    child.removed_key_fields = ('mode',)
     # garbage collection: the child's artifact under the old key is superseded, but the parent is not stale
     report = registry.scan_cache()
     assert [(entry.category, entry.path) for entry in report.entries] == [(GCCategory.SUPERSEDED_KEY, old_child_path)]
