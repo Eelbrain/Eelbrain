@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from eelbrain import datasets, plot, _info, NDVar
+from eelbrain.plot._brain_object import BrainFigure
 from eelbrain.testing import hide_plots, requires_mne_testing_data
 
 
@@ -137,6 +138,17 @@ def test_plot_brain(tmp_path):
     cb = p.plot_colorbar()
     cb.close()
     p.close()
+
+    # butterfly plot with time-linked brain
+    p, brain = plot.brain.butterfly(stc, interactive=True)
+    figure = BrainFigure(brain)  # displays the brain in an interactive notebook
+    im_0 = figure._image.get_array().copy()
+    p.set_time(0.090)
+    figure.draw_without_rendering()
+    assert np.array_equal(figure._image.get_array(), brain.screenshot())
+    assert not np.array_equal(figure._image.get_array(), im_0)
+    p.close()
+    brain.close()
 
     image = plot.brain.bin_table(stc, tstart=0.05, tstop=0.07, tstep=0.01, surf='white', mask=False)
     print(repr(image))
