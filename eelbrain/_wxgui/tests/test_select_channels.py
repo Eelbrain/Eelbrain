@@ -4,10 +4,13 @@ from os.path import join
 import mne
 import numpy as np
 import pandas as pd
+import pytest
+import wx
 
 from eelbrain import gui, set_log_level
 from eelbrain.testing import TempDir, gui_test
-from eelbrain._wxgui.select_channels import _minmax_envelope
+from eelbrain._wxgui._ch_types import ch_type_scale
+from eelbrain._wxgui.select_channels import AxesDialog, _minmax_envelope
 
 
 def test_minmax_envelope():
@@ -94,6 +97,23 @@ def test_select_channels():
     frame._decim_auto = True
     frame._update_window()
     assert frame._butterfly_lc['eeg'].get_segments()[0].shape[0] <= n_full
+
+    # fixed y-axis limits are applied with the window update
+    frame._auto_vlim = False
+    frame._type_display_vlims = {'eeg': 5e-5}
+    frame._update_window()
+    assert frame._butterfly_axes[0].get_ylim() == pytest.approx((-50, 50))
+
+    # one dialog for window length, y-axis limits and display resolution
+    dlg = AxesDialog(frame, 30., {'eeg': ch_type_scale('eeg')}, {'eeg': 5e-5}, False, True, False, 4, frame._sfreq, frame._axis_width_px())
+    dlg.window_ctrl.SetValue('10')
+    dlg.vlim_sizer.auto_ctrl.SetValue(True)
+    dlg.OnOk(wx.CommandEvent(wx.wxEVT_BUTTON, wx.ID_OK))
+    assert dlg.window_size == 10
+    assert dlg.auto_vlim is True
+    assert dlg.vlims == {'eeg': pytest.approx(5e-5)}
+    assert (dlg.envelope, dlg.decim_auto, dlg.decim) == (True, False, 4)
+    dlg.Destroy()
 
 
 @gui_test

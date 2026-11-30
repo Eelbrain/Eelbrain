@@ -1740,8 +1740,6 @@ class Frame(NavigableFrame, SharedToolsMenu, FileFrame):
                 self._plot()
         dlg.Destroy()
 
-    OnSetLayout = OnSetVLim  # "Set Layout" and "Set Axis Limits" open the same dialog
-
     def OnShowTopos(self, event):
         self.ShowTopos()
 

@@ -30,7 +30,7 @@ from .history import Action, FileDocument, FileModel, FileFrame
 from .mpl_canvas import FigureCanvasPanel
 from .utils import REValidator
 from ._ch_types import CH_TYPE_COLORS, CH_TYPE_DEFAULT_VLIM_SI, ch_type_scale
-from .select_epochs import VLimDialog
+from .select_epochs import VLimSizer
 
 
 DEFAULT_WINDOW = 30.0  # seconds
@@ -319,7 +319,7 @@ class Frame(NavigableFrame, FileFrame):
         self.t_start = 0.0
         self._window_samples = int(self.window_size * sfreq)
 
-        # Display reduction state (configured via the Layout dialog)
+        # Display reduction state (configured via the axis limits dialog)
         self._envelope = self.config.ReadBool('Display/envelope', True)
         # decim_auto: pick the factor to draw ~1 sample per horizontal pixel
         self._decim_auto = self.config.ReadBool('Display/decim_auto', True)
@@ -391,8 +391,8 @@ class Frame(NavigableFrame, FileFrame):
                 self._events_colorby_choice = choice
                 tb.AddControl(choice)
 
-        btn = wx.Button(tb, wx.ID_ANY, "VLim")
-        btn.SetHelpText("Set y-axis limits for butterfly plots")
+        btn = wx.Button(tb, wx.ID_ANY, "Axes")
+        btn.SetHelpText("Set the window length, y-axis limits and display resolution of the butterfly plots")
         btn.Bind(wx.EVT_BUTTON, self.OnSetVLim)
         tb.AddControl(btn)
 
@@ -812,7 +812,9 @@ class Frame(NavigableFrame, FileFrame):
             if self._auto_vlim:
                 abs_max = float(np.percentile(np.abs(display_data), 99))
                 vlim_display = abs_max if abs_max > 0 else 1.0
-                ax.set_ylim(-vlim_display, vlim_display)
+            else:
+                vlim_display = self._type_display_vlims[ch_type] * scale
+            ax.set_ylim(-vlim_display, vlim_display)
 
         if self._events_ax is not None:
             self._events_ax.set_xlim(t_start, t_end)
@@ -927,22 +929,6 @@ class Frame(NavigableFrame, FileFrame):
         self.canvas.store_canvas()
 
     # --- Event handlers ---
-
-    def OnSetVLim(self, event):
-        type_scales = {ch_type: ch_type_scale(ch_type) for ch_type, _, _ in self.doc.ndvars_by_type}
-        dlg = VLimDialog(self, type_scales, self._type_display_vlims, self._auto_vlim, CH_TYPE_DEFAULT_VLIM_SI)
-        if dlg.ShowModal() == wx.ID_OK:
-            self._auto_vlim = dlg.GetAuto()
-            self._type_display_vlims = dlg.GetVLims()
-            self.config.WriteBool('VLim/auto', self._auto_vlim)
-            for ch_type, vlim_si in self._type_display_vlims.items():
-                self.config.WriteFloat(f'VLim/vlim_{ch_type}', vlim_si)
-            self.config.Flush()
-            if self._auto_vlim:
-                self._update_window()  # recompute from current window data
-            else:
-                self.SetVLim(self._type_display_vlims)
-        dlg.Destroy()
 
     def OnCanvasClick(self, event):
         if event.button != 1 or not event.inaxes:
@@ -1067,9 +1053,15 @@ class Frame(NavigableFrame, FileFrame):
     def OnClearBadChannels(self, event):
         self.model.clear()
 
-    def OnSetLayout(self, event):
-        dlg = LayoutDialog(self, self.window_size, self._envelope, self._decim_auto, self._decim, self._sfreq, self._axis_width_px())
+    def OnSetVLim(self, event):
+        type_scales = {ch_type: ch_type_scale(ch_type) for ch_type, _, _ in self.doc.ndvars_by_type}
+        dlg = AxesDialog(self, self.window_size, type_scales, self._type_display_vlims, self._auto_vlim, self._envelope, self._decim_auto, self._decim, self._sfreq, self._axis_width_px())
         if dlg.ShowModal() == wx.ID_OK:
+            self._auto_vlim = dlg.auto_vlim
+            self._type_display_vlims = dlg.vlims
+            self.config.WriteBool('VLim/auto', self._auto_vlim)
+            for ch_type, vlim_si in self._type_display_vlims.items():
+                self.config.WriteFloat(f'VLim/vlim_{ch_type}', vlim_si)
             self._envelope = dlg.envelope
             self._decim_auto = dlg.decim_auto
             self._decim = dlg.decim
@@ -1085,12 +1077,9 @@ class Frame(NavigableFrame, FileFrame):
                 self._update_scrollbar()
                 self._plot()  # sample count and x-limits change: full re-layout
             else:
-                self._update_window()  # only the displayed point density changes
+                self._update_window()  # only the y-limits and displayed point density change
             self.config.Flush()
         dlg.Destroy()
-
-    def OnUpdateUISetLayout(self, event):
-        event.Enable(True)
 
     def OnClose(self, event):
         if super().OnClose(event):
@@ -1102,21 +1091,26 @@ class Frame(NavigableFrame, FileFrame):
             self.config.Flush()
 
 
-class LayoutDialog(EelbrainDialog):
-    "Display/layout options for the select-channels GUI"
+class AxesDialog(EelbrainDialog):
+    "Window length, y-axis limits and display resolution for the select-channels GUI"
 
     def __init__(
             self,
             parent: wx.Window,
             window_size: float,
+            type_scales: dict[str, tuple[str, float]],
+            type_vlims_si: dict[str, float],
+            auto_vlim: bool,
             envelope: bool,
             decim_auto: bool,
             decim: int,
             sfreq: float,
             width_px: int,
     ):
-        EelbrainDialog.__init__(self, parent, wx.ID_ANY, "Select-Channels Layout")
+        EelbrainDialog.__init__(self, parent, wx.ID_ANY, "Set Axis Limits")
         self.window_size: float | None = None
+        self.auto_vlim: bool | None = None
+        self.vlims: dict[str, float] | None = None  # {ch_type: vlim_si}
         self.envelope: bool | None = None
         self.decim_auto: bool | None = None
         self.decim: int | None = None
@@ -1124,14 +1118,28 @@ class LayoutDialog(EelbrainDialog):
         self._width_px = width_px
 
         sizer = wx.BoxSizer(wx.VERTICAL)
+        bold = self.GetFont().Bold()
 
+        heading = wx.StaticText(self, wx.ID_ANY, "Time axis")
+        heading.SetFont(bold)
+        sizer.Add(heading, flag=wx.BOTTOM, border=5)
         sizer.Add(wx.StaticText(self, wx.ID_ANY, "Window length (s):"))
         validator = REValidator(POS_FLOAT_PATTERN, "Invalid window length: {value}. Need a number > 0.", False)
         self.window_ctrl = wx.TextCtrl(self, wx.ID_ANY, f'{window_size:g}', validator=validator)
         self.window_ctrl.Bind(wx.EVT_TEXT, self.OnRefresh)
         sizer.Add(self.window_ctrl)
 
-        sizer.AddSpacer(8)
+        sizer.AddSpacer(16)
+        heading = wx.StaticText(self, wx.ID_ANY, "Y-axis limits")
+        heading.SetFont(bold)
+        sizer.Add(heading, flag=wx.BOTTOM, border=5)
+        self.vlim_sizer = VLimSizer(self, type_scales, type_vlims_si, auto_vlim, CH_TYPE_DEFAULT_VLIM_SI)
+        sizer.Add(self.vlim_sizer)
+
+        sizer.AddSpacer(16)
+        heading = wx.StaticText(self, wx.ID_ANY, "Display resolution")
+        heading.SetFont(bold)
+        sizer.Add(heading, flag=wx.BOTTOM, border=5)
         self.envelope_ctrl = wx.CheckBox(self, wx.ID_ANY, "Reduce to screen resolution (min/max)")
         self.envelope_ctrl.SetValue(envelope)
         self.envelope_ctrl.SetToolTip("Draw the per-pixel minimum and maximum (fast). Uncheck to draw every channel sample, which shows whether a peak comes from one channel or many.")
@@ -1158,11 +1166,13 @@ class LayoutDialog(EelbrainDialog):
         button_sizer.AddButton(btn)
         button_sizer.AddButton(wx.Button(self, wx.ID_CANCEL))
         button_sizer.Realize()
-        sizer.Add(button_sizer)
+        sizer.Add(button_sizer, flag=wx.TOP, border=10)
 
         self.Bind(wx.EVT_BUTTON, self.OnOk, id=wx.ID_OK)
-        self.SetSizer(sizer)
-        sizer.Fit(self)
+        border_sizer = wx.BoxSizer(wx.VERTICAL)
+        border_sizer.Add(sizer, flag=wx.ALL, border=10)
+        self.SetSizer(border_sizer)
+        border_sizer.Fit(self)
         self._refresh()
 
     def _effective_decim(self) -> int:
@@ -1194,14 +1204,17 @@ class LayoutDialog(EelbrainDialog):
     def OnOk(self, event):
         try:
             window_size = float(self.window_ctrl.GetValue())
+            vlims = self.vlim_sizer.GetVLims()
             decim = int(self.decim_ctrl.GetValue())
         except ValueError:
-            wx.MessageBox("Invalid layout values", "Invalid Layout", wx.OK | wx.ICON_ERROR, self)
+            wx.MessageBox("Invalid values", "Invalid Entry", wx.OK | wx.ICON_ERROR, self)
             return
-        if window_size <= 0 or decim < 1:
-            wx.MessageBox("Window length must be > 0 and decimation factor >= 1", "Invalid Layout", wx.OK | wx.ICON_ERROR, self)
+        if window_size <= 0 or min(vlims.values()) <= 0 or decim < 1:
+            wx.MessageBox("Window length and y-axis limits must be > 0 and decimation factor >= 1", "Invalid Entry", wx.OK | wx.ICON_ERROR, self)
             return
         self.window_size = window_size
+        self.auto_vlim = self.vlim_sizer.GetAuto()
+        self.vlims = vlims
         self.envelope = self.envelope_ctrl.GetValue()
         self.decim_auto = self.auto_ctrl.GetValue()
         self.decim = decim

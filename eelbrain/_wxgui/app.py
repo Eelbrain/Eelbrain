@@ -145,12 +145,10 @@ class App(wx.App):
 
         # View Menu
         m = view_menu = wx.Menu()
-        m.Append(ID.SET_VLIM, "Set Axis Limits... \tCtrl+l", "Change the current figure's axis limits")
+        m.Append(ID.SET_VLIM, "Set Axes and Layout... \tCtrl+l", "Change the current window's axis limits and layout")
         m.Append(ID.LINK_TIME_AXES, "Link Time Axes", "Synchronize the time displayed on figures")
         m.Append(ID.SET_MARKED_CHANNELS, "Mark Channels...", "Mark specific channels in plots")
         m.Append(ID.DRAW_CROSSHAIRS, "Draw &Crosshairs", "Draw crosshairs under the cursor", kind=wx.ITEM_CHECK)
-        m.AppendSeparator()
-        m.Append(ID.SET_LAYOUT, "&Set Layout... \tCtrl+Shift+l", "Change the page layout")
         menu_bar.Append(view_menu, "View")
 
         # Go Menu
@@ -199,7 +197,6 @@ class App(wx.App):
         t.Bind(wx.EVT_MENU, t.OnRedo, id=ID.REDO)
         t.Bind(wx.EVT_MENU, t.OnSave, id=wx.ID_SAVE)
         t.Bind(wx.EVT_MENU, t.OnSaveAs, id=wx.ID_SAVEAS)
-        t.Bind(wx.EVT_MENU, t.OnSetLayout, id=ID.SET_LAYOUT)
         t.Bind(wx.EVT_MENU, t.OnSetMarkedChannels, id=ID.SET_MARKED_CHANNELS)
         t.Bind(wx.EVT_MENU, t.OnSetVLim, id=ID.SET_VLIM)
         t.Bind(wx.EVT_MENU, t.OnSetTime, id=ID.TIME)
@@ -223,7 +220,6 @@ class App(wx.App):
         t.Bind(wx.EVT_UPDATE_UI, t.OnUpdateUIRedo, id=ID.REDO)
         t.Bind(wx.EVT_UPDATE_UI, t.OnUpdateUISave, id=wx.ID_SAVE)
         t.Bind(wx.EVT_UPDATE_UI, t.OnUpdateUISaveAs, id=wx.ID_SAVEAS)
-        t.Bind(wx.EVT_UPDATE_UI, t.OnUpdateUISetLayout, id=ID.SET_LAYOUT)
         t.Bind(wx.EVT_UPDATE_UI, t.OnUpdateUISetMarkedChannels, id=ID.SET_MARKED_CHANNELS)
         t.Bind(wx.EVT_UPDATE_UI, t.OnUpdateUISetVLim, id=ID.SET_VLIM)
         t.Bind(wx.EVT_UPDATE_UI, self.OnUpdateUILinkTimeAxes, id=ID.LINK_TIME_AXES)
@@ -572,10 +568,6 @@ class App(wx.App):
         frame = self._get_active_frame()
         frame.OnSetVLim(event)
 
-    def OnSetLayout(self, event):
-        frame = self._get_active_frame()
-        frame.OnSetLayout(event)
-
     def OnSetMarkedChannels(self, event):
         frame = self._get_active_frame()
         frame.OnSetMarkedChannels(event)
@@ -683,13 +675,6 @@ class App(wx.App):
         frame = self._get_active_frame()
         if frame and hasattr(frame, 'OnUpdateUISaveAs'):
             frame.OnUpdateUISaveAs(event)
-        else:
-            event.Enable(False)
-
-    def OnUpdateUISetLayout(self, event):
-        frame = self._get_active_frame()
-        if frame and hasattr(frame, 'OnUpdateUISetLayout'):
-            frame.OnUpdateUISetLayout(event)
         else:
             event.Enable(False)
 
