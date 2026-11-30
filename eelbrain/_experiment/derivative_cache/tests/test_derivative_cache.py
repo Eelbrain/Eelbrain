@@ -1892,6 +1892,15 @@ def test_dropped_key_field():
     child.fixed_state = {}
     child.key_fields = ('subject', 'mode')
     assert not registry.resolve('parent', state=state).is_valid()
+    # garbage collection: a child that was rebuilt under the new key with a different fingerprint makes the parent stale
+    registry.resolve('parent', state=state).load()
+    child.key_fields = ('subject',)
+    child.fingerprint = lambda ctx: {'version': 2}
+    registry.resolve('child', state=state).load()
+    assert not registry.resolve('parent', state=state).is_valid()
+    for revalidate in (True, False):
+        report = registry.scan_cache(revalidate)
+        assert {entry.category for entry in report.entries} == {GCCategory.SUPERSEDED_KEY, GCCategory.REVALIDATION_STALE if revalidate else GCCategory.STALE_DEPENDENCY}
 
 
 def test_edge_key_coverage_enforces_uncached_child():
