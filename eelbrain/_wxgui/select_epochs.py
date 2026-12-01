@@ -1403,21 +1403,6 @@ class Frame(NavigableFrame, FileFrame):
         if new != old:
             self.model.set_interpolation(epoch, new)
 
-    def OnSetLayout(self, event):
-        if self.long_epochs:
-            dlg = LongLayoutDialog(self, self._rows_per_page, self._seconds_per_row, self._plot_topo)
-            if dlg.ShowModal() == wx.ID_OK:
-                self.config.WriteInt('Layout/n_rows', dlg.rows_per_page)
-                self.config.WriteFloat('Layout/seconds_per_row', dlg.seconds_per_row)
-                self.config.Flush()
-                self._set_layout_long(dlg.topo)
-                self.ShowPage(0)
-            dlg.Destroy()
-            return
-        dlg = LayoutDialog(self, self._rows, self._columns, self._plot_topo)
-        if dlg.ShowModal() == wx.ID_OK:
-            self.SetLayout(dlg.layout, dlg.topo)
-
     def OnSetMarkedChannels(self, event):
         "Mark is represented in sensor names"
         dlg = wx.TextEntryDialog(self, "Please enter channel names separated by "
@@ -1441,42 +1426,45 @@ class Frame(NavigableFrame, FileFrame):
         self.SetPlotStyle(mark=names)
 
     def OnSetVLim(self, event):
+        "Page layout and y-axis limits"
+        type_scales = {ch_type: ch_type_scale(ch_type) for ch_type in self.doc.ch_type_names}
         if self._type_vlims:
-            # Multi-type: per-channel-type dialog
-            type_scales = {ct: ch_type_scale(ct) for ct in self.doc.ch_type_names}
-            dlg = VLimDialog(self, type_scales, self._type_display_vlims, self._auto_vlim, CH_TYPE_DEFAULT_VLIM_SI)
-            if dlg.ShowModal() == wx.ID_OK:
-                self._auto_vlim = dlg.GetAuto()
-                self._type_display_vlims = dlg.GetVLims()
-                self.config.WriteBool('VLim/auto', self._auto_vlim)
-                for ch_type, vlim_si in self._type_display_vlims.items():
-                    self.config.WriteFloat(f'VLim/vlim_{ch_type}', vlim_si)
-                self.config.Flush()
-                self.ShowPage()
-            dlg.Destroy()
+            auto_vlim = self._auto_vlim
+            type_vlims = self._type_display_vlims
         else:
-            # Single-type: text entry in the data's display unit
-            ch_type = self.doc.ch_type_names[0]
-            display_unit, scale = ch_type_scale(ch_type)
-            vlim_si = tuple(self._vlims.values())[0][1]
-            prompt = f"New Y-axis limit ({display_unit}):" if display_unit else "New Y-axis limit:"
-            dlg = wx.TextEntryDialog(self, prompt, "Set Y-Axis Limit", f'{vlim_si * scale:g}')
-            if dlg.ShowModal() == wx.ID_OK:
-                value = dlg.GetValue()
-                try:
-                    vlim = abs(float(value)) / scale
-                except Exception as exception:
-                    msg = wx.MessageDialog(self, str(exception), "Invalid Entry",
-                                           wx.OK | wx.ICON_ERROR)
-                    msg.ShowModal()
-                    msg.Destroy()
-                    raise
-                self.SetVLim(vlim)
-                # Persist so the limit is stable across sessions
-                self._type_display_vlims[ch_type] = vlim
-                self.config.WriteFloat(f'VLim/vlim_{ch_type}', vlim)
-                self.config.Flush()
-            dlg.Destroy()
+            # Single channel type: fixed limit only; SetVLim() may have changed it
+            auto_vlim = None
+            type_vlims = {self.doc.ch_type_names[0]: tuple(self._vlims.values())[0][1]}
+        if self.long_epochs:
+            dlg = LongLayoutDialog(self, self._rows_per_page, self._seconds_per_row, self._plot_topo, type_scales, type_vlims, auto_vlim)
+        else:
+            dlg = LayoutDialog(self, self._rows, self._columns, self._plot_topo, type_scales, type_vlims, auto_vlim)
+        if dlg.ShowModal() == wx.ID_OK:
+            # Y-axis limits; persist so that they are stable across sessions
+            self._type_display_vlims = dlg.vlim_sizer.GetVLims()
+            for ch_type, vlim_si in self._type_display_vlims.items():
+                self.config.WriteFloat(f'VLim/vlim_{ch_type}', vlim_si)
+            if self._type_vlims:
+                self._auto_vlim = dlg.vlim_sizer.GetAuto()
+                self.config.WriteBool('VLim/auto', self._auto_vlim)
+            else:
+                vlim_si = self._type_display_vlims[self.doc.ch_type_names[0]]
+                for key in self._vlims:
+                    self._vlims[key] = (-vlim_si, vlim_si)
+            # Layout
+            page = None  # stay on the current page unless the layout changes
+            if self.long_epochs:
+                if (dlg.rows_per_page, dlg.seconds_per_row, dlg.topo) != (self._rows_per_page, self._seconds_per_row, self._plot_topo):
+                    self.config.WriteInt('Layout/n_rows', dlg.rows_per_page)
+                    self.config.WriteFloat('Layout/seconds_per_row', dlg.seconds_per_row)
+                    self._set_layout_long(dlg.topo)
+                    page = 0
+            elif (dlg.layout, dlg.topo) != ((self._rows, self._columns), self._plot_topo):
+                self._SetLayout(dlg.layout, dlg.topo)
+                page = 0
+            self.config.Flush()
+            self.ShowPage(page)
+        dlg.Destroy()
 
     def OnThreshold(self, event):
         if self.read_only:
@@ -2254,8 +2242,18 @@ class FindNoisyChannelsDialog(EelbrainDialog):
 
 
 class LayoutDialog(EelbrainDialog):
+    "Page layout and y-axis limits (in :attr:`vlim_sizer`, see :class:`VLimSizer`)"
 
-    def __init__(self, parent, rows, columns, topo):
+    def __init__(
+            self,
+            parent: wx.Window,
+            rows: int,
+            columns: int,
+            topo: bool,
+            type_scales: dict[str, tuple[str, float]],
+            type_vlims_si: dict[str, float],
+            auto_vlim: bool | None,
+    ):
         EelbrainDialog.__init__(self, parent, wx.ID_ANY, "Select-Epochs Layout")
         # result attributes
         self.topo = None
@@ -2271,6 +2269,12 @@ class LayoutDialog(EelbrainDialog):
         self.topo_ctrl = wx.CheckBox(self, wx.ID_ANY, "Topographic map")
         self.topo_ctrl.SetValue(topo)
         sizer.Add(self.topo_ctrl)
+
+        sizer.AddSpacer(16)
+        sizer.Add(wx.StaticText(self, wx.ID_ANY, "Y-axis limits:"), flag=wx.BOTTOM, border=5)
+        self.vlim_sizer = VLimSizer(self, type_scales, type_vlims_si, auto_vlim, CH_TYPE_DEFAULT_VLIM_SI)
+        sizer.Add(self.vlim_sizer)
+        sizer.AddSpacer(10)
 
         # buttons
         button_sizer = wx.StdDialogButtonSizer()
@@ -2314,9 +2318,18 @@ class LayoutDialog(EelbrainDialog):
 
 
 class LongLayoutDialog(EelbrainDialog):
-    "Layout dialog for the continuous long-epoch browser"
+    "Page layout and y-axis limits (in :attr:`vlim_sizer`, see :class:`VLimSizer`) for the continuous long-epoch browser"
 
-    def __init__(self, parent, rows_per_page, seconds_per_row, topo):
+    def __init__(
+            self,
+            parent: wx.Window,
+            rows_per_page: int,
+            seconds_per_row: float,
+            topo: bool,
+            type_scales: dict[str, tuple[str, float]],
+            type_vlims_si: dict[str, float],
+            auto_vlim: bool | None,
+    ):
         EelbrainDialog.__init__(self, parent, wx.ID_ANY, "Select-Epochs Layout")
         self.rows_per_page = None
         self.seconds_per_row = None
@@ -2337,6 +2350,12 @@ class LongLayoutDialog(EelbrainDialog):
         self.topo_ctrl = wx.CheckBox(self, wx.ID_ANY, "Topographic map")
         self.topo_ctrl.SetValue(topo)
         sizer.Add(self.topo_ctrl)
+
+        sizer.AddSpacer(16)
+        sizer.Add(wx.StaticText(self, wx.ID_ANY, "Y-axis limits:"), flag=wx.BOTTOM, border=5)
+        self.vlim_sizer = VLimSizer(self, type_scales, type_vlims_si, auto_vlim, CH_TYPE_DEFAULT_VLIM_SI)
+        sizer.Add(self.vlim_sizer)
+        sizer.AddSpacer(10)
 
         button_sizer = wx.StdDialogButtonSizer()
         btn = wx.Button(self, wx.ID_OK)
@@ -2570,22 +2589,43 @@ class ThresholdDialog(EelbrainDialog):
         config.Flush()
 
 
-class VLimDialog(EelbrainDialog):
-    """Y-axis limit dialog for multi-channel-type butterfly plots.
+class VLimSizer(wx.BoxSizer):
+    """Y-axis limit controls for multi-channel-type butterfly plots.
 
     Shows one row per channel type (type label | value field | unit) plus an
     "Automatic" checkbox that disables the fields and lets the frame fit the
     limit to each page's data instead.
+
+    Parameters
+    ----------
+    parent
+        Window that owns the controls.
+    type_scales
+        ``{ch_type: (display_unit, scale)}`` for the channel types to show.
+    type_vlims_si
+        Current limit for each channel type (SI units).
+    auto
+        Current state of the "Automatic" checkbox; ``None`` to hide it (when
+        the frame only supports fixed limits).
+    default_vlims_si
+        Limits restored by the "Defaults" button (SI units).
     """
 
-    def __init__(self, parent, type_scales, type_vlims_si, auto, default_vlims_si):
-        wx.Dialog.__init__(self, parent, wx.ID_ANY, "Set Y-Axis Limits")
-        sizer = wx.BoxSizer(wx.VERTICAL)
+    def __init__(
+            self,
+            parent: wx.Window,
+            type_scales: dict[str, tuple[str, float]],
+            type_vlims_si: dict[str, float],
+            auto: bool | None,
+            default_vlims_si: dict[str, float],
+    ):
+        wx.BoxSizer.__init__(self, wx.VERTICAL)
 
         # Auto checkbox
-        self.auto_ctrl = wx.CheckBox(self, label="Automatic (fit to current page)")
-        self.auto_ctrl.SetValue(auto)
-        sizer.Add(self.auto_ctrl, flag=wx.ALL, border=5)
+        self.auto_ctrl = wx.CheckBox(parent, label="Automatic (fit to current page)")
+        self.auto_ctrl.SetValue(bool(auto))
+        self.auto_ctrl.Show(auto is not None)
+        self.Add(self.auto_ctrl, flag=wx.BOTTOM, border=5)
 
         # Per-type grid: [type] [value] [unit]
         grid = wx.FlexGridSizer(rows=len(type_scales), cols=3, vgap=3, hgap=6)
@@ -2593,33 +2633,21 @@ class VLimDialog(EelbrainDialog):
         for ch_type, (display_unit, scale) in type_scales.items():
             default_si = default_vlims_si.get(ch_type, 1.0)
             current_si = type_vlims_si.get(ch_type, default_si)
-            grid.Add(wx.StaticText(self, label=ch_type), flag=wx.ALIGN_CENTER_VERTICAL)
+            grid.Add(wx.StaticText(parent, label=ch_type), flag=wx.ALIGN_CENTER_VERTICAL)
             validator = REValidator(POS_FLOAT_PATTERN, "Invalid value: {value}. Need a number > 0.", False)
-            ctrl = wx.TextCtrl(self, value=f'{current_si * scale:g}', validator=validator,
-                               style=wx.TE_RIGHT)
+            ctrl = wx.TextCtrl(parent, value=f'{current_si * scale:g}', validator=validator, style=wx.TE_RIGHT)
             ctrl.Enable(not auto)
             grid.Add(ctrl, flag=wx.ALIGN_CENTER_VERTICAL | wx.EXPAND)
-            grid.Add(wx.StaticText(self, label=display_unit), flag=wx.ALIGN_CENTER_VERTICAL)
+            grid.Add(wx.StaticText(parent, label=display_unit), flag=wx.ALIGN_CENTER_VERTICAL)
             self._rows.append((ch_type, ctrl, scale, default_si))
         grid.AddGrowableCol(1)
-        sizer.Add(grid, flag=wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
+        self.Add(grid, flag=wx.BOTTOM, border=8)
 
         self.auto_ctrl.Bind(wx.EVT_CHECKBOX, self._on_auto)
 
-        btn = wx.Button(self, wx.ID_DEFAULT, "Defaults")
+        btn = wx.Button(parent, wx.ID_DEFAULT, "Defaults")
         btn.Bind(wx.EVT_BUTTON, self._on_defaults)
-        sizer.Add(btn, flag=wx.LEFT | wx.RIGHT | wx.BOTTOM, border=8)
-
-        button_sizer = wx.StdDialogButtonSizer()
-        btn = wx.Button(self, wx.ID_OK)
-        btn.SetDefault()
-        button_sizer.AddButton(btn)
-        button_sizer.AddButton(wx.Button(self, wx.ID_CANCEL))
-        button_sizer.Realize()
-        sizer.Add(button_sizer, flag=wx.ALL, border=5)
-
-        self.SetSizer(sizer)
-        sizer.Fit(self)
+        self.Add(btn)
 
     def _on_auto(self, event):
         enable = not self.auto_ctrl.GetValue()
@@ -2630,13 +2658,12 @@ class VLimDialog(EelbrainDialog):
         for ch_type, ctrl, scale, default_si in self._rows:
             ctrl.SetValue(f'{default_si * scale:g}')
 
-    def GetAuto(self):
+    def GetAuto(self) -> bool:
         return self.auto_ctrl.GetValue()
 
-    def GetVLims(self):
+    def GetVLims(self) -> dict[str, float]:
         """Return ``{ch_type: vlim_si}`` from the current field values."""
-        return {ch_type: float(ctrl.GetValue()) / scale
-                for ch_type, ctrl, scale, default_si in self._rows}
+        return {ch_type: float(ctrl.GetValue()) / scale for ch_type, ctrl, scale, default_si in self._rows}
 
 
 class InfoFrame(HTMLFrame):
