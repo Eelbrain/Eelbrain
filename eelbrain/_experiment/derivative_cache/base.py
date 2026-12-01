@@ -1694,7 +1694,19 @@ class Request(Generic[T]):
         A stored entry without a full fingerprint (see
         :meth:`DependencyNode.normalize_stored_dependencies`) is always
         recomputed.
+
+        Within one top-level load, a description is reused when the same
+        request is described again relative to an equal ``stored`` entry: a
+        node is typically reached through several paths, and from several
+        artifacts that are validated.
         """
+        # An override is computed by the dependent and makes the description trivial, so there is nothing to reuse
+        cache = None if fingerprint_override is not None else self.registry._description_cache.get()
+        if cache is not None:
+            cached = cache.setdefault((self._tree_identity(), view), [])
+            for cached_stored, description in cached:
+                if cached_stored == stored:
+                    return description
         out: dict[str, Any] = {'name': self.node.name}
         if fingerprint_override is None:
             quick = self.current_dependency_fingerprint_quick(view)
@@ -1714,6 +1726,8 @@ class Request(Generic[T]):
         if isinstance(self.node, Derivative) and self.node.cache_policy != CachePolicy.NEVER:
             out['key'] = self.key()
             out['manifest'] = self.manifest_path.relative_to(self.registry.cache_dir).as_posix()
+        if cache is not None:
+            cached.append((stored, out))  # no longer part of the cache if an artifact was written in the meantime, because parts of this description may predate it
         return out
 
     def _require_derivative(self) -> Derivative[T]:
@@ -2216,6 +2230,11 @@ class DerivativeRegistry:
         # Reuse cache-validity results within one top-level Request.load().
         # Artifacts themselves are not shared because callers can mutate them.
         self._validation_cache: ContextVar[dict[tuple[str, str], CacheInvalidation | None] | None] = ContextVar(f'{type(self).__name__}-{id(self)}-validation-cache', default=None)
+        # Reuse dependency descriptions within one top-level Request.load(),
+        # as (stored entry, description) pairs for each (request, view); see
+        # Request.describe_dependency. Descriptions can derive from artifacts,
+        # so the cache is cleared whenever a manifest is written.
+        self._description_cache: ContextVar[dict[tuple[str, str | None], list[tuple[dict[str, Any] | None, dict[str, Any]]]] | None] = ContextVar(f'{type(self).__name__}-{id(self)}-description-cache', default=None)
         # Log where each top-level load spends its time (see LoadProfile); off by
         # default, because the measurement is only worth taking when it is read.
         self.profile_loads = False
@@ -2223,16 +2242,18 @@ class DerivativeRegistry:
 
     @contextmanager
     def _load_context(self):
-        """Share cache-validity results across one nested request load."""
+        """Share cache-validity results and dependency descriptions across one nested request load."""
         if self._validation_cache.get() is not None:
             yield
             return
         token = self._validation_cache.set({})
+        description_token = self._description_cache.set({})
         with user_activity:
             try:
                 yield
             finally:
                 self._validation_cache.reset(token)
+                self._description_cache.reset(description_token)
 
     @contextmanager
     def _profile_load(self, ctx: Request) -> Iterator[None]:
@@ -2534,6 +2555,8 @@ class DerivativeRegistry:
         manifest_path = Path(path)
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(manifest_path, json.dumps(manifest.to_dict(), sort_keys=True, indent=2))
+        if (cache := self._description_cache.get()) is not None:
+            cache.clear()
 
     def scan_cache(self, revalidate: bool = True) -> GCReport:
         """Classify every file in the cache directory without modifying anything.
