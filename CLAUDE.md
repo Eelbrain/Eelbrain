@@ -1,3 +1,9 @@
+# Boundaries
+
+Never:
+- add AI co-authorship trailers to commits.
+- adapt code whose license is not BSD-compatible or cannot be determined.
+
 # Code formatting
 
 - Use f-strings rather than older string formatting methods (except for logging). 

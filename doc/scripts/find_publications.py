@@ -1,272 +1,222 @@
 # Author: Christian Brodbeck <christianbrodbeck@nyu.edu>
-"""
-Reuires https://github.com/maenu/scholar.py::
+"""Find publications that used Eelbrain and add them to ``doc/publications.bib``
 
-    pip install https://github.com/maenu/scholar.py/archive/master.zip
+Candidates come from `OpenAlex <https://openalex.org>`_: works that mention "eelbrain" in their full text, and works that cite the Eelbrain paper. Every candidate that has not been decided on before is presented for a decision::
 
-!! Run from interpreter to retain data for debugging access
+    $ python find_publications.py
 
-run find_publications.py with command
+A published article replaces a preprint with the same title that is already in the bibliography without asking.
 
+OpenAlex works without an account, but limits anonymous requests when it is busy. To avoid this, store a free `API key <https://openalex.org/settings/api>`_ in ``~/.openalex_key``.
+
+OpenAlex does not index the full text of most paywalled articles, whereas Google Scholar does. To also consider Google Scholar results, store a `SerpApi <https://serpapi.com>`_ key in ``~/.serpapi_key`` and run::
+
+    $ python find_publications.py --scholar
+
+Google Scholar results are matched to OpenAlex works by title; results without a match can only be rejected, or added to ``publications.bib`` by hand.
+
+The only state is ``publications.bib`` (accepted publications) and ``rejected.json`` (rejected publications, as ``{url: title}``). To remove a publication, delete it from ``publications.bib`` and reject it when it is presented again.
 """
 from argparse import ArgumentParser
-from collections import defaultdict
 import json
 from pathlib import Path
-import pickle
-import random
 import re
 import time
+import unicodedata
 
 from eelbrain._utils import ask
-from pybtex.database import parse_bytes, parse_file
+from pybtex.database import BibliographyData, Entry, Person, parse_file
 import requests
 
 
-# Query
-API_KEY_PATH = Path('~/.serpapi_key').expanduser()
-API_KEY = API_KEY_PATH.read_text().strip()
 DIR = Path(__file__).absolute().parent
-RAW_SEARCH_CACHE = DIR / 'cache-search.json'
-SEARCH_CACHE = DIR / 'cache.json'
-SELECTION_PATH = DIR / 'selection.json'
-BIBTEX_CACHE = DIR / 'bibtex.pickle'
-# Parse
-DST = DIR.parent / 'publications.bib'
-OBSOLETE = """
-Qm4WZWrznhEJ
-OdvLIq-CqsUJ
-VLeSaj8CLlcJ
-ZnxohaAY4fEJ
-""".split()
-BIORXIV_OBSOLETE = """
-10.1101/326785
-2018/10/09/439158
-10.1101/2020.08.17.254482
-10.1101/421727
-10.1101/2021.10.15.464457
-""".split()
-ACRONYMS = ['EEG', 'MEG', 'MRI']
+BIB_PATH = DIR.parent / 'publications.bib'
+REJECTED_PATH = DIR / 'rejected.json'
+OPENALEX_KEY_PATH = Path('~/.openalex_key').expanduser()
+SERPAPI_KEY_PATH = Path('~/.serpapi_key').expanduser()
+# {reason for considering a work: OpenAlex filter}; W4389142554 is Brodbeck et al. (2023), eLife
+OPENALEX_FILTERS = {
+    'mentions Eelbrain': 'fulltext.search:eelbrain',
+    'cites the Eelbrain paper': 'cites:W4389142554',
+}
+SKIP_TYPES = ('peer-review', 'dataset', 'software', 'paratext', 'erratum')
+# {OpenAlex type: (BibTeX type, field for the OpenAlex source)}
+BIBTEX_TYPES = {
+    'dissertation': ('phdthesis', 'school'),
+    'conference-paper': ('inproceedings', 'booktitle'),
+}
+PREPRINT_JOURNAL = re.compile('rxiv|ssrn', re.IGNORECASE)
 
 
-def download_entries() -> list:
-    entries = []
-    # download entries
-    total_results = None
-    num = 20
+def normalize(title: str) -> str:
+    "Reduce a title to a form that is comparable across sources"
+    title = unicodedata.normalize('NFKD', re.sub(r'<[^>]+>', '', title))
+    return re.sub(r'[^a-z0-9]+', '', title.lower())
+
+
+def openalex_works(filter_: str) -> list[dict]:
+    "All OpenAlex works matching ``filter_``"
+    works = []
+    cursor = '*'
+    while True:
+        params = {
+            'filter': filter_,
+            'select': 'id,doi,title,publication_year,type,authorships,biblio,primary_location',
+            'per-page': 200,
+            'cursor': cursor,
+        }
+        if OPENALEX_KEY_PATH.exists():
+            params['api_key'] = OPENALEX_KEY_PATH.read_text().strip()
+        response = requests.get('https://api.openalex.org/works', params=params, timeout=60)
+        retry_after = int(response.headers.get('Retry-After', 0))
+        if response.status_code == 429 and retry_after <= 60:
+            print(f"OpenAlex rate limit, retrying in {retry_after} s")
+            time.sleep(retry_after)
+            continue
+        response.raise_for_status()
+        content = response.json()
+        works.extend(content['results'])
+        cursor = content['meta']['next_cursor']
+        if len(content['results']) < 200:
+            return works
+
+
+def scholar_results() -> list[dict]:
+    "Google Scholar results that mention Eelbrain"
+    api_key = SERPAPI_KEY_PATH.read_text().strip()
+    results = []
     start = 0
     while True:
-        r = requests.get(f"https://serpapi.com/search.json?engine=google_scholar&q=%22eelbrain%22&as_ylo=2015&hl=en&start={start}&num={num}&as_vis=1&api_key={API_KEY}")
-        content = json.loads(r.content)
-        if not total_results:
-            total_results = content['search_information']['total_results']
-        entries.extend(content['organic_results'])
-        # next page
-        start += num
-        if start >= total_results:
-            break
-    return entries
+        params = {'engine': 'google_scholar', 'q': '"eelbrain"', 'as_ylo': 2015, 'as_vis': 1, 'hl': 'en', 'start': start, 'num': 20, 'api_key': api_key}
+        response = requests.get('https://serpapi.com/search.json', params=params, timeout=60)
+        response.raise_for_status()
+        content = response.json()
+        results.extend(content['organic_results'])
+        start += 20
+        if start >= content['search_information']['total_results']:
+            return results
 
 
-def search(cached: bool):
-    # Raw entry list from Google
-    if cached:
-        with RAW_SEARCH_CACHE.open('rt') as file:
-            entries = json.load(file)
+def bibtex_entry(work: dict) -> Entry:
+    "Convert an OpenAlex work to a BibTeX entry"
+    bibtex_type, source_field = BIBTEX_TYPES.get(work['type'], ('article', 'journal'))
+    # the bibliography style changes titles to lower case, except for text in braces
+    fields = {'title': re.sub(r'\b(\w+[A-Z]\w*)\b', r'{\1}', re.sub(r'<[^>]+>', '', work['title']))}
+    location = work['primary_location'] or {}
+    source = location.get('source')
+    if source:
+        source_name = source['display_name']
+        if bibtex_type != 'phdthesis':  # "bioRxiv (Cold Spring Harbor Laboratory)"
+            source_name = re.sub(r' \([^)]+\)$', '', source_name)
+        fields[source_field] = source_name
+    biblio = work['biblio']
+    if biblio['volume']:
+        fields['volume'] = biblio['volume']
+    if biblio['issue']:
+        fields['number'] = biblio['issue']
+    if biblio['first_page'] and biblio['last_page'] and biblio['first_page'] != biblio['last_page']:
+        fields['pages'] = f"{biblio['first_page']}--{biblio['last_page']}"
+    elif biblio['first_page']:
+        fields['pages'] = biblio['first_page']
+    if work['publication_year']:
+        fields['year'] = str(work['publication_year'])
+    if work['doi']:
+        fields['doi'] = work['doi'].removeprefix('https://doi.org/')
     else:
-        entries = download_entries()
-        with RAW_SEARCH_CACHE.open('wt') as file:
-            json.dump(entries, file)
-    # One entry per key
-    entry_dict = {e['result_id']: e for e in entries}
-    if len(entry_dict) != len(entries):
-        counter = defaultdict(list)
-        for e in entries:
-            counter[e['result_id']].append(e)
-        duplicates = {k: k_entries for k, k_entries in counter.items() if len(k_entries) > 1}
-        print("Warning: duplicate entries for keys\n" + '\n'.join([f" {k}: {len(k_entries)}" for k, k_entries in duplicates.items()]))
-        assert not duplicates
-    for entry in entry_dict.values():
-        entry.pop('position')
-        entry.pop('inline_links')
-        entry.pop('resources', None)
-    entry_dict = {k: entry_dict[k] for k in sorted(entry_dict)}
-    with SEARCH_CACHE.open('wt') as file:
-        json.dump(entry_dict, file, indent=4)
+        fields['url'] = location.get('landing_page_url') or work['id']
+    entry = Entry(bibtex_type, fields)
+    for authorship in work['authorships']:
+        entry.add_person(Person(authorship['raw_author_name']), 'author')
+    return entry
 
 
-def select():
-    if SELECTION_PATH.exists():
-        with SELECTION_PATH.open('rt') as file:
-            selection = json.load(file)
-    else:
-        selection = {}
-    with SEARCH_CACHE.open('rt') as file:
-        entries = json.load(file)
-    # remove entries
-    removed = set(selection).difference(entries)
-    if removed:
-        print(f"Removing entries that are no longer in search results:\n {', '.join(removed)}\n")
-        for key in removed:
-            del selection[key]
-    # ask for each new entry
-    for result_id, entry in entries.items():
-        if result_id in selection:
-            continue
-        elif entry['link'].startswith('https://scholar.archive.org'):
-            selection[result_id] = False
-            continue
-        print(entry['title'])
-        print(entry['publication_info']['summary'])
-        print(entry['link'])
-        response = ask("Add?", {'y': 'Include in bibliography', 'n': 'Skip', 'x': 'Abort selection'})
-        if response == 'x':
-            break
-        elif response == 'y':
-            selection[result_id] = True
-        elif response == 'n':
-            selection[result_id] = False
-        else:
-            raise RuntimeError(f'{response=}')
-    with SELECTION_PATH.open('wt') as file:
-        json.dump(selection, file, indent=1)
-
-
-def download():
-    "Download BiBTeX entries"
-    if BIBTEX_CACHE.exists():
-        with BIBTEX_CACHE.open('rb') as file:
-            bibtex_cache = pickle.load(file)
-    else:
-        bibtex_cache = {}
-    with SELECTION_PATH.open('rt') as file:
-        selections = json.load(file)
-    # download missing citations
-    new = 0
-    for result_id, include in selections.items():
-        if not include or result_id in bibtex_cache:
-            continue
-        r = requests.get(f'https://serpapi.com/search.json?engine=google_scholar_cite&q={result_id}&api_key={API_KEY}')
-        content = json.loads(r.content)
-        if 'links' not in content:
-            print(f"Links not found:\n{content}")
-            break
-        for style_entry in content['links']:
-            if style_entry['name'] == 'BibTeX':
-                bibtex_url = style_entry['link']
-                break
-        else:
-            print(f"BibTeX link not found in:\n{r.content.decode()}")
-            break
-
-        # wait_hours = 0
-        while True:
-            r = requests.get(bibtex_url)
-            if r.status_code == 403:
-                print(f"Error 403:\n{r.content.decode()}\n")
-                # wait_hours += 1
-                base = 10 * 60 * 60
-                sleep_time = random.uniform(base + 5.432, base + 65.476)
-                print(f"sleeping for {sleep_time / 3600:.1f} hours")
-                time.sleep(sleep_time)
-                continue
-            break
-        print(result_id, end=' - ')
-        bibtex_cache[result_id] = r.content
-        with BIBTEX_CACHE.open('wb') as file:
-            pickle.dump(bibtex_cache, file)
-        new += 1
-        # if new % 2:
-        sleep_time = random.uniform(65.432, 605.476)
-        # else:
-        #     base = 60*60
-        #     sleep_time = random.uniform(base + 5.432, base + 335.476)
-        print(f"sleeping for {sleep_time / 60:.1f} minutes")
-        time.sleep(sleep_time)
-    if not new:
-        print("No new reference")
-
-
-def parse():
-    with BIBTEX_CACHE.open('rb') as file:
-        bibtex_entries = pickle.load(file)  # individual BibTeX entries downloaded from scholar
-    with SEARCH_CACHE.open('rt') as file:
-        raw_entries = json.load(file)  # initial search on scholar
-    with SELECTION_PATH.open('rt') as file:
-        selection = json.load(file)
-    # Load existing citation data
-    bib = parse_file(DST, 'bibtex')
-    # Remove entries that have been removed upstream
-    removed = [key for key, entry in bib.entries.items() if 'google_result_id' in entry.fields and not selection.get(entry.fields['google_result_id'], False)]
-    if removed:
-        print(f"Removing {', '.join(removed)}")
-    # add new
-    unseen_keys = set(bib.entries.keys())
-    for result_id, raw_bibtex in bibtex_entries.items():
-        if not selection.get(result_id, False):
-            continue
-        elif result_id in OBSOLETE:
-            continue
-        raw_bibtex = re.sub(rb'[^\x00-\x7F]+', b' ', raw_bibtex)
-        # parse entry
-        data = parse_bytes(raw_bibtex, 'bibtex')
-        assert len(data.entries) == 1
-        ((key, entry),) = data.entries.items()
-        if key in bib.entries and key in unseen_keys:
-            unseen_keys.remove(key)
-            continue
-        # For later additions, use Google ID
-        elif result_id in bib.entries:
-            if result_id in unseen_keys:
-                unseen_keys.remove(result_id)
-                continue
-            raise RuntimeError(f"Duplicate key {result_id}")
-        url = raw_entries[result_id]['link']
-        journal = entry.fields.get('journal', '').lower()
-        doi = None
-        if entry.type == 'phdthesis':
-            pass
-        elif journal == 'biorxiv':
-            if match := re.match(r"https://www\.biorxiv\.org/content/([\d./]+)\.abstract", url):
-                doi = match.group(1)
-            elif match := re.match(r"https://www\.biorxiv\.org/content/biorxiv/early/([\d./]+)\.full.pdf", url):
-                pass  # DOI unknown
-            else:
-                raise RuntimeError(f"Can't identify DOI from {url=}")
-        elif not journal:
-            if entry.fields.get('publisher') == 'PsyArXiv':
-                entry.fields['journal'] = '{PsyArXiv}'
-            else:
-                entry.fields['journal'] = '???'
-                print('Warning: missing journal')
-        if doi:
-            if doi in BIORXIV_OBSOLETE:
-                continue
-            entry.fields['doi'] = doi
-        else:
-            entry.fields['url'] = url
-        entry.fields['google_result_id'] = result_id
-        # fix title
-        for repl in ACRONYMS:
-            entry.fields['title'] = re.sub(repl, '{' + repl + '}', entry.fields['title'])
-        bib.add_entry(result_id, entry)
-    # Fix escape-char bug in PybTex
+def save(bib: BibliographyData, rejected: dict[str, str]) -> None:
     out = bib.to_bytes('bibtex')
+    # Fix escape-char bug in PybTex
     for bad_char in [br'\&', b'_']:
         out = out.replace(b'\\' + bad_char, bad_char)
-    DST.write_bytes(out)
+    BIB_PATH.write_bytes(out)
+    REJECTED_PATH.write_text(json.dumps(rejected, indent=1, ensure_ascii=False) + '\n')
+
+
+def find_publications(scholar: bool) -> None:
+    bib = parse_file(BIB_PATH, 'bibtex')
+    rejected = json.loads(REJECTED_PATH.read_text())
+    bib_keys = {normalize(entry.fields['title']): key for key, entry in bib.entries.items()}  # {title: key}
+    bib_dois = {entry.fields['doi'].lower() for entry in bib.entries.values() if 'doi' in entry.fields}
+    rejected_titles = {normalize(title) for title in rejected.values()}
+
+    works = {}  # {OpenAlex ID: work}
+    reasons = {}  # {OpenAlex ID: [reason, ...]}
+    for reason, filter_ in OPENALEX_FILTERS.items():
+        for work in openalex_works(filter_):
+            works[work['id']] = work
+            reasons.setdefault(work['id'], []).append(reason)
+    unmatched_scholar_results = []
+    if scholar:
+        known_titles = {*bib_keys, *rejected_titles, *(normalize(work['title']) for work in works.values())}
+        for result in scholar_results():
+            title = normalize(result['title'])
+            if title in known_titles:
+                continue
+            # punctuation has a special meaning in OpenAlex filters
+            words = re.sub(r'[^\w\s]', ' ', result['title'])
+            matches = [work for work in openalex_works(f'title.search:{words}') if normalize(work['title']) == title]
+            if matches:
+                works[matches[0]['id']] = matches[0]
+                reasons[matches[0]['id']] = ['Google Scholar result']
+            else:
+                unmatched_scholar_results.append(result)
+
+    # Published versions first, so that they take precedence over preprints with the same title
+    try:
+        for work in sorted(works.values(), key=lambda work: (work['type'] == 'preprint', work['publication_year'] or 0)):
+            key = work['id'].rsplit('/', 1)[1]
+            title = normalize(work['title'])
+            doi = (work['doi'] or '').removeprefix('https://doi.org/')
+            if work['type'] in SKIP_TYPES or key in bib.entries or doi in bib_dois or work['id'] in rejected or title in rejected_titles:
+                continue
+            elif title in bib_keys:
+                old_entry = bib.entries[bib_keys[title]]
+                if work['type'] == 'preprint' or not PREPRINT_JOURNAL.search(old_entry.fields.get('journal', '')):
+                    continue
+                print(f"Replacing preprint with published version: {work['title']}")
+                del bib.entries[bib_keys[title]]
+            else:
+                authors = [authorship['raw_author_name'] for authorship in work['authorships']]
+                if len(authors) > 4:
+                    authors[3:-1] = ['...']
+                print(f"\n{work['title']}")
+                print(f"{', '.join(authors)} ({work['publication_year']})")
+                entry = bibtex_entry(work)
+                source_name = entry.fields.get('journal') or entry.fields.get('booktitle') or entry.fields.get('school')
+                print(f"{work['type']}: {source_name}; {' and '.join(reasons[work['id']])}")
+                print(work['doi'] or entry.fields['url'])
+                response = ask("Add?", {'y': 'Include in bibliography', 'n': 'Reject', 's': 'Skip (ask again next time)', 'x': 'Abort selection'})
+                if response == 'x':
+                    return
+                elif response == 's':
+                    continue
+                elif response == 'n':
+                    rejected[work['id']] = work['title']
+                    rejected_titles.add(title)
+                    continue
+            bib.add_entry(key, bibtex_entry(work))
+            bib_keys[title] = key
+        # Google Scholar often lists a work under a different title than OpenAlex
+        for result in unmatched_scholar_results:
+            print(f"\n{result['title']}\n{result['publication_info']['summary']}\n{result['link']}")
+            response = ask(f"Not found in OpenAlex under this title (to include it, add it to {BIB_PATH.name} by hand). Show again next time?", {'y': 'Show again', 'n': 'Reject', 'x': 'Abort selection'})
+            if response == 'x':
+                return
+            elif response == 'n':
+                rejected[result['link']] = result['title']
+    finally:
+        save(bib, rejected)
 
 
 if __name__ == '__main__':
-    parser = ArgumentParser(description="Find publications that used Eelbrain on Google Scholar")
-    parser.add_argument('task', choices=('search', 'select', 'download', 'parse'))
-    parser.add_argument('--cached', default=False, help="When searching, used cached entries")
+    parser = ArgumentParser(description="Find publications that used Eelbrain")
+    parser.add_argument('--scholar', action='store_true', help="Also consider Google Scholar results (requires a SerpApi key)")
     args = parser.parse_args()
-    if args.task == 'search':
-        search(args.cached)
-    elif args.task == 'select':
-        select()
-    elif args.task == 'download':
-        download()
-    elif args.task == 'parse':
-        parse()
+    find_publications(args.scholar)
