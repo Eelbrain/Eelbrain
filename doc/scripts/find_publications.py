@@ -185,13 +185,16 @@ def find_publications(scholar: bool) -> None:
                 authors = [authorship['raw_author_name'] for authorship in work['authorships']]
                 if len(authors) > 4:
                     authors[3:-1] = ['...']
-                print(f"\n{work['title']}")
-                print(f"{', '.join(authors)} ({work['publication_year']})")
                 entry = bibtex_entry(work)
                 source_name = entry.fields.get('journal') or entry.fields.get('booktitle')
-                print(f"{work['type']}: {source_name}; {' and '.join(reasons[work['id']])}")
+                print(f"{work['type'].replace('-', ' ')}:")
+                print(f"{work['title']}")
+                print(f"{', '.join(authors)} ({work['publication_year']})")
+                print(f"Source: {source_name}")
+                print(f"Found:  {' and '.join(reasons[work['id']])}")
                 print(work['doi'] or entry.fields['url'])
                 response = ask("Add?", {'y': 'Include in bibliography', 'n': 'Reject', 's': 'Skip (ask again next time)', 'x': 'Abort selection'})
+                print()
                 if response == 'x':
                     return
                 elif response == 's':
