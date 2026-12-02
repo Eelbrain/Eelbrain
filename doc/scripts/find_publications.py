@@ -1,7 +1,7 @@
 # Author: Christian Brodbeck <christianbrodbeck@nyu.edu>
 """Find publications that used Eelbrain and add them to ``doc/publications.bib``
 
-Candidates come from `OpenAlex <https://openalex.org>`_: works that mention "eelbrain" in their full text, and works that cite the Eelbrain paper. Every candidate that has not been decided on before is presented for a decision::
+Candidates come from `OpenAlex <https://openalex.org>`_: articles, preprints, reviews and conference papers that mention "eelbrain" in their full text or cite the Eelbrain paper. Every candidate that has not been decided on before is presented for a decision::
 
     $ python find_publications.py
 
@@ -39,10 +39,11 @@ OPENALEX_FILTERS = {
     'mentions Eelbrain': 'fulltext.search:eelbrain',
     'cites the Eelbrain paper': 'cites:W4389142554',
 }
-SKIP_TYPES = ('peer-review', 'dataset', 'software', 'paratext', 'erratum')
-# {OpenAlex type: (BibTeX type, field for the OpenAlex source)}
+# {OpenAlex type: (BibTeX type, field for the OpenAlex source)}; works of other types (theses, datasets, peer reviews, ...) are ignored
 BIBTEX_TYPES = {
-    'dissertation': ('phdthesis', 'school'),
+    'article': ('article', 'journal'),
+    'preprint': ('article', 'journal'),
+    'review': ('article', 'journal'),
     'conference-paper': ('inproceedings', 'booktitle'),
 }
 PREPRINT_JOURNAL = re.compile('rxiv|ssrn', re.IGNORECASE)
@@ -99,16 +100,14 @@ def scholar_results() -> list[dict]:
 
 def bibtex_entry(work: dict) -> Entry:
     "Convert an OpenAlex work to a BibTeX entry"
-    bibtex_type, source_field = BIBTEX_TYPES.get(work['type'], ('article', 'journal'))
+    bibtex_type, source_field = BIBTEX_TYPES[work['type']]
     # the bibliography style changes titles to lower case, except for text in braces
     fields = {'title': re.sub(r'\b(\w+[A-Z]\w*)\b', r'{\1}', re.sub(r'<[^>]+>', '', work['title']))}
     location = work['primary_location'] or {}
     source = location.get('source')
     if source:
-        source_name = source['display_name']
-        if bibtex_type != 'phdthesis':  # "bioRxiv (Cold Spring Harbor Laboratory)"
-            source_name = re.sub(r' \([^)]+\)$', '', source_name)
-        fields[source_field] = source_name
+        # "bioRxiv (Cold Spring Harbor Laboratory)"
+        fields[source_field] = re.sub(r' \([^)]+\)$', '', source['display_name'])
     biblio = work['biblio']
     if biblio['volume']:
         fields['volume'] = biblio['volume']
@@ -174,7 +173,7 @@ def find_publications(scholar: bool) -> None:
             key = work['id'].rsplit('/', 1)[1]
             title = normalize(work['title'])
             doi = (work['doi'] or '').removeprefix('https://doi.org/')
-            if work['type'] in SKIP_TYPES or key in bib.entries or doi in bib_dois or work['id'] in rejected or title in rejected_titles:
+            if work['type'] not in BIBTEX_TYPES or key in bib.entries or doi in bib_dois or work['id'] in rejected or title in rejected_titles:
                 continue
             elif title in bib_keys:
                 old_entry = bib.entries[bib_keys[title]]
@@ -189,7 +188,7 @@ def find_publications(scholar: bool) -> None:
                 print(f"\n{work['title']}")
                 print(f"{', '.join(authors)} ({work['publication_year']})")
                 entry = bibtex_entry(work)
-                source_name = entry.fields.get('journal') or entry.fields.get('booktitle') or entry.fields.get('school')
+                source_name = entry.fields.get('journal') or entry.fields.get('booktitle')
                 print(f"{work['type']}: {source_name}; {' and '.join(reasons[work['id']])}")
                 print(work['doi'] or entry.fields['url'])
                 response = ask("Add?", {'y': 'Include in bibliography', 'n': 'Reject', 's': 'Skip (ask again next time)', 'x': 'Abort selection'})
