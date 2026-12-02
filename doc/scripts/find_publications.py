@@ -5,7 +5,7 @@ Candidates come from `OpenAlex <https://openalex.org>`_: articles, preprints, re
 
     $ python find_publications.py
 
-A published article replaces a preprint with the same title that is already in the bibliography without asking.
+A published article replaces its preprint in the bibliography without asking. The preprint is identified by its DOI (OpenAlex usually treats a preprint and the published article as one work, even if the title changed), or by an identical title.
 
 OpenAlex works without an account, but limits anonymous requests when it is busy. To avoid this, store a free `API key <https://openalex.org/settings/api>`_ in ``~/.openalex_key``.
 
@@ -13,7 +13,7 @@ OpenAlex does not index the full text of most paywalled articles, whereas Google
 
     $ python find_publications.py --scholar
 
-Google Scholar results are matched to OpenAlex works by title; results without a match can only be rejected, or added to ``publications.bib`` by hand.
+Google Scholar results are matched to OpenAlex works by DOI if their link contains one, and otherwise by title; results without a match can only be rejected, or added to ``publications.bib`` by hand.
 
 The only state is ``publications.bib`` (accepted publications) and ``rejected.json`` (rejected publications, as ``{url: title}``). To remove a publication, delete it from ``publications.bib`` and reject it when it is presented again.
 """
@@ -47,12 +47,29 @@ BIBTEX_TYPES = {
     'conference-paper': ('inproceedings', 'booktitle'),
 }
 PREPRINT_JOURNAL = re.compile('rxiv|ssrn', re.IGNORECASE)
+# DOI in a URL, excluding what publishers append ("10.1101/2024.11.01.621536v2.full", "10.1162/imag_a_00072/118936")
+URL_DOI = re.compile(r'(10\.\d{4,9}/[^\s?#&]+?)(?:v\d+)?(?:[./](?:full|abstract|short|meta|pdf|epdf|full-text)|/\d+)*(?=$|[?#&])')
 
 
 def normalize(title: str) -> str:
     "Reduce a title to a form that is comparable across sources"
     title = unicodedata.normalize('NFKD', re.sub(r'<[^>]+>', '', title))
     return re.sub(r'[^a-z0-9]+', '', title.lower())
+
+
+def url_doi(url: str) -> str:
+    "DOI contained in a URL (``''`` if there is none)"
+    match = URL_DOI.search(url.lower())
+    if match:
+        return match.group(1)
+    return ''
+
+
+def version_dois(work: dict) -> set[str]:
+    "DOIs of all versions of an OpenAlex work (such as the preprint and the published article)"
+    dois = {url_doi(location['landing_page_url'] or '') for location in work['locations']}
+    dois.discard('')
+    return dois
 
 
 def openalex_works(filter_: str) -> list[dict]:
@@ -62,7 +79,7 @@ def openalex_works(filter_: str) -> list[dict]:
     while True:
         params = {
             'filter': filter_,
-            'select': 'id,doi,title,publication_year,type,authorships,biblio,primary_location',
+            'select': 'id,doi,title,publication_year,type,authorships,biblio,primary_location,locations',
             'per-page': 200,
             'cursor': cursor,
         }
@@ -142,7 +159,7 @@ def find_publications(scholar: bool) -> None:
     bib = parse_file(BIB_PATH, 'bibtex')
     rejected = json.loads(REJECTED_PATH.read_text())
     bib_keys = {normalize(entry.fields['title']): key for key, entry in bib.entries.items()}  # {title: key}
-    bib_dois = {entry.fields['doi'].lower() for entry in bib.entries.values() if 'doi' in entry.fields}
+    bib_dois = {entry.fields['doi'].lower(): key for key, entry in bib.entries.items() if 'doi' in entry.fields}  # {DOI: key}
     rejected_titles = {normalize(title) for title in rejected.values()}
 
     works = {}  # {OpenAlex ID: work}
@@ -151,16 +168,29 @@ def find_publications(scholar: bool) -> None:
         for work in openalex_works(filter_):
             works[work['id']] = work
             reasons.setdefault(work['id'], []).append(reason)
+    # Published versions of the preprints in the bibliography: OpenAlex finds a work by the DOI of any of its versions
+    preprint_dois = [doi for doi, key in bib_dois.items() if PREPRINT_JOURNAL.search(bib.entries[key].fields.get('journal', ''))]
+    for i in range(0, len(preprint_dois), 50):
+        for work in openalex_works(f"doi:{'|'.join(preprint_dois[i:i + 50])}"):
+            works.setdefault(work['id'], work)
+            reasons.setdefault(work['id'], ['has the DOI of a preprint in the bibliography'])
     unmatched_scholar_results = []
     if scholar:
         known_titles = {*bib_keys, *rejected_titles, *(normalize(work['title']) for work in works.values())}
+        known_dois = set(bib_dois).union(*map(version_dois, works.values()))
         for result in scholar_results():
             title = normalize(result['title'])
-            if title in known_titles:
+            doi = url_doi(result['link'])
+            if title in known_titles or doi in known_dois:
                 continue
-            # punctuation has a special meaning in OpenAlex filters
-            words = re.sub(r'[^\w\s]', ' ', result['title'])
-            matches = [work for work in openalex_works(f'title.search:{words}') if normalize(work['title']) == title]
+            # Google Scholar often lists a work under a different title than OpenAlex, so the DOI is more reliable
+            matches = []
+            if doi:
+                matches = openalex_works(f'doi:{doi}')
+            if not matches:
+                # punctuation has a special meaning in OpenAlex filters
+                words = re.sub(r'[^\w\s]', ' ', result['title'])
+                matches = [work for work in openalex_works(f'title.search:{words}') if normalize(work['title']) == title]
             if matches:
                 works[matches[0]['id']] = matches[0]
                 reasons[matches[0]['id']] = ['Google Scholar result']
@@ -173,15 +203,22 @@ def find_publications(scholar: bool) -> None:
             key = work['id'].rsplit('/', 1)[1]
             title = normalize(work['title'])
             doi = (work['doi'] or '').removeprefix('https://doi.org/')
-            if work['type'] not in BIBTEX_TYPES or key in bib.entries or doi in bib_dois or work['id'] in rejected or title in rejected_titles:
+            if work['type'] not in BIBTEX_TYPES:
                 continue
-            elif title in bib_keys:
-                old_entry = bib.entries[bib_keys[title]]
-                if work['type'] == 'preprint' or not PREPRINT_JOURNAL.search(old_entry.fields.get('journal', '')):
+            # Entries for this version of the work, and for other versions (or the same title)
+            same_keys = {key, bib_dois.get(doi)}.intersection(bib.entries)
+            other_keys = {bib_keys.get(title), *map(bib_dois.get, version_dois(work))}.intersection(bib.entries) - same_keys
+            preprint_keys = {other_key for other_key in other_keys if PREPRINT_JOURNAL.search(bib.entries[other_key].fields.get('journal', ''))}
+            if work['type'] == 'preprint':
+                preprint_keys = set()
+            for preprint_key in preprint_keys:
+                print(f"Removing preprint: {bib.entries[preprint_key].fields['title']}\n  published as: {work['title']}")
+                del bib.entries[preprint_key]
+            if same_keys or other_keys - preprint_keys:
+                continue
+            elif not preprint_keys:
+                if work['id'] in rejected or title in rejected_titles:
                     continue
-                print(f"Replacing preprint with published version: {work['title']}")
-                del bib.entries[bib_keys[title]]
-            else:
                 authors = [authorship['raw_author_name'] for authorship in work['authorships']]
                 if len(authors) > 4:
                     authors[3:-1] = ['...']
@@ -205,10 +242,11 @@ def find_publications(scholar: bool) -> None:
                     continue
             bib.add_entry(key, bibtex_entry(work))
             bib_keys[title] = key
-        # Google Scholar often lists a work under a different title than OpenAlex
+            if doi:
+                bib_dois[doi] = key
         for result in unmatched_scholar_results:
             print(f"\n{result['title']}\n{result['publication_info']['summary']}\n{result['link']}")
-            response = ask(f"Not found in OpenAlex under this title (to include it, add it to {BIB_PATH.name} by hand). Show again next time?", {'y': 'Show again', 'n': 'Reject', 'x': 'Abort selection'})
+            response = ask(f"Not found in OpenAlex (to include it, add it to {BIB_PATH.name} by hand). Show again next time?", {'y': 'Show again', 'n': 'Reject', 'x': 'Abort selection'})
             if response == 'x':
                 return
             elif response == 'n':
