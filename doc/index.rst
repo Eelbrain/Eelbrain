@@ -53,7 +53,7 @@ Eelbrain relies on
 `SciPy <http://scipy.org>`_,
 `Matplotlib <http://matplotlib.org>`_,
 `MNE-Python <http://martinos.org/mne/stable/index.html>`_,
-`PySurfer <http://pysurfer.github.io>`_,
+`PyVista <https://pyvista.org>`_,
 `WxPython <http://wxpython.org>`_,
 and incorporates icons from the `Tango Desktop Project <http://tango.freedesktop.org>`_.
 
