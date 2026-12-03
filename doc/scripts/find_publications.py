@@ -130,10 +130,13 @@ def bibtex_entry(work: dict) -> Entry:
         fields['volume'] = biblio['volume']
     if biblio['issue']:
         fields['number'] = biblio['issue']
-    if biblio['first_page'] and biblio['last_page'] and biblio['first_page'] != biblio['last_page']:
-        fields['pages'] = f"{biblio['first_page']}--{biblio['last_page']}"
-    elif biblio['first_page']:
-        fields['pages'] = biblio['first_page']
+    first_page, last_page = biblio['first_page'], biblio['last_page']
+    if first_page and last_page and first_page != last_page:
+        # OpenAlex splits an eLocator such as "ENEURO.0055-25.2025" into two pages
+        if first_page.isdigit() and last_page.isdigit():
+            fields['pages'] = f"{first_page}--{last_page}"
+    elif first_page:
+        fields['pages'] = first_page
     if work['publication_year']:
         fields['year'] = str(work['publication_year'])
     if work['doi']:
