@@ -7,6 +7,8 @@ Candidates come from `OpenAlex <https://openalex.org>`_: articles, preprints, re
 
 A published article replaces its preprint in the bibliography without asking. The preprint is identified by its DOI (OpenAlex usually treats a preprint and the published article as one work, even if the title changed), or by an identical title.
 
+Where `Crossref <https://www.crossref.org>`_ knows the DOI, the authors, the year of the issue and the title of conference proceedings are taken from there.
+
 OpenAlex works without an account, but limits anonymous requests when it is busy. To avoid this, store a free `API key <https://openalex.org/settings/api>`_ in ``~/.openalex_key``.
 
 OpenAlex does not index the full text of most paywalled articles, whereas Google Scholar does. To also consider Google Scholar results, store a `SerpApi <https://serpapi.com>`_ key in ``~/.serpapi_key`` and run::
@@ -115,9 +117,21 @@ def scholar_results() -> list[dict]:
             return results
 
 
+def crossref_work(doi: str) -> dict:
+    "Crossref record for a DOI (``{}`` if Crossref does not know the DOI, as for arXiv)"
+    response = requests.get(f'https://api.crossref.org/works/{doi}', timeout=60)
+    if response.status_code == 404:
+        return {}
+    response.raise_for_status()
+    return response.json()['message']
+
+
 def bibtex_entry(work: dict) -> Entry:
-    "Convert an OpenAlex work to a BibTeX entry"
+    "Convert an OpenAlex work to a BibTeX entry, with details from Crossref where available"
     bibtex_type, source_field = BIBTEX_TYPES[work['type']]
+    crossref = {}
+    if work['doi']:
+        crossref = crossref_work(work['doi'].removeprefix('https://doi.org/'))
     # the bibliography style changes titles to lower case, except for text in braces
     fields = {'title': re.sub(r'\b(\w+[A-Z]\w*)\b', r'{\1}', re.sub(r'<[^>]+>', '', work['title']))}
     location = work['primary_location'] or {}
@@ -125,6 +139,9 @@ def bibtex_entry(work: dict) -> Entry:
     if source:
         # "bioRxiv (Cold Spring Harbor Laboratory)"
         fields[source_field] = re.sub(r' \([^)]+\)$', '', source['display_name'])
+    # OpenAlex names the conference series; Crossref has the title of the proceedings (last, after a book series)
+    if bibtex_type == 'inproceedings' and crossref.get('container-title'):
+        fields['booktitle'] = crossref['container-title'][-1]
     biblio = work['biblio']
     if biblio['volume']:
         fields['volume'] = biblio['volume']
@@ -137,15 +154,24 @@ def bibtex_entry(work: dict) -> Entry:
             fields['pages'] = f"{first_page}--{last_page}"
     elif first_page:
         fields['pages'] = first_page
-    if work['publication_year']:
+    # OpenAlex has the year of the first (online) publication, which can precede the year of the issue
+    if 'published-print' in crossref:
+        fields['year'] = str(crossref['published-print']['date-parts'][0][0])
+    elif work['publication_year']:
         fields['year'] = str(work['publication_year'])
     if work['doi']:
         fields['doi'] = work['doi'].removeprefix('https://doi.org/')
     else:
         fields['url'] = location.get('landing_page_url') or work['id']
     entry = Entry(bibtex_type, fields)
-    for authorship in work['authorships']:
-        entry.add_person(Person(authorship['raw_author_name']), 'author')
+    # OpenAlex has full names, in which family names like "Van Hirtum" or "Lambon Ralph" are ambiguous
+    crossref_authors = crossref.get('author', [])
+    if crossref_authors and all('family' in author for author in crossref_authors):
+        for author in crossref_authors:
+            entry.add_person(Person(first=author.get('given', ''), last=author['family']), 'author')
+    else:
+        for authorship in work['authorships']:
+            entry.add_person(Person(authorship['raw_author_name']), 'author')
     return entry
 
 
@@ -219,13 +245,13 @@ def find_publications(scholar: bool) -> None:
                 del bib.entries[preprint_key]
             if same_keys or other_keys - preprint_keys:
                 continue
-            elif not preprint_keys:
-                if work['id'] in rejected or title in rejected_titles:
-                    continue
+            elif not preprint_keys and (work['id'] in rejected or title in rejected_titles):
+                continue
+            entry = bibtex_entry(work)
+            if not preprint_keys:
                 authors = [authorship['raw_author_name'] for authorship in work['authorships']]
                 if len(authors) > 4:
                     authors[3:-1] = ['...']
-                entry = bibtex_entry(work)
                 source_name = entry.fields.get('journal') or entry.fields.get('booktitle')
                 print(f"{work['type'].replace('-', ' ')}:")
                 print(f"{work['title']}")
@@ -243,7 +269,7 @@ def find_publications(scholar: bool) -> None:
                     rejected[work['id']] = work['title']
                     rejected_titles.add(title)
                     continue
-            bib.add_entry(key, bibtex_entry(work))
+            bib.add_entry(key, entry)
             bib_keys[title] = key
             if doi:
                 bib_dois[doi] = key
