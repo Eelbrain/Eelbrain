@@ -3236,7 +3236,7 @@ class Pipeline(StateModel):
             plots = []
             vlim = []
             for subject in self.iter(group=group):
-                ds = self.load_evoked(baseline=baseline, model=model)
+                ds = self.load_evoked(baseline=baseline, ndvar='sensor', model=model)
                 y = sensor_data.response_key(ds)
                 title = f"{subject} {epoch} {model_name}"
                 p = plot.TopoButterfly(y, model or None, data=ds, axh=h, name=title, run=False)
@@ -3277,7 +3277,7 @@ class Pipeline(StateModel):
                 out.extend(plots)
             right_of = out[2]
         else:
-            ds = self.load_evoked(subject_arg, baseline=baseline, inv='', model=model)
+            ds = self.load_evoked(subject_arg, baseline=baseline, ndvar='sensor', model=model)
             out = [ds]
             right_of = None
         if sns:

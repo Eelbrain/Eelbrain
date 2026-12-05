@@ -608,6 +608,21 @@ def test_sample(samples_experiment):
 
 
 @requires_mne_sample_data
+@hide_plots
+def test_plot_evoked(samples_experiment):
+    "plot_evoked with sensor data leaves the inv state unchanged"
+    set_log_level('warning', 'mne')
+    from eelbrain._experiment.tests.sample_experiment import SampleExperiment
+
+    e = SampleExperiment(samples_experiment(n_subjects=1))
+    e.set(inv='free-3-dSPM')
+    inv = e.get('inv')
+    ds, p = e.plot_evoked(data='meg', run=False)
+    p.close()
+    assert e.get('inv') == inv
+
+
+@requires_mne_sample_data
 def test_group_membership_cache_relevance(samples_experiment):
     """Group membership is cache-relevant only where a test reads it
 
