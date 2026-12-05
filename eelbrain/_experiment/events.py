@@ -195,8 +195,7 @@ class EventsDerivative(Derivative[Dataset]):
         self.owner_name = owner_name
 
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
-        raw_name = ctx.state['raw']
-        return (Dependency(raw_node_name(raw_name), state={'raw': raw_name}, options={'preload': False, 'noise': False}),)
+        return (Dependency(raw_node_name(ctx.state['raw']), options={'preload': False, 'noise': False}),)
 
     def _get_trigger_shift(self, subject: str, session: str):
         if isinstance(self.trigger_shift, dict):
