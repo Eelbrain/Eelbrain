@@ -1501,8 +1501,8 @@ class Request(Generic[T]):
         self.registry = registry
         self.root = registry.root
         self.datatype = registry.datatype
-        self._state = state
-        self.state = state
+        self._state = state  # full state
+        self.state = state  # restricted state view under ._state_check_context()
         self.options = options
         self.view_options = view_options
         self.controls = frozenset(controls)
