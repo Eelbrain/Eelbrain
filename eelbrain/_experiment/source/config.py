@@ -152,8 +152,7 @@ class MinimumNormInverseSolution(InverseSolution):
         if self.snr > 0:
             items.append(f'{self.snr:g}')
         items.append(self.method)
-        if self.depth != 0.8:
-            items.append(f'{self.depth:g}')
+        items.append(f'{self.depth:g}')  # always included: an omitted depth is parsed as 0, and the canonical name has to stay stable for cache paths
         if self.pick_normal:
             items.append('pick_normal')
         return '-'.join(items)

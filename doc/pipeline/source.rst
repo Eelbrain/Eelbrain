@@ -241,7 +241,7 @@ To determine the string corresponding to a given set of parameters,
 use :meth:`Pipeline.inv_str`. For example::
 
     >>> Pipeline.inv_str('fixed', snr=6, method='MNE')
-    'fixed-6-MNE'
+    'fixed-6-MNE-0'
 
 Consequently, the following two are equivalent for setting ``inv``::
 
