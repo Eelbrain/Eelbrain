@@ -1252,8 +1252,8 @@ class Pipeline(StateModel):
             return self._load_derivative('epochs-stc', options=options, show_dependencies=show_dependencies)
 
         # sensor space
-        if morph:
-            raise ValueError(f"{morph=}: morphing is not available for sensor-space epochs; set a non-empty inv for source space")
+        if morph or src_baseline:
+            raise ValueError(f"{morph=}, {src_baseline=}: morphing and source baseline only apply to source estimates, which need a non-empty inv and ndvar=True or ndvar=False")
         if isinstance(ndvar, str):
             data = DataSpec(ndvar)
             node_ndvar = 'both' if keep_mne else True
@@ -1820,8 +1820,8 @@ class Pipeline(StateModel):
             return self._load_derivative('evoked-stc', options=options, show_dependencies=show_dependencies)
 
         # sensor space
-        if morph:
-            raise ValueError(f"{morph=}: morphing is not available for sensor-space evoked; set a non-empty inv for source space")
+        if morph or src_baseline:
+            raise ValueError(f"{morph=}, {src_baseline=}: morphing and source baseline only apply to source estimates, which need a non-empty inv and ndvar=True or ndvar=False")
         if isinstance(ndvar, str):
             data = DataSpec(ndvar)
             node_ndvar = 'both' if keep_mne else True

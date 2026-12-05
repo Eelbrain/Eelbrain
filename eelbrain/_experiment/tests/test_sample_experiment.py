@@ -302,6 +302,11 @@ def test_sample(samples_experiment):
     evoked_sensor = e.load_evoked(ndvar='sensor')
     with pytest.raises(ValueError, match='to load source estimates'):
         e.load_evoked(ndvar='source')
+    # parameters for source estimates do not apply to sensor data
+    with pytest.raises(ValueError, match='only apply to source estimates'):
+        e.load_evoked(ndvar='mag', src_baseline=True)
+    with pytest.raises(ValueError, match='only apply to source estimates'):
+        e.load_epochs(ndvar='mag', morph=True)
     e.set(inv='')
     # source data without an inverse solution can not be computed
     with pytest.raises(ValueError, match='require an inverse solution'):
