@@ -1917,6 +1917,61 @@ def test_edge_key_coverage_dynamic_fields():
     assert registry.resolve('parent', state={'subject': 's1', 'mode': 'a'}).load() == 'x'
 
 
+def test_dropped_key_field():
+    "A node that declares a key field as removed declares that its artifact never depended on it, so artifacts depending on it stay valid"
+    root, registry = make_empty_registry()
+
+    class Child(_Leaf):
+        name = 'child'
+        key_fields = ('subject', 'mode')
+
+    class Parent(_Leaf):
+        name = 'parent'
+        key_fields = ('subject', 'mode')
+
+        def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
+            return (Dependency('child'),)
+
+        def build(self, ctx: Request) -> str:
+            return ctx.load('child')
+
+    child = Child(root)
+    registry.register(child)
+    registry.register(Parent(root))
+    state = {'subject': 's1', 'mode': 'a'}
+    registry.resolve('parent', state=state).load()
+    old_child_path = registry.resolve('child', state=state).artifact_path
+    child.key_fields = ('subject',)
+    # a change in the key that is not declared invalidates
+    assert not registry.resolve('parent', state=state).is_valid()
+    assert {entry.category for entry in registry.scan_cache(revalidate=False).entries} == {GCCategory.SUPERSEDED_KEY, GCCategory.STALE_DEPENDENCY}
+    child.removed_key_fields = ('mode',)
+    # garbage collection: the child's artifact under the old key is superseded, but the parent is not stale
+    for revalidate in (True, False):
+        report = registry.scan_cache(revalidate)
+        assert [(entry.category, entry.path) for entry in report.entries] == [(GCCategory.SUPERSEDED_KEY, old_child_path)]
+    # unless the field was dropped because the child now pins it to a different value
+    child.fixed_state = {'mode': 'b'}
+    assert not registry.resolve('parent', state=state).is_valid()
+    assert GCCategory.REVALIDATION_STALE in [entry.category for entry in registry.scan_cache().entries]
+    assert GCCategory.STALE_DEPENDENCY in [entry.category for entry in registry.scan_cache(revalidate=False).entries]
+    child.fixed_state = {'mode': 'a'}
+    assert registry.resolve('parent', state=state).is_valid()
+    # a field added to the key invalidates (the validity check above stored the key without 'mode')
+    child.fixed_state = {}
+    child.key_fields = ('subject', 'mode')
+    assert not registry.resolve('parent', state=state).is_valid()
+    # garbage collection: a child that was rebuilt under the new key with a different fingerprint makes the parent stale
+    registry.resolve('parent', state=state).load()
+    child.key_fields = ('subject',)
+    child.fingerprint = lambda ctx: {'version': 2}
+    registry.resolve('child', state=state).load()
+    assert not registry.resolve('parent', state=state).is_valid()
+    for revalidate in (True, False):
+        report = registry.scan_cache(revalidate)
+        assert {entry.category for entry in report.entries} == {GCCategory.SUPERSEDED_KEY, GCCategory.REVALIDATION_STALE if revalidate else GCCategory.STALE_DEPENDENCY}
+
+
 def test_edge_key_coverage_enforces_uncached_child():
     root, registry = make_empty_registry()
 

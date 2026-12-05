@@ -192,6 +192,7 @@ class _ScannedManifest:
     artifact_path: Path | None  # adjacent in-cache artifact; None for lone (mirror/orphan) manifests
     node: str
     entry: GCEntry | None  # classification; None while the pair counts as valid
+    migrated_manifest: str | None = None  # manifest of the current request (relative to the cache dir), for a manifest superseded at a different path with an unchanged key (after dropping the node's removed_key_fields), which leaves dependents valid
 
 
 def _path_size(path: Path) -> int:
@@ -399,6 +400,7 @@ def _classify_manifest(
 
     owner = registry._nodes.get(manifest.derivative)
     entry = None
+    migrated_manifest = None
     if owner is None:
         entry = classify(GCCategory.UNVERIFIABLE, f"manifest names unregistered derivative {manifest.derivative!r}")
     elif artifact_exists:
@@ -423,6 +425,10 @@ def _classify_manifest(
                 entry = classify(GCCategory.UNVERIFIABLE, 'unexpected file next to an external-artifact mirror manifest')
             elif not _same_path(ctx.artifact_path, artifact_path):
                 entry = classify(GCCategory.SUPERSEDED_KEY, f"current request resolves to {registry.describe_artifact_path(ctx.artifact_path)}")
+                migrated_key = dict(manifest.key)
+                ctx._migrate_stored_key(migrated_key)
+                if migrated_key == ctx.key():
+                    migrated_manifest = ctx.manifest_path.relative_to(registry.cache_dir).as_posix()
             elif revalidate:
                 try:
                     invalidation = ctx._check_valid(manifest)
@@ -454,7 +460,7 @@ def _classify_manifest(
             entry = classify(GCCategory.ORPHAN_MIRROR, f"external artifact {registry.describe_artifact_path(ctx.artifact_path)} is missing")
         # else: live mirror of an existing external artifact — keep silently
     rel = manifest_path.relative_to(registry.cache_dir).as_posix()
-    scanned[rel] = _ScannedManifest(manifest, manifest_path, artifact_path if artifact_exists else None, node.name, entry)
+    scanned[rel] = _ScannedManifest(manifest, manifest_path, artifact_path if artifact_exists else None, node.name, entry, migrated_manifest)
 
 
 def _find_stale_dependency(
@@ -468,10 +474,14 @@ def _find_stale_dependency(
     A dependency is stale when its recorded manifest is itself classified
     for deletion (it will rebuild with a new fingerprint, transitively
     invalidating this parent), or when it was already rebuilt and its
-    current manifest no longer matches the recorded key/fingerprint. The
-    fingerprint comparison only applies to plain edges whose node uses the
-    default :meth:`DependencyNode.dependency_fingerprint` (identical to
-    the fingerprint its own manifest stores); view edges and edges with a
+    current manifest no longer matches the recorded key/fingerprint. A
+    manifest that is superseded only because its node removed fields from its
+    key (:attr:`~DependencyNode.removed_key_fields`) does not make its
+    dependents stale; in its place, the manifest under the current key is
+    checked if that artifact was rebuilt. The fingerprint comparison only
+    applies to plain edges whose node uses the default
+    :meth:`DependencyNode.dependency_fingerprint` (identical to the
+    fingerprint its own manifest stores); view edges and edges with a
     parent-side fingerprint override rely on the recorded-classification
     rule alone.
 
@@ -494,14 +504,19 @@ def _find_stale_dependency(
         stale = None
         # only cached derivatives record a manifest (relative to the cache dir — the same key scanned/deletable use)
         if manifest_path := entry.get('manifest'):
+            item = scanned.get(manifest_path)
+            key_migrated = item is not None and item.migrated_manifest is not None
+            if key_migrated:  # the node declares that its artifact never depended on the fields removed from its key (see DependencyNode.removed_key_fields), so the dependency is the artifact under the current key, if it was rebuilt
+                manifest_path = item.migrated_manifest
+                item = scanned.get(manifest_path)
             if manifest_path in deletable:
                 stale = name
-            else:
-                item = scanned.get(manifest_path)
-                if item is not None and entry.get('view') is None and isinstance(entry.get('dependencies'), dict):
-                    if child_node is not None and type(child_node).dependency_fingerprint is DependencyNode.dependency_fingerprint:
-                        if entry.get('key') != item.manifest.key or entry.get('fingerprint') != item.manifest.fingerprint:
-                            stale = name
+            elif item is not None and entry.get('view') is None and isinstance(entry.get('dependencies'), dict):
+                if child_node is not None and type(child_node).dependency_fingerprint is DependencyNode.dependency_fingerprint:
+                    if entry.get('fingerprint') != item.manifest.fingerprint:
+                        stale = name
+                    elif entry.get('key') != item.manifest.key and not key_migrated:  # a migrated key equals the current key
+                        stale = name
         definite = True
         if stale is None:
             nested = entry.get('dependencies')
