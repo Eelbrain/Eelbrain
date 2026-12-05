@@ -513,6 +513,15 @@ class DependencyNode(Generic[T]):
         ``state`` override. The counterpart to :attr:`key_fields`: where
         ``key_fields`` declares polymorphism over state keys, ``fixed_state``
         pins them.
+    removed_key_fields
+        State fields that were removed from this node's key because its
+        artifact never depended on them. A cache migration, like
+        :meth:`normalize_stored_fingerprint`: the artifacts that depend on this
+        node recorded its key with those fields, and stay valid as long as the
+        node does not now pin a removed field to a different value. A field
+        that is only removed from the key of some requests (see
+        :meth:`override_key_fields`) is ignored for the requests that still key
+        on it. Any other difference in the key invalidates the dependents.
     cache_policy
         Whether this node has a tracked artifact and manifest. The default
         (:attr:`CachePolicy.NEVER`) means it has neither, so
@@ -542,6 +551,7 @@ class DependencyNode(Generic[T]):
     key_options: dict[str, Any] = {}
     view_options: dict[str, Any] = {}
     fixed_state: dict[str, Any] = {}
+    removed_key_fields: tuple[str, ...] = ()
     cache_policy: CachePolicy = CachePolicy.NEVER
     # Log level for standard cache hit/build messages. Set to None to silence.
     cache_log_level: int | None = logging.DEBUG
@@ -1725,10 +1735,24 @@ class Request(Generic[T]):
             out['view'] = view
         if isinstance(self.node, Derivative) and self.node.cache_policy != CachePolicy.NEVER:
             out['key'] = self.key()
+            if stored is not None and isinstance(stored.get('key'), dict):
+                self._migrate_stored_key(stored['key'])
             out['manifest'] = self.manifest_path.relative_to(self.registry.cache_dir).as_posix()
         if cache is not None:
             cached.append((stored, out))  # no longer part of the cache if an artifact was written in the meantime, because parts of this description may predate it
         return out
+
+    def _migrate_stored_key(self, stored_key: dict[str, Any]) -> None:
+        """Remove the node's :attr:`~DependencyNode.removed_key_fields` from a stored key of this request, in place.
+
+        A field stays in the key if this request still keys on it, or if the
+        node now pins it to a different value, so that the stored key keeps
+        differing from the current one.
+        """
+        key = self.key()
+        for name in self.node.removed_key_fields:
+            if name in stored_key and name not in key and (name not in self.node.fixed_state or self.registry.canonicalize(self.node.fixed_state[name]) == stored_key[name]):
+                del stored_key[name]
 
     def _require_derivative(self) -> Derivative[T]:
         if isinstance(self.node, Derivative):
