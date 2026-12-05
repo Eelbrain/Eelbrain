@@ -2071,7 +2071,7 @@ class Pipeline(StateModel):
             epoch_params = self._epochs[epoch]
             if len(epoch_params.tasks) != 1:
                 raise ValueError(f"{epoch=}: epoch has multiple tasks")
-            ds = self.load_epochs(epoch=epoch, reject=False, decim=1, show_dependencies=show_dependencies, **state)
+            ds = self.load_epochs(epoch=epoch, reject=False, decim=1, ndvar='sensor', show_dependencies=show_dependencies, **state)
             if show_dependencies:
                 return ds
             key = ds.info['sensor_types'][0]
@@ -2645,7 +2645,7 @@ class Pipeline(StateModel):
                 labeled_events = combine(event_dss, incomplete='fill in')
         else:
             with self._temporary_state:
-                ds = self.load_epochs(ndvar=False, epoch=epoch, reject=False, raw=pipe.source, samplingrate=samplingrate, decim=decim)
+                ds = self.load_epochs(ndvar=False, epoch=epoch, reject=False, raw=pipe.source, samplingrate=samplingrate, decim=decim, inv='')
                 epochs = ds['epochs']
                 if isinstance(epochs, Datalist):
                     for epoch_ in epochs:
@@ -3142,7 +3142,7 @@ class Pipeline(StateModel):
             for subject in self.iter_range(s_start, s_stop):
                 cov = self.load_cov()
                 picks = np.arange(len(cov.ch_names))
-                ds = self.load_evoked(baseline=True, ndvar=False)
+                ds = self.load_evoked(baseline=True, ndvar=False, inv='')
                 whitened_evoked = mne.whiten_evoked(ds[0, 'evoked'], cov, picks)
                 gfp = whitened_evoked.data.std(0)
 

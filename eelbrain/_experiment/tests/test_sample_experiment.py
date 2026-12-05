@@ -300,6 +300,7 @@ def test_sample(samples_experiment):
     evoked_mag = e.load_evoked(ndvar='mag')
     epochs_mag = e.load_epochs(ndvar='mag')
     evoked_sensor = e.load_evoked(ndvar='sensor')
+    neighbor_correlation = e.load_neighbor_correlation(epoch=True)  # uses sensor data
     with pytest.raises(ValueError, match='to load source estimates'):
         e.load_evoked(ndvar='source')
     # parameters for source estimates do not apply to sensor data
@@ -314,6 +315,7 @@ def test_sample(samples_experiment):
     assert_dataobj_equal(e.load_evoked(ndvar='mag'), evoked_mag)
     assert_dataobj_equal(e.load_epochs(ndvar='mag'), epochs_mag)
     assert_dataobj_equal(e.load_evoked(), evoked_sensor)
+    assert_dataobj_equal(e.load_neighbor_correlation(epoch=True), neighbor_correlation)
 
     meg_rms = combine(meg.rms('sensor') for meg in megs).mean('case', name='auditory')
     assert_dataobj_equal(res.c1_mean, meg_rms, decimal=21)
