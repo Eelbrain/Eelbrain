@@ -981,7 +981,7 @@ class TRFModelTestDerivative(Derivative[Any]):
 
     def load(self, ctx: Request, path: Path) -> Any:
         value = load.unpickle(path)
-        if ctx.options['data'].source:
+        if _is_source_space(ctx, self.estimators[ctx.options['estimator']]):
             update_subjects_dir(value, ctx.root / MRI_SDIR, 2)
         # Tests cached before the metric carried its display unit
         if ctx.options['metric'] == 'ev' and isinstance(value, NDDifferenceTest) and 'unit' not in value.difference.info:
