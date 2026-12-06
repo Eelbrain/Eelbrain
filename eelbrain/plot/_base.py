@@ -1544,8 +1544,16 @@ class Blitter:
         # Like a full draw: axes and the artists that belong to the figure (legend, title, ...) in the order of their zorder; artists below the axes are part of the axes backgrounds
         min_zorder = min(ax.get_zorder() for ax in axes)
         figure_artists = [artist for artist in self.figure.get_children() if artist is not self.figure.patch and not isinstance(artist, (matplotlib.axes.Axes, matplotlib.figure.FigureBase)) and artist.get_zorder() >= min_zorder]
-        for artist in sorted([*axes, *figure_artists], key=lambda artist: artist.get_zorder()):
-            self.figure.draw_artist(artist)
+        # The stored backgrounds include the axes patch; an opaque patch is drawn again (it may have changed), but a translucent one would add up
+        translucent_patches = [ax.patch for ax in axes if ax.patch.get_visible() and ax.patch.get_facecolor()[3] < 1]
+        for patch in translucent_patches:
+            patch.set_visible(False)
+        try:
+            for artist in sorted([*axes, *figure_artists], key=lambda artist: artist.get_zorder()):
+                self.figure.draw_artist(artist)
+        finally:
+            for patch in translucent_patches:
+                patch.set_visible(True)
         for ax in axes:
             self._regions[ax] = canvas.copy_from_bbox(axes_area(ax))
         # Compose the canvas from the background and the area inside of all axes that changed since the last full draw: the background alone would revert other axes to the last full draw, and artists outside of the axes area (tick labels, ...) would otherwise be drawn on top of themselves
