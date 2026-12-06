@@ -1521,6 +1521,8 @@ class Blitter:
 
     def redraw(self, axes: Collection[matplotlib.axes.Axes]) -> None:
         "Redraw ``axes``; only the area inside the axes is updated"
+        if not axes:
+            return
         canvas = self.figure.canvas
         backgrounds = []
         for ax in axes:
@@ -1951,7 +1953,7 @@ class EelFigure(MatplotlibFigure):
 
     def _redraw(self, axes: Collection[matplotlib.axes.Axes]) -> None:
         "Redraw ``axes`` after an interactive update"
-        if axes and not self._static:
+        if not self._static:
             self.figure._eelbrain_blitter.redraw(axes)
 
     def _register_key(self, key, press=None, release=None):

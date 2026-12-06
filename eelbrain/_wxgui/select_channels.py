@@ -910,7 +910,7 @@ class Frame(NavigableFrame, FileFrame):
             redraw_axes.append(self._cursor_topos[i_type].ax)
 
         if redraw_axes:
-            self.canvas.redraw(redraw_axes)
+            self.figure._eelbrain_blitter.redraw(redraw_axes)
 
     def SetVLim(self, vlim_si_dict: dict):
         """Apply y-axis limits (SI units) to butterfly axes."""

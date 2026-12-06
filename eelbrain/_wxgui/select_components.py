@@ -2005,7 +2005,6 @@ class TopoFrame(SharedToolsMenu, FileFrameChild):
 
         self.axes = axes_per_comp
         self.n_h = n_h
-        self.canvas.store_canvas()
         self.Layout()
 
     def CaseChanged(self, index):
@@ -2028,7 +2027,7 @@ class TopoFrame(SharedToolsMenu, FileFrameChild):
 
         if IS_OSX:
             try:
-                self.canvas.redraw(axes)
+                self.canvas.figure._eelbrain_blitter.redraw(axes)
             except AttributeError:
                 self.canvas.draw()
         else:

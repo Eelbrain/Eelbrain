@@ -1083,8 +1083,7 @@ class Frame(NavigableFrame, FileFrame):
 
                 axes.append(ax)
 
-        self.canvas.redraw(axes)
-        self.canvas.store_canvas()
+        self.figure._eelbrain_blitter.redraw(axes)
 
     def GoToEpoch(self, i):
         if self.long_epochs:
@@ -2098,7 +2097,7 @@ class Frame(NavigableFrame, FileFrame):
                 if idx:
                     self._topo_interp_handles.append(smap.ax.scatter(smap.locs[idx, 0], smap.locs[idx, 1], s=20, c='blue', marker='x'))
         if redraw:
-            self.canvas.redraw(self._topo_axes)
+            self.figure._eelbrain_blitter.redraw(self._topo_axes)
 
     def ToggleChannelInterpolation(self, ax, event):
         if self.read_only:

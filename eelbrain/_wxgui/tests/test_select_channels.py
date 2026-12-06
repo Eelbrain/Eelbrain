@@ -71,7 +71,7 @@ def test_select_channels():
     # scrolling keeps a valid blit background and one segment per channel
     assert frame.CanForward()
     frame.OnForward(None)
-    assert frame.canvas._background is not None
+    assert frame.figure._eelbrain_blitter._background is not None
     assert len(frame._butterfly_lc['eeg'].get_segments()) == len(ch_names)
 
     # toggling a bad channel recolors the matching segment
