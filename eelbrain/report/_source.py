@@ -15,13 +15,13 @@ from ..fmtxt import Section, linebreak
 from ..plot._brain import ImageTable
 
 
-def source_results(res, surfer_kwargs={}, title="Results", diff_cmap=None,
+def source_results(res, brain_kwargs={}, title="Results", diff_cmap=None,
                    table_pmax=0.2, plot_pmax=0.05):
     "Only used for TRF-report"
     sec = Section(title)
 
     # raw difference
-    brain = plot.brain.surfer_brain(res.difference, diff_cmap, **surfer_kwargs)
+    brain = plot.brain.brain(res.difference, diff_cmap, **brain_kwargs)
     cbar = brain.plot_colorbar(orientation='vertical', show=False)
     sec.add_figure("Correlation increase.", (brain.image('correlation'), cbar))
     brain.close()
@@ -39,25 +39,25 @@ def source_results(res, surfer_kwargs={}, title="Results", diff_cmap=None,
         for cluster in clusters.itercases():
             # only plot relevant hemisphere
             sec.add_figure("Cluster %i: p=%.3f" % (cluster['id'], cluster['p']),
-                           source_cluster_im(cluster['cluster'], surfer_kwargs),
+                           source_cluster_im(cluster['cluster'], brain_kwargs),
                            {'class': 'float'})
         sec.append(linebreak)
     return sec
 
 
-def source_cluster_im(ndvar, surfer_kwargs, mark_sources=None):
+def source_cluster_im(ndvar, brain_kwargs, mark_sources=None):
     """Plot ('source',) NDVar, only plot relevant hemi
 
     Parameters
     ----------
     ndvar : NDVar (source,)
         Source space data.
-    surfer_kwargs : dict
-        Keyword arguments for PySurfer plot.
+    brain_kwargs : dict
+        Keyword arguments for the brain plot.
     mark_sources : SourceSpace index
         Sources to mark on the brain plot (as SourceSpace index).
     """
-    kwargs = surfer_kwargs.copy()
+    kwargs = brain_kwargs.copy()
     if not ndvar.sub(source='lh').any():
         kwargs['hemi'] = 'rh'
     elif not ndvar.sub(source='rh').any():
@@ -65,7 +65,7 @@ def source_cluster_im(ndvar, surfer_kwargs, mark_sources=None):
     if ndvar.x.dtype.kind == 'b':
         brain = plot.brain.dspm(ndvar, 0, 1.5, **kwargs)
     elif ndvar.x.dtype.kind == 'i':  # map of cluster ids
-        brain = plot.brain.surfer_brain(ndvar, 'jet', **kwargs)
+        brain = plot.brain.brain(ndvar, 'jet', **kwargs)
     else:
         brain = plot.brain.cluster(ndvar, **kwargs)
 
@@ -92,7 +92,7 @@ def source_time_results(
         data: Dataset,
         colors: dict = None,
         include: float = 0.1,
-        surfer_kwargs: dict = {},
+        brain_kwargs: dict = {},
         title: str = None,
         parc: bool = True,
         y: str = None,
@@ -103,36 +103,36 @@ def source_time_results(
         parc = res._first_cdist.parc
     model = res._plot_model()
     if parc and res._kind == 'cluster':
-        source_bin_table(report, res, surfer_kwargs)
+        source_bin_table(report, res, brain_kwargs)
 
         # add subsections for individual labels
         title = "{tstart}-{tstop} p={p}{mark} {effect}"
         for label in y.source.parc.cells:
             section = report.add_section(label.capitalize())
             clusters = res.find_clusters(source=label)
-            source_time_clusters(section, clusters, y, data, model, include, title, colors, res, surfer_kwargs)
+            source_time_clusters(section, clusters, y, data, model, include, title, colors, res, brain_kwargs)
     elif not parc and res._kind == 'cluster':
-        source_bin_table(report, res, surfer_kwargs)
+        source_bin_table(report, res, brain_kwargs)
         clusters = res.find_clusters()
         clusters.sort('tstart')
         title = "{tstart}-{tstop} {location} p={p}{mark} {effect}"
-        source_time_clusters(report, clusters, y, data, model, include, title, colors, res, surfer_kwargs)
+        source_time_clusters(report, clusters, y, data, model, include, title, colors, res, brain_kwargs)
     elif not parc and res._kind in ('raw', 'tfce'):
         section = report.add_section("P<=.05")
-        source_bin_table(section, res, surfer_kwargs, 0.05)
+        source_bin_table(section, res, brain_kwargs, 0.05)
         clusters = res.find_clusters(0.05, maps=True)
         clusters.sort('tstart')
         title = "{tstart}-{tstop} {location} p={p}{mark} {effect}"
         for cluster in clusters.itercases():
-            source_time_cluster(section, cluster, y, model, data, title, colors, res.match, surfer_kwargs)
+            source_time_cluster(section, cluster, y, model, data, title, colors, res.match, brain_kwargs)
 
         # trend section
         section = report.add_section("Trend: p<=.1")
-        source_bin_table(section, res, surfer_kwargs, 0.1)
+        source_bin_table(section, res, brain_kwargs, 0.1)
 
         # not quite there section
         section = report.add_section("Anything: P<=.2")
-        source_bin_table(section, res, surfer_kwargs, 0.2)
+        source_bin_table(section, res, brain_kwargs, 0.2)
     elif parc and res._kind in ('raw', 'tfce'):
         title = "{tstart}-{tstop} p={p}{mark} {effect}"
         for label in y.source.parc.cells:
@@ -146,13 +146,13 @@ def source_time_results(
             clusters = combine((clusters_sig, clusters_trend, clusters_all))
             clusters.sort('tstart')
             source_time_clusters(section, clusters, y, data, model, include,
-                                 title, colors, res, surfer_kwargs)
+                                 title, colors, res, brain_kwargs)
     else:
         raise RuntimeError
     return report
 
 
-def source_bin_table(section, res, surfer_kwargs, pmin=1):
+def source_bin_table(section, res, brain_kwargs, pmin=1):
     caption = "All clusters in time bins. Each plot shows all sources that are part of a cluster at any time during the relevant time bin. Only the general minimum duration and source number criterion are applied."
     for effect, cdist in res._iter_cdists():
         ndvar = cdist.masked_parameter_map(pmin)
@@ -167,11 +167,11 @@ def source_bin_table(section, res, surfer_kwargs, pmin=1):
             caption_ = f"{effect}: {caption}"
         else:
             caption_ = caption
-        im = plot.brain.bin_table(ndvar, **surfer_kwargs)
+        im = plot.brain.bin_table(ndvar, **brain_kwargs)
         section.add_image_figure(im, caption_)
 
 
-def source_time_lm(lm, pmin, surfer_kwargs):
+def source_time_lm(lm, pmin, brain_kwargs):
     if pmin == 0.1:
         ps = (0.1, 0.01, 0.05)
     elif pmin == 0.05:
@@ -186,13 +186,13 @@ def source_time_lm(lm, pmin, surfer_kwargs):
     ts = [ttest_t(p, lm.df) for p in ps]
     for term in lm.column_names:
         im = plot.brain.dspm_bin_table(lm.t(term), *ts, summary='extrema',
-                                       **surfer_kwargs)
+                                       **brain_kwargs)
         out.add_section(term, im)
     return out
 
 
 def source_time_clusters(section, clusters, y, ds, model, include, title,
-                         colors, res, surfer_kwargs):
+                         colors, res, brain_kwargs):
     """Plot cluster with source and time dimensions
 
     Parameters
@@ -226,11 +226,11 @@ def source_time_clusters(section, clusters, y, ds, model, include, title,
             else:
                 cluster['cluster'] = res.cluster(cluster['id'])
         source_time_cluster(section, cluster, y, model, ds, title, colors,
-                            res.match, surfer_kwargs)
+                            res.match, brain_kwargs)
 
 
 def source_time_cluster(section, cluster, y, model, ds, title, colors, match,
-                        surfer_kwargs):
+                        brain_kwargs):
     # cluster properties
     tstart_ms = ms(cluster['tstart'])
     tstop_ms = ms(cluster['tstop'])
@@ -256,7 +256,7 @@ def source_time_cluster(section, cluster, y, model, ds, title, colors, match,
     txt.append('.')
 
     # add cluster image to report
-    brain = plot.brain.cluster(cluster['cluster'].sum('time'), **surfer_kwargs)
+    brain = plot.brain.cluster(cluster['cluster'].sum('time'), **brain_kwargs)
     cbar = brain.plot_colorbar(orientation='vertical', show=False)
     caption = "Cluster"
     if effect:

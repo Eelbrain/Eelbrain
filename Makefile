@@ -19,8 +19,8 @@ test-no-gui:
 test-only-gui:
 	pytest eelbrain/_wxgui eelbrain/plot eelbrain/tests/test_examples.py eelbrain/tests/test_fmtxt.py eelbrain/tests/test_report.py
 
-test-gui-nomayavi:
-	pytest --no-mayavi eelbrain/_wxgui eelbrain/plot eelbrain/tests/test_examples.py eelbrain/tests/test_fmtxt.py eelbrain/tests/test_report.py
+test-gui-no-brain:
+	pytest --no-brain eelbrain/_wxgui eelbrain/plot eelbrain/tests/test_examples.py eelbrain/tests/test_fmtxt.py eelbrain/tests/test_report.py
 
 pypi:
 	rm -rf build dist

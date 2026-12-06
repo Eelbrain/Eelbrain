@@ -483,6 +483,13 @@ specified manually by supplying them as keyword arguments.
    Figure title (displayed on the figure).
 ``tight`` : :class:`bool`
     Use matplotlib's ``tight_layout`` to resize all axes to fill the figure.
+``interactive`` : :class:`bool`
+    Make the figure interactive when it is displayed in a notebook (e.g.,
+    click on a time axis to update a topography). In `marimo
+    <https://marimo.io>`_, this displays the figure with
+    ``marimo.mpl.interactive``. No effect with static backends such as the
+    Jupyter inline backend. The default is ``False`` and can be changed with
+    :func:`configure`.
 ``right_of`` : eelbrain plot
    Position the new figure to the right of this figure.
 ``below`` : eelbrain plot
@@ -532,8 +539,8 @@ Plotting Brains
 
 The :mod:`plot.brain` module contains specialized functions to plot
 :class:`NDVar` objects containing source space data.
-For this it uses a subclass of `PySurfer's
-<https://pysurfer.github.io/#>`_ :class:`surfer.Brain` class.
+For this it uses a subclass of MNE-Python's :class:`mne.viz.Brain` class,
+rendered off-screen with `PyVista <https://pyvista.org>`_.
 The functions below allow quick plotting.
 More specific control over the plots can be achieved through the
 :class:`~plot._brain_object.Brain` object that is returned.
