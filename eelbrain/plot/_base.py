@@ -3498,13 +3498,13 @@ class TimeSlicer:
         "Called by the TimeController"
         if t == self._current_time and fixate == self._time_fixed:
             return
+        if self.__display_text is not None:
+            self.__display_text.set_text(f'{ms(t)} ms')
         self._update_time(t, fixate)
         self._current_time = t
         self._time_fixed = fixate
         if self._display_time_in_frame_title and self._frame:
             self._frame.SetTitleSuffix(f' [{ms(t)} ms]')
-        if self.__display_text is not None:
-            self.__display_text.set_text(f'{ms(t)} ms')
 
     def _update_time(self, t, fixate):
         raise NotImplementedError
