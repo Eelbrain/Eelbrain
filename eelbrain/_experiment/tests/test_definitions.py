@@ -7,7 +7,9 @@ from eelbrain._data_obj import Dataset, Factor, Interaction, Var
 from eelbrain._experiment.configuration import Configuration, ConfigurationError, find_dependent_epochs, find_epoch_vars, find_epochs_vars, sequence_arg
 from eelbrain._experiment.derivative_cache import DerivativeRegistry
 from eelbrain._experiment.groups import Group, SubGroup, assemble_groups
+from eelbrain._experiment.pipeline import Pipeline
 from eelbrain._experiment.preprocessing import RawApplyICA, RawFilter, RawICA, RawMaxwell, RawPipeGraph, RawReReference, RawSource, assemble_raw_pipes
+from eelbrain._experiment.source import MinimumNormInverseSolution
 from eelbrain._experiment.statistics import config as test_def
 from eelbrain._experiment.variable_def import EvalVar, GroupVar, LabelVar, Variables, _find_unresolvable_columns
 from eelbrain.testing import TempDir
@@ -607,3 +609,16 @@ def test_raw_configurations():
     # per_task decomposes every task separately, so it can not be combined with a task selection
     with pytest.raises(ConfigurationError, match='per_task'):
         RawICA('raw', 'sample1', per_task=True)
+
+
+def test_inv_str():
+    "The inv string always includes the depth; an omitted depth is parsed as 0"
+    assert Pipeline.inv_str('fixed', 6, 'MNE') == 'fixed-6-MNE-0'
+    assert Pipeline.inv_str('fixed', 6, 'MNE', depth=0.8) == 'fixed-6-MNE-0.8'
+    assert Pipeline.inv_str('free', 0, 'dSPM', depth=1, pick_normal=True) == 'free-dSPM-1-pick_normal'
+    assert Pipeline.inv_str(0.2, 3, 'sLORETA', depth=0.5) == 'loose.2-3-sLORETA-0.5'
+    for inv in ['fixed-6-MNE-0', 'fixed-6-MNE-0.8', 'vec-3-dSPM-0.2', 'free-dSPM-1-pick_normal', 'loose.2-3-sLORETA-0.5']:
+        assert Pipeline._eval_inv(inv) == inv
+    assert Pipeline._eval_inv('fixed-6-MNE') == 'fixed-6-MNE-0'
+    assert MinimumNormInverseSolution._from_string('fixed-6-MNE-0.8').depth == 0.8
+    assert MinimumNormInverseSolution._from_string('fixed-6-MNE').depth == 0
