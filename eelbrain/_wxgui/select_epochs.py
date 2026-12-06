@@ -1854,6 +1854,7 @@ class Frame(NavigableFrame, FileFrame):
                 self.figure.delaxes(placeholder)
             self._create_topomaps(bboxes)
 
+        self.figure._eelbrain_blitter.backgrounds(self.figure.axes)  # the axes are new, and are redrawn individually
         self.canvas.draw()
 
         dt = time.time() - t0
@@ -1986,6 +1987,7 @@ class Frame(NavigableFrame, FileFrame):
             bboxes = [Bbox.from_bounds(x_start + k * size, strip.y0, size, strip.height) for k in range(n_topo)]
             self._create_topomaps(bboxes)
 
+        self.figure._eelbrain_blitter.backgrounds(self.figure.axes)  # the axes are new, and are redrawn individually
         self.canvas.draw()
         logger.debug('Page draw took %.1f seconds.', time.time() - t0)
         wx.EndBusyCursor()

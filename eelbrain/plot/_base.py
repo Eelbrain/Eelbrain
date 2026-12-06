@@ -1519,17 +1519,22 @@ class Blitter:
             self._background_size = canvas.get_width_height(physical=True)
             self._regions.clear()
 
-    def redraw(self, axes: Collection[matplotlib.axes.Axes]) -> None:
-        "Redraw ``axes``; only the area inside the axes is updated"
-        if not axes:
-            return
-        canvas = self.figure.canvas
+    def backgrounds(self, axes: Collection[matplotlib.axes.Axes]) -> list[AxesBackground]:
+        "The backgrounds of ``axes``; call before a full draw for axes that will be redrawn, otherwise their first redraw is a full draw"
         backgrounds = []
         for ax in axes:
             background = next((artist for artist in ax.artists if isinstance(artist, AxesBackground)), None)
             if background is None:
                 background = ax.add_artist(AxesBackground())
             backgrounds.append(background)
+        return backgrounds
+
+    def redraw(self, axes: Collection[matplotlib.axes.Axes]) -> None:
+        "Redraw ``axes``; only the area inside the axes is updated"
+        if not axes:
+            return
+        canvas = self.figure.canvas
+        backgrounds = self.backgrounds(axes)
         if not canvas.supports_blit or self._background_size != canvas.get_width_height(physical=True) or any(background.region is None for background in backgrounds):
             canvas.draw()  # no background for the current canvas or for some of the axes (e.g., after a resize, the first time axes are redrawn, or a canvas that does not support blitting); a full draw stores them where possible
             return

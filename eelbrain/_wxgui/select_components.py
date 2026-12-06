@@ -2005,6 +2005,7 @@ class TopoFrame(SharedToolsMenu, FileFrameChild):
 
         self.axes = axes_per_comp
         self.n_h = n_h
+        self.canvas.figure._eelbrain_blitter.backgrounds(fig.axes)  # the axes are redrawn individually
         self.Layout()
 
     def CaseChanged(self, index):
