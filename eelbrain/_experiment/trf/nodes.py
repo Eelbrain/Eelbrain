@@ -88,14 +88,16 @@ def filter_predictor(x: NDVar, raw: dict[str, RawPipe], raw_name: str, filter_x:
 
 
 def _is_source_space(ctx: Request, est: Estimator) -> bool:
-    "Whether the TRFs are in source space: fit to source-localized data (``inv``), or by an estimator that localizes internally"
-    return bool(ctx.state['inv']) or est.requires_sensor_space
+    "Whether the TRFs are in source space: fit to source estimates, or by an estimator that localizes internally"
+    return ctx.options['data'].source or est.requires_sensor_space
 
 
 def _trf_dataset_key_fields(ctx: Request, estimators: dict[str, Estimator], *case_fields: str) -> tuple[str, ...]:
     "Key fields shared by the TRF dataset nodes: ``case_fields`` identify the cases (subject or group), the rest the TRFs"
     est = estimators[ctx.options['estimator']]
-    fields = [*case_fields, 'session', 'acquisition', 'epoch', 'epoch_rejection', 'raw', 'inv']
+    fields = [*case_fields, 'session', 'acquisition', 'epoch', 'epoch_rejection', 'raw']
+    if ctx.options['data'].source:  # only source estimates use the inverse solution
+        fields.append('inv')
     if _is_source_space(ctx, est):
         fields += ['cov', 'src', 'parc', 'adjacency', 'common_brain', 'mrisubject']
     else:
@@ -276,13 +278,13 @@ class TRFDerivative(Derivative[object]):
         return predictor, stim_var
 
     def override_key_fields(self, ctx: Request) -> tuple[str, ...]:
-        # source vs sensor space changes which fields identify the artifact.
+        # source vs sensor data changes which fields identify the artifact.
         # This is also the read-enforcement set, so it must cover every state
-        # field the build may read: 'inv' is always read (to pick the space).
-        fields = ('subject', 'session', 'acquisition', 'raw', 'epoch', 'epoch_rejection', 'inv')
+        # field the build may read.
+        fields = ('subject', 'session', 'acquisition', 'raw', 'epoch', 'epoch_rejection')
         est = self.estimators[ctx.options['estimator']]
-        if ctx.state['inv']:  # non-empty inverse → source space ('epochs-stc' pins reference='')
-            fields += ('cov', 'mrisubject', 'src')
+        if ctx.options['data'].source:  # source estimates ('epochs-stc' pins reference='')
+            fields += ('inv', 'cov', 'mrisubject', 'src')
         elif not est.requires_sensor_space:  # sensor-space 'epochs' are keyed on the EEG reference; an estimator that localizes internally pins reference='' (see dependencies)
             fields += ('reference',)
         if _is_source_space(ctx, est):
@@ -313,9 +315,9 @@ class TRFDerivative(Derivative[object]):
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
         est = self.estimators[ctx.options['estimator']]
 
-        # M/EEG response: sensor (inv='') vs source space
+        # M/EEG response: sensor data vs source estimates
         state = None
-        if ctx.state['inv']:  # source space
+        if ctx.options['data'].source:
             node = 'epochs-stc'
             option_kwargs = {}
         else:
@@ -520,7 +522,7 @@ _TRF_DATASET_OPTIONS = {
     'tstart': 0.0,
     'tstop': 0.5,
     'estimator': 'boosting',
-    'data': OptionSpec(None, DataSpec),
+    'data': OptionSpec(DataSpec('sensor'), DataSpec),
     'samplingrate': None,
     'decim': None,
     'filter_x': False,
@@ -754,7 +756,7 @@ class TRFModelTestDerivative(Derivative[Any]):
         'tstart': 0.0,
         'tstop': 0.5,
         'estimator': 'boosting',
-        'data': OptionSpec(None, DataSpec),
+        'data': OptionSpec(DataSpec('sensor'), DataSpec),
         'samplingrate': None,
         'filter_x': False,
         'metric': 'ev',
@@ -979,7 +981,7 @@ class TRFModelTestDerivative(Derivative[Any]):
 
     def load(self, ctx: Request, path: Path) -> Any:
         value = load.unpickle(path)
-        if ctx.options['data'].source:
+        if _is_source_space(ctx, self.estimators[ctx.options['estimator']]):
             update_subjects_dir(value, ctx.root / MRI_SDIR, 2)
         # Tests cached before the metric carried its display unit
         if ctx.options['metric'] == 'ev' and isinstance(value, NDDifferenceTest) and 'unit' not in value.difference.info:

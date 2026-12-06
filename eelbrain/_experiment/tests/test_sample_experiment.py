@@ -292,6 +292,30 @@ def test_sample(samples_experiment):
     remove(test_manifest)
     _ = e.load_test('a>v', 0.05, 0.2, 0.05, samples=100, data='meg.rms', inv='', baseline=False)
     assert exists(test_manifest)
+    # explicit sensor data selects sensor space regardless of the inv state
+    e.set(inv='free-3-dSPM')
+    res_inv = e.load_test('a>v', 0.05, 0.2, 0.05, samples=100, data='meg.rms', baseline=False)
+    assert _test_result_manifest_path(e, 'a>v', 0.05, 0.2, 0.05, samples=100, data='meg.rms', baseline=False) == test_manifest
+    assert_dataobj_equal(res_inv.c1_mean, res.c1_mean)
+    evoked_mag = e.load_evoked(ndvar='mag')
+    epochs_mag = e.load_epochs(ndvar='mag')
+    evoked_sensor = e.load_evoked(ndvar='sensor')
+    neighbor_correlation = e.load_neighbor_correlation(epoch=True)  # uses sensor data
+    with pytest.raises(ValueError, match='to load source estimates'):
+        e.load_evoked(ndvar='source')
+    # parameters for source estimates do not apply to sensor data
+    with pytest.raises(ValueError, match='only apply to source estimates'):
+        e.load_evoked(ndvar='mag', src_baseline=True)
+    with pytest.raises(ValueError, match='only apply to source estimates'):
+        e.load_epochs(ndvar='mag', morph=True)
+    e.set(inv='')
+    # source data without an inverse solution can not be computed
+    with pytest.raises(ValueError, match='require an inverse solution'):
+        e.load_test('a>v', 0.05, 0.2, 0.05, samples=100, data='source', baseline=False)
+    assert_dataobj_equal(e.load_evoked(ndvar='mag'), evoked_mag)
+    assert_dataobj_equal(e.load_epochs(ndvar='mag'), epochs_mag)
+    assert_dataobj_equal(e.load_evoked(), evoked_sensor)
+    assert_dataobj_equal(e.load_neighbor_correlation(epoch=True), neighbor_correlation)
 
     meg_rms = combine(meg.rms('sensor') for meg in megs).mean('case', name='auditory')
     assert_dataobj_equal(res.c1_mean, meg_rms, decimal=21)
@@ -581,6 +605,21 @@ def test_sample(samples_experiment):
     e = Experiment(root)
     labels = e.load_annot(parc='ac', mrisubject='fsaverage')
     assert len(labels) == 6
+
+
+@requires_mne_sample_data
+@hide_plots
+def test_plot_evoked(samples_experiment):
+    "plot_evoked with sensor data leaves the inv state unchanged"
+    set_log_level('warning', 'mne')
+    from eelbrain._experiment.tests.sample_experiment import SampleExperiment
+
+    e = SampleExperiment(samples_experiment(n_subjects=1))
+    e.set(inv='free-3-dSPM')
+    inv = e.get('inv')
+    ds, p = e.plot_evoked(data='meg', run=False)
+    p.close()
+    assert e.get('inv') == inv
 
 
 @requires_mne_sample_data
@@ -2801,9 +2840,27 @@ def test_trf_ncrf_dependencies(samples_trf_experiment):
     assert 'annot' in deps  # the parc state masks the source space
     assert 'reference' not in ctx.node._get_key_fields(ctx)
     assert 'parc' in ctx.node._get_key_fields(ctx)
+    # NCRF does not use the inv state, so the request is the same, and the pipeline state is unchanged
+    assert 'inv' not in ctx.node._get_key_fields(ctx)
+    e.set(inv='free-6-MNE')
+    assert e._trf_options('env', 0., 0.1, 'ncrf', None, None, False) == options
+    assert e._resolve_derivative('trf', options=options).key() == ctx.key()
+    group_ctx = e._derivatives.resolve('trf-group-dataset', state={**e.state, 'group': 'all'}, options=options)
+    assert 'inv' not in group_ctx.node._get_key_fields(group_ctx)
+    assert e.get('inv') == 'free-6-MNE-0'
+    e.set(inv='')
     # boosting on sensor data is keyed on the reference
     boosting_ctx = e._resolve_derivative('trf', options=e._trf_options('env', 0., 0.1, 'boosting', None, None, False))
     assert 'reference' in boosting_ctx.node._get_key_fields(boosting_ctx)
+    # explicit sensor data selects sensor space regardless of the inv state
+    mag_ctx = e._resolve_derivative('trf', options=e._trf_options('env', 0., 0.1, 'boosting', 'mag', None, False))
+    e.set(inv='free-6-MNE')
+    assert e._resolve_derivative('trf', options=e._trf_options('env', 0., 0.1, 'boosting', 'mag', None, False)).key() == mag_ctx.key()
+    assert e._trf_options('env', 0., 0.1, 'boosting', None, None, False)['data'] == 'source'
+    e.set(inv='')
+    # source data without an inverse solution can not be computed
+    with pytest.raises(ValueError, match='require an inverse solution'):
+        e.load_trf('env', 0., 0.1, data='source')
     # the dataset nodes key the estimator's extra input fields (dependency_tree validates every edge)
     e._derivatives.resolve('trf-group-dataset', state={**e.state, 'group': 'all'}, options=options).dependency_tree()
     # NCRF results are in source space: morphed to the common brain, and smoothing is available

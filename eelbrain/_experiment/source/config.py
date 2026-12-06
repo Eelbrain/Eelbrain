@@ -40,6 +40,8 @@ class InverseSolution(Configuration):
     def _coerce(cls, inv: str | InverseSolution) -> InverseSolution:
         if isinstance(inv, InverseSolution):
             return inv
+        if inv == '':
+            raise ValueError("inv='': source estimates require an inverse solution (see Pipeline.set_inv)")
         if isinstance(inv, str):
             return MinimumNormInverseSolution._from_string(inv)
         raise TypeError(f"{inv=}: invalid inverse solution specification")
