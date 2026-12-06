@@ -2027,10 +2027,7 @@ class TopoFrame(SharedToolsMenu, FileFrameChild):
                 axes.append(ax)
 
         if IS_OSX:
-            try:
-                self.canvas.figure._eelbrain_blitter.redraw(axes)
-            except AttributeError:
-                self.canvas.draw()
+            self.canvas.figure._eelbrain_blitter.redraw(axes)
         else:
             self.canvas.draw()  # FIXME: optimize on non-macOS systems
 
