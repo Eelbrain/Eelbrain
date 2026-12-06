@@ -98,6 +98,7 @@ import matplotlib.backend_bases
 import matplotlib.font_manager
 import matplotlib.patches
 import matplotlib.text
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.colors import Colormap
 from matplotlib.figure import SubplotParams
 from matplotlib.ticker import FuncFormatter
@@ -3645,10 +3646,15 @@ class TimeSlicerEF(TimeSlicer):
         imageio.mimwrite(filename, ims, **kwargs)
 
     def _im_array(self):
-        if self._static and self.figure.stale:
-            self.figure.canvas.draw()  # static figures are not redrawn for time updates
+        canvas = self.figure.canvas
+        if type(canvas) is matplotlib.backend_bases.FigureCanvasBase:
+            # matplotlib 3.11 leaves a closed figure with a base canvas that can not render (marimo closes figures after every cell). Creating a canvas also sets it as figure.canvas, so this happens only once per figure.
+            canvas = FigureCanvasAgg(self.figure)
+            canvas.draw()
+        elif self._static and self.figure.stale:
+            canvas.draw()  # static figures are not redrawn for time updates
         # private attr usage is official: https://matplotlib.org/gallery/misc/agg_buffer_to_array.html
-        return np.array(self.figure.canvas.renderer._renderer)
+        return np.array(canvas.renderer._renderer)
 
 
 class TopoMapKey:
