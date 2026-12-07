@@ -1,10 +1,12 @@
+from types import SimpleNamespace
+
 import numpy as np
 from numpy.testing import assert_array_equal
 import pytest
 
 from eelbrain import Dataset, Factor, NDVar, UTS, Var
-from eelbrain._experiment.trf.model import TRFModelError, parse_term
-from eelbrain._experiment.trf.nodes import Recording, find_bids_recordings
+from eelbrain._experiment.trf.model import Model, TRFModelError, parse_term
+from eelbrain._experiment.trf.nodes import Recording, TRFDerivative, find_bids_recordings
 from eelbrain._experiment.trf.predictor import EventPredictor, NUTSPredictor, SubjectUTSPredictor, UTSPredictor
 
 
@@ -22,6 +24,22 @@ def test_predictor_sampling():
     predictor = NUTSPredictor()
     assert predictor._sampling() == 'discrete'
     assert predictor._sampling('step') == 'continuous'
+
+
+def test_predictor_filter_pad():
+    "filter_pad only enters the TRF fingerprint with filter_x; 'edge' is omitted to match TRFs from before the parameter existed"
+    predictors = {'env': UTSPredictor(), 'envseq': SubjectUTSPredictor(filter_pad='edge'), 'word': NUTSPredictor(filter_pad='reflect')}
+    for predictor in predictors.values():
+        assert 'filter_pad' not in predictor._as_dict()
+    assert repr(predictors['envseq']) == "SubjectUTSPredictor(filter_pad='edge')"
+
+    node = TRFDerivative('', {'boosting': None}, predictors, 'stimulus', {})
+    options = {'estimator': 'boosting', 'x': Model.coerce('env + envseq + word'), 'filter_x': False}
+    assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None}
+    options['filter_x'] = 'continuous'
+    assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None, 'filter_pad': {'env': 'constant', 'word': 'reflect'}}
+    options['x'] = Model.coerce('envseq')
+    assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None}
 
 
 def test_subject_uts_predictor_identity():

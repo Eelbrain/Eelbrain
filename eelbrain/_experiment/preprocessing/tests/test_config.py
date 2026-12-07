@@ -321,14 +321,14 @@ def test_raw_filter_predictor_nyquist():
     x = NDVar(np.random.default_rng(0).normal(size=500), UTS(0, 0.02, 500), {'sampling': 'continuous'}, 'x')  # 50 Hz
     raw = {'raw': RawSource(), '1-40': RawFilter('raw', 1, 40), '25': RawFilter('raw', None, 25), '20': RawFilter('raw', None, 20)}
     # high-pass only (the 40 Hz low-pass is above the 25 Hz Nyquist frequency)
-    assert_array_equal(filter_predictor(x, raw, '1-40', True).x, filter_data(x, 1, None, pad='edge').x)
+    assert_array_equal(filter_predictor(x, raw, '1-40', True, 'edge').x, filter_data(x, 1, None, pad='edge').x)
     # a low-pass at Nyquist is skipped too, leaving nothing to apply
-    assert filter_predictor(x, raw, '25', True) is x
+    assert filter_predictor(x, raw, '25', True, 'edge') is x
     # a low-pass below Nyquist is applied
-    assert_array_equal(filter_predictor(x, raw, '20', True).x, filter_data(x, None, 20, pad='edge').x)
+    assert_array_equal(filter_predictor(x, raw, '20', True, 'constant').x, filter_data(x, None, 20, pad='constant').x)
     # filter_x=False still skips everything
-    assert filter_predictor(x, raw, '1-40', False) is x
+    assert filter_predictor(x, raw, '1-40', False, 'edge') is x
     # a high-pass above Nyquist would remove everything
     raw['30-40'] = RawFilter('raw', 30, 40)
     with pytest.raises(ValueError):
-        filter_predictor(x, raw, '30-40', True)
+        filter_predictor(x, raw, '30-40', True, 'edge')

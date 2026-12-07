@@ -144,6 +144,12 @@ class UTSPredictor(FilePredictorBase):
         Whether the predictor is continuous or discrete. Used to decide
         whether to filter this predictor with ``filter_x='continuous'``
         (default ``'continuous'``).
+    filter_pad
+        How to pad the predictor when filtering it with ``filter_x`` (the
+        ``pad`` parameter of :func:`mne.filter.filter_data`). The default
+        ``'constant'`` pads with zeros, i.e., assumes that the predictor is
+        silent outside of the stimulus; ``'edge'`` repeats the first and last
+        value instead.
 
     Notes
     -----
@@ -160,17 +166,18 @@ class UTSPredictor(FilePredictorBase):
     following the ``key`` can be used to distinguish different versions of
     a given preditor (``{stimulus}~{key}-{variant}``).
     """
-    DICT_ATTRS = ('resample', 'sampling')
 
     def __init__(
             self,
             resample: Literal['bin', 'resample'] = None,
             sampling: Literal['continuous', 'discrete'] = 'continuous',
+            filter_pad: str = 'constant',
     ):
         assert resample in (None, 'bin', 'resample')
         assert sampling in ('continuous', 'discrete')
         self.resample = resample
         self.sampling = sampling
+        self.filter_pad = typed_arg(filter_pad, str)
 
     def _file_stem(self, term: Term) -> str:
         "File name (without extension) of the predictor file backing ``term``"
@@ -240,6 +247,14 @@ class NUTSPredictor(FilePredictorBase):
     ``value`` to zero wherever it is ``False``). The term ``{key}`` alone
     invokes an intercept, i.e. a value of 1 at each time point.
 
+    Parameters
+    ----------
+    filter_pad
+        How to pad the predictor when filtering it with ``filter_x`` (the
+        ``pad`` parameter of :func:`mne.filter.filter_data`). The default
+        ``'constant'`` pads with zeros, which is appropriate for impulses;
+        ``'edge'`` repeats the first and last value instead.
+
     Examples
     --------
     Assume a :class:`Dataset` stored at ``predictors/story~word.pickle``, etc.,
@@ -268,6 +283,9 @@ class NUTSPredictor(FilePredictorBase):
 
     """
     DICT_ATTRS = ()
+
+    def __init__(self, filter_pad: str = 'constant'):
+        self.filter_pad = typed_arg(filter_pad, str)
 
     def _file_stem(self, term: Term) -> str:
         "File name (without extension) of the predictor file backing ``term``"
@@ -401,6 +419,8 @@ class SubjectUTSPredictor(UTSPredictor):
            :class:`UTSPredictor`, but from subject-specific files. These files
            are keyed by subject, session, acquisition, and stimulus and are
            shared across task/run recordings.
+    filter_pad
+        See :class:`UTSPredictor`.
 
     Notes
     -----
@@ -427,8 +447,9 @@ class SubjectUTSPredictor(UTSPredictor):
             resample: Literal['bin', 'resample'] = None,
             sampling: Literal['continuous', 'discrete'] = 'continuous',
             per_event: bool = False,
+            filter_pad: str = 'constant',
     ):
-        super().__init__(resample, sampling)
+        super().__init__(resample, sampling, filter_pad)
         self.per_event = per_event
         if per_event:
             self._key_fields = ('subject', 'session', 'acquisition')

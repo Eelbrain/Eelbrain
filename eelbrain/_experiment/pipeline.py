@@ -1349,7 +1349,8 @@ class Pipeline(StateModel):
             the :class:`RawFilter` pipes of the current ``raw`` pipeline).
             ``True`` to filter all predictors; ``'continuous'`` to filter only
             time-continuous predictors (those with ``sampling='continuous'``,
-            see :class:`UTSPredictor`).
+            see :class:`UTSPredictor`). The predictor's ``filter_pad``
+            parameter determines the padding.
         name
             Reassign the name of the predictor :class:`NDVar`.
         show_dependencies
@@ -1366,7 +1367,7 @@ class Pipeline(StateModel):
         if show_dependencies:
             return contents
         x = predictor._generate(contents, tmin, tstep, n_samples, term)
-        x = filter_predictor(x, self._raw, self.get('raw'), filter_x)
+        x = filter_predictor(x, self._raw, self.get('raw'), filter_x, predictor.filter_pad)
         x.name = term.string if name is None else name
         return x
 
