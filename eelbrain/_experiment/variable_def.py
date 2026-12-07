@@ -126,7 +126,7 @@ class EvalVar(VarDef):
     --------
     Pipeline.variables
     """
-    DICT_ATTRS = ('task', 'code')
+    CACHE_ATTRS = ('task', 'code')
 
     def __init__(self, code: str, task: str = None):
         super().__init__(task)
@@ -184,7 +184,7 @@ class LabelVar(VarDef):
     such as ``'subject%value'``, is applied per subject like any other event
     variable, and so any subject's entry invalidates every subject's events.
     """
-    DICT_ATTRS = ('task', 'source', 'labels', 'is_factor', 'default', 'fnmatch')
+    CACHE_ATTRS = ('task', 'source', 'labels', 'is_factor', 'default', 'fnmatch')
 
     def __init__(
             self,
@@ -301,7 +301,7 @@ class GroupVar(VarDef):
         GroupVar(['patient', 'control'])
 
     """
-    DICT_ATTRS = ('task', 'groups')
+    CACHE_ATTRS = ('task', 'groups')
     across_subjects = True
 
     def __init__(
@@ -351,7 +351,7 @@ class Variables(Configuration):
         self.across_subject_vars = self._find_across_subject_vars()
         self.event_vars = {name: vdef for name, vdef in self.vars.items() if name not in self.across_subject_vars}
 
-    def _as_dict(self):
+    def _cache_form_(self):
         return self.vars
 
     def _find_across_subject_vars(

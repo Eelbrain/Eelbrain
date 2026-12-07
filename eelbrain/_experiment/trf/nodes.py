@@ -857,7 +857,7 @@ class TRFModelTestDerivative(Derivative[Any]):
 
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
         if test_obj := self._test_obj(ctx):
-            return {'test': test_obj._as_dict_without_vars()}
+            return {'test': test_obj._cache_form_without_vars()}
         return {}
 
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:

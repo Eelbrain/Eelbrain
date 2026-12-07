@@ -88,7 +88,7 @@ class EventPredictor(Predictor):
     Impulses are discrete: they are filtered with ``filter_x=True``, but not
     with ``filter_x='continuous'``.
     """
-    DICT_ATTRS = ('value', 'latency', 'sel')  # not filter_pad: it only matters with filter_x, where TRFDerivative.fingerprint records it
+    CACHE_ATTRS = ('value', 'latency', 'sel')  # not filter_pad: it only matters with filter_x, where TRFDerivative.fingerprint records it
 
     def __init__(
             self,
@@ -158,7 +158,7 @@ class FilePredictorBase(Predictor):
     (:class:`NDVar`) and :class:`NUTSPredictor` for predictors stored as
     non-uniform time series (:class:`Dataset`).
     """
-    DICT_ATTRS = ('resample', 'sampling')
+    CACHE_ATTRS = ('resample', 'sampling')  # not filter_pad: it only matters with filter_x, where TRFDerivative.fingerprint records it
     # State fields that select the predictor file (stimulus-based by default)
     _key_fields: tuple[str, ...] = ()
 
@@ -359,7 +359,7 @@ class NUTSPredictor(FilePredictorBase):
         experiment.load_trfs(x="word + word-frequency + word-surprisal")
 
     """
-    DICT_ATTRS = ()
+    CACHE_ATTRS = ()
 
     def _file_stem(self, term: Term) -> str:
         "File name (without extension) of the predictor file backing ``term``"
@@ -510,7 +510,7 @@ class SubjectUTSPredictor(UTSPredictor):
 
         {root}/derivatives/subject-predictors/sub-{subject}[/ses-{session}]/sub-{subject}[_ses-{session}][_acq-{acquisition}]_desc-{stimulus}~{code}.pickle
     """
-    DICT_ATTRS = ('resample', 'sampling', 'per_event')
+    CACHE_ATTRS = ('resample', 'sampling', 'per_event')
 
     def __init__(
             self,

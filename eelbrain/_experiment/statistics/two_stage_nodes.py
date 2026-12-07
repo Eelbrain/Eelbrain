@@ -192,7 +192,7 @@ class TwoStageLevel1Derivative(Derivative[Any]):
 
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
         # two-stage-data records the values the stage-1 model reads
-        return {'test': self.tests[ctx.options['test']]._as_dict_without_vars()}
+        return {'test': self.tests[ctx.options['test']]._cache_form_without_vars()}
 
     def validate_options(self, ctx: Request) -> None:
         _validate_two_stage_options(self.name, self.tests[ctx.options['test']], ctx.options['data'])

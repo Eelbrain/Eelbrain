@@ -13,13 +13,13 @@ def test_boosting():
     assert isinstance(est, Estimator)
     assert est.requires_sensor_space is False
     assert est.extra_inputs == ()
-    # _as_dict covers every DICT_ATTRS entry
-    d = est._as_dict()
+    # _cache_form_ covers every CACHE_ATTRS entry
+    d = est._cache_form_()
     assert d['type'] == 'Boosting'
-    assert set(d) == {'type', *Boosting.DICT_ATTRS}
+    assert set(d) == {'type', *Boosting.CACHE_ATTRS}
     # equality / repr
-    assert est == Boosting()
-    assert est != Boosting(basis=0.1)
+    assert est._cache_form_() == Boosting()._cache_form_()
+    assert est._cache_form_() != Boosting(basis=0.1)._cache_form_()
     # cross-validation
     assert est._split_args == {'partitions': 5, 'split': 'time', 'scheme': 'k-fold', 'validate': None, 'test': 1, 'min_section': None}
     with pytest.raises(ValueError):
@@ -38,13 +38,13 @@ def test_boosting():
     stored['cv'] = True
     TRFDerivative.normalize_stored_fingerprint(None, fingerprint := {'estimator': {**stored, 'partitions': -5}})
     legacy = Boosting(partitions=-5)
-    assert legacy == fingerprint['estimator']
+    assert legacy._cache_form_() == fingerprint['estimator']
     assert legacy._concatenate_cases
     assert legacy._split_args['partitions'] == 5
     assert not est._concatenate_cases
     TRFDerivative.normalize_stored_fingerprint(None, fingerprint := {'estimator': {**stored, 'partitions': 4, 'cv': False}})
-    assert Boosting(partitions=4, split=None, test=0) == fingerprint['estimator']
-    assert Boosting(partitions=4, test=0) != fingerprint['estimator']
+    assert Boosting(partitions=4, split=None, test=0)._cache_form_() == fingerprint['estimator']
+    assert Boosting(partitions=4, test=0)._cache_form_() != fingerprint['estimator']
     with pytest.raises(ValueError):
         Boosting(partitions=-5, split='case')
     with pytest.raises(ValueError):
@@ -53,7 +53,7 @@ def test_boosting():
     assert Boosting(test=0).metric_keys == ()
     assert repr(Boosting(basis=0.1, backward=True)) == "Boosting(basis=0.1, backward=True)"
     # picklable
-    assert pickle.loads(pickle.dumps(est)) == est
+    assert pickle.loads(pickle.dumps(est))._cache_form_() == est._cache_form_()
 
 
 def test_ncrf():
@@ -61,34 +61,34 @@ def test_ncrf():
     assert isinstance(est, Estimator)
     assert est.extra_inputs == ('fwd', 'cov')
     assert est.requires_sensor_space is True
-    d = est._as_dict()
+    d = est._cache_form_()
     assert d['type'] == 'NCRF'
-    assert set(d) == {'type', *NCRF.DICT_ATTRS}
-    assert NCRF() != NCRF(mu=0.5)
+    assert set(d) == {'type', *NCRF.CACHE_ATTRS}
+    assert NCRF()._cache_form_() != NCRF(mu=0.5)._cache_form_()
     # cross-validation without test set
     assert est._split_args == {'partitions': 4, 'split': 'within-case', 'scheme': 'walk-forward', 'validate': None, 'test': 0, 'min_section': None}
     # results cached up to 0.43.0b4: n_splits instead of the split_data parameters
     stored = {key: value for key, value in d.items() if key not in ('partitions', 'split', 'scheme', 'validate', 'min_section')}
     TRFDerivative.normalize_stored_fingerprint(None, fingerprint := {'estimator': {**stored, 'n_splits': 3}})
-    assert est == fingerprint['estimator']
+    assert est._cache_form_() == fingerprint['estimator']
     TRFDerivative.normalize_stored_fingerprint(None, fingerprint := {'estimator': {**stored, 'n_splits': 5}})
-    assert NCRF(mu=0.5, partitions=6) == fingerprint['estimator']
-    assert est != fingerprint['estimator']
-    assert pickle.loads(pickle.dumps(est)) == est
+    assert NCRF(mu=0.5, partitions=6)._cache_form_() == fingerprint['estimator']
+    assert est._cache_form_() != fingerprint['estimator']
+    assert pickle.loads(pickle.dumps(est))._cache_form_() == est._cache_form_()
     # additional arguments: part of the definition only when set, so that results cached before the parameters existed stay valid
-    assert NCRF(mu=0.5, solver_args={}, fit_args={}) == est
+    assert NCRF(mu=0.5, solver_args={}, fit_args={})._cache_form_() == est._cache_form_()
     extra = NCRF(mu=0.5, solver_args={'store': ('objective',)}, fit_args={'verbose': True})
-    assert extra != est
-    assert extra != NCRF(mu=0.5, solver_args={'store': ('theta',)}, fit_args={'verbose': True})
-    assert extra._as_dict() == {**d, 'solver_args': {'store': ('objective',)}, 'fit_args': {'verbose': True}}
+    assert extra._cache_form_() != est._cache_form_()
+    assert extra._cache_form_() != NCRF(mu=0.5, solver_args={'store': ('theta',)}, fit_args={'verbose': True})._cache_form_()
+    assert extra._cache_form_() == {**d, 'solver_args': {'store': ('objective',)}, 'fit_args': {'verbose': True}}
     assert DerivativeRegistry.canonicalize(extra)['solver_args'] == {'store': ['objective']}
     assert repr(extra) == "NCRF(mu=0.5, solver_args={'store': ('objective',)}, fit_args={'verbose': True})"
-    assert pickle.loads(pickle.dumps(extra)) == extra
+    assert pickle.loads(pickle.dumps(extra))._cache_form_() == extra._cache_form_()
     # version: changes the definition (to invalidate cached results) without changing the fit
-    assert NCRF(mu=0.5, version=None) == est
-    assert NCRF(mu=0.5, version=1) != est
-    assert NCRF(mu=0.5, version=1) != NCRF(mu=0.5, version=2)
-    assert NCRF(mu=0.5, version=1)._as_dict() == {**d, 'version': 1}
+    assert NCRF(mu=0.5, version=None)._cache_form_() == est._cache_form_()
+    assert NCRF(mu=0.5, version=1)._cache_form_() != est._cache_form_()
+    assert NCRF(mu=0.5, version=1)._cache_form_() != NCRF(mu=0.5, version=2)._cache_form_()
+    assert NCRF(mu=0.5, version=1)._cache_form_() == {**d, 'version': 1}
     with pytest.raises(ValueError, match='n_iter can not be set through solver_args'):
         NCRF(solver_args={'n_iter': 5})
     with pytest.raises(ValueError, match='cv can not be set through fit_args'):

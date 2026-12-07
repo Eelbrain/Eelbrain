@@ -46,7 +46,7 @@ def tail_arg(tail):
 class Test(Configuration):
     """Base class for test definitions."""
     kind = None
-    DICT_ATTRS = ('kind', 'model', 'vars')
+    CACHE_ATTRS = ('kind', 'model', 'vars')
 
     def __init__(
             self,
@@ -97,14 +97,14 @@ class Test(Configuration):
         """
         return self.vars.resolve(data, groups, names=self._test_vars)
 
-    def _as_dict_without_vars(self) -> dict[str, Any]:
+    def _cache_form_without_vars(self) -> dict[str, Any]:
         """The definition without :attr:`vars`
 
         A node that fingerprints the event shell for a test does not need to
         record the variable definitions producing the event labels (see
         :meth:`~eelbrain._experiment.variable_def.Variables.resolve`).
         """
-        return {key: value for key, value in self._as_dict().items() if key != 'vars'}
+        return {key: value for key, value in self._cache_form_().items() if key != 'vars'}
 
     def _make(self, y, ds, force_permutation, kwargs):
         raise NotImplementedError(f"For {self.__class__.__name__}")
@@ -130,7 +130,7 @@ class TTestOneSample(Test):
     Pipeline.tests
     """
     kind = 'ttest_1samp'
-    DICT_ATTRS = Test.DICT_ATTRS + ('tail',)
+    CACHE_ATTRS = Test.CACHE_ATTRS + ('tail',)
 
     def __init__(self, tail: int = 0):
         tail = tail_arg(tail)
@@ -185,7 +185,7 @@ class TTestIndependent(Test):
         }
     """
     kind = 'ttest_ind'
-    DICT_ATTRS = Test.DICT_ATTRS + ('c1', 'c0', 'tail')
+    CACHE_ATTRS = Test.CACHE_ATTRS + ('c1', 'c0', 'tail')
 
     def __init__(self, model: str, c1: CellArg, c0: CellArg, tail: int = 0):
         if model == 'group':
@@ -203,8 +203,8 @@ class TTestIndependent(Test):
         self.c0 = c0
         self.tail = tail
 
-    def _as_dict(self):
-        return {**Test._as_dict(self), 'model': self.between_model}
+    def _cache_form_(self):
+        return {**Test._cache_form_(self), 'model': self.between_model}
 
     def _make(self, y, ds, force_permutation, kwargs):
         return testnd.TTestIndependent(y, self.between_model, self.c1, self.c0, 'subject', data=ds, tail=self.tail, force_permutation=force_permutation, **kwargs)
@@ -251,7 +251,7 @@ class TTestRelated(Test):
     :class:`~eelbrain.pipeline.EpochCollection` epoch and ``model='epoch'``.
     """
     kind = 'ttest_rel'
-    DICT_ATTRS = Test.DICT_ATTRS + ('c1', 'c0', 'tail')
+    CACHE_ATTRS = Test.CACHE_ATTRS + ('c1', 'c0', 'tail')
 
     def __init__(self, model: str, c1: CellArg, c0: CellArg, tail: int = 0):
         tail = tail_arg(tail)
@@ -303,7 +303,7 @@ class TContrastRelated(Test):
 
     """
     kind = 't_contrast_rel'
-    DICT_ATTRS = Test.DICT_ATTRS + ('contrast', 'tail')
+    CACHE_ATTRS = Test.CACHE_ATTRS + ('contrast', 'tail')
 
     def __init__(self, model: str, contrast: str, tail: int = 0):
         tail = tail_arg(tail)
@@ -346,7 +346,7 @@ class ANOVA(Test):
 
     """
     kind = 'anova'
-    DICT_ATTRS = Test.DICT_ATTRS + ('x',)
+    CACHE_ATTRS = Test.CACHE_ATTRS + ('x',)
 
     def __init__(self, x: str, model: str = None, vars: dict = None):
         x_items = [item.strip() for item in x.split('*')]
@@ -436,7 +436,7 @@ class TwoStageTest(Test):
         TwoStageTest("ab", vars={'ab': ('a%b', {'a1 b1': 0, 'a1 b2': 1, 'a2 b1': 1, 'a2 b2': 2})})
     """
     kind = 'two-stage'
-    DICT_ATTRS = Test.DICT_ATTRS + ('stage_1',)
+    CACHE_ATTRS = Test.CACHE_ATTRS + ('stage_1',)
 
     def __init__(self, stage_1: str, vars: dict = None, model: str = None):
         Test.__init__(self, stage_1, model, vars=vars, depend_on=find_variables(stage_1))

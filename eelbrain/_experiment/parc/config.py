@@ -44,7 +44,7 @@ def _resolve_parc(parcs: dict[str, Parcellation], parc: str) -> tuple[str, Parce
 
 
 class Parcellation(Configuration):
-    DICT_ATTRS = ('kind',)
+    CACHE_ATTRS = ('kind',)
     kind = None  # used when comparing dict representations
     morph_from_fsaverage = False
 
@@ -106,7 +106,7 @@ class SubParc(Parcellation):
            `10.1016/j.neuroimage.2006.01.021
            <https://surfer.nmr.mgh.harvard.edu/ftp/articles/desikan06-parcellation.pdf>`_
     """
-    DICT_ATTRS = ('kind', 'base', 'labels')
+    CACHE_ATTRS = ('kind', 'base', 'labels')
     kind = 'combination'
 
     def __init__(
@@ -194,7 +194,7 @@ class CombinationParc(Parcellation):
            `10.1016/j.neuroimage.2006.01.021
            <https://surfer.nmr.mgh.harvard.edu/ftp/articles/desikan06-parcellation.pdf>`_
     """
-    DICT_ATTRS = ('kind', 'base', 'labels')
+    CACHE_ATTRS = ('kind', 'base', 'labels')
     kind = 'combination'
 
     def __init__(
@@ -320,7 +320,7 @@ class LabelParc(Parcellation):
     Combine one or several ``*.label`` files into a parcellation.
 
     """
-    DICT_ATTRS = ('kind', 'labels')
+    CACHE_ATTRS = ('kind', 'labels')
     kind = 'label_parc'
     make = True
 
@@ -386,7 +386,7 @@ class SeededParc(Parcellation):
              mask='lobes'),
          }
     """
-    DICT_ATTRS = ('kind', 'seeds', 'surface', 'mask')
+    CACHE_ATTRS = ('kind', 'seeds', 'surface', 'mask')
     kind = 'seeded'
     make = True
 
