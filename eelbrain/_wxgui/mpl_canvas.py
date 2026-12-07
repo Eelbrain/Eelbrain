@@ -17,13 +17,13 @@ if TYPE_CHECKING:
     from ..plot._base import EelFigure
 
 import numpy as np
-from matplotlib.axes import Axes
 from matplotlib.backends.backend_wx import NavigationToolbar2Wx
 from matplotlib.backends.backend_wxagg import FigureCanvasWxAgg
 from matplotlib.backend_bases import MouseEvent, KeyEvent
 from matplotlib.figure import Figure
 import wx
 
+from ..plot._base import Blitter
 from .app import get_app
 from .frame import EelbrainFrame, EelbrainDialog
 from .help import show_help_txt
@@ -70,7 +70,7 @@ class FigureCanvasPanel(FigureCanvasWxAgg):
         self.original_size_inches = self.figure.get_size_inches()
         FigureCanvasWxAgg.__init__(self, parent, wx.ID_ANY, self.figure)
         self.Bind(wx.EVT_ENTER_WINDOW, self.ChangeCursor)
-        self._background = None
+        self.figure._eelbrain_blitter = Blitter(self.figure)
         self.hidpi = self.GetContentScaleFactor()
 
     def _on_key_down(self, event):
@@ -132,21 +132,6 @@ class FigureCanvasPanel(FigureCanvasWxAgg):
         y = (self.GetSize().GetHeight() - event.GetY()) * self.hidpi
         return MouseEvent('wx-event', self.figure.canvas, x, y, guiEvent=event)
 
-    def redraw(self, axes: tuple[Axes, ...] = ()) -> None:
-        # https://matplotlib.org/stable/users/explain/animations/blitting.html
-        if not axes:
-            return
-        elif self._background is None:
-            raise RuntimeError("Background not captured")
-
-        self.restore_region(self._background)
-        for ax in axes:
-            ax.draw_artist(ax)
-        self.blit(self.figure.bbox)
-
-    def store_canvas(self) -> None:
-        self._background = self.copy_from_bbox(self.figure.bbox)
-
 
 class CanvasFrame(EelbrainFrame):
     # after:
@@ -191,9 +176,6 @@ class CanvasFrame(EelbrainFrame):
 
         self._eelfigure = eelfigure
         self.Bind(wx.EVT_CLOSE, self.OnClose)
-
-    def store_canvas(self) -> None:
-        self.canvas.store_canvas()
 
     def FillToolBar(self, tb: wx.ToolBar, eelfigure: EelFigure | None) -> None:
         "Subclass should call this after adding their own items"

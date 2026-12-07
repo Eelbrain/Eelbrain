@@ -1083,8 +1083,7 @@ class Frame(NavigableFrame, FileFrame):
 
                 axes.append(ax)
 
-        self.canvas.redraw(axes)
-        self.canvas.store_canvas()
+        self.figure._eelbrain_blitter.redraw(axes)
 
     def GoToEpoch(self, i):
         if self.long_epochs:
@@ -1673,7 +1672,6 @@ class Frame(NavigableFrame, FileFrame):
         for key in self._vlims:
             self._vlims[key] = vlim
         self.canvas.draw()
-        self.canvas.store_canvas()
 
     def _page_change(self, page):
         "Perform operations common to page change events"
@@ -1742,7 +1740,6 @@ class Frame(NavigableFrame, FileFrame):
                         topo.set_vlim(self._bfly_vlim * self._type_display_vlims[ch_type])
 
         self.canvas.draw()
-        self.canvas.store_canvas()
 
     def _get_display_epoch(self, case_by_type):
         """Build a combined ``sensor × time`` NDVar for butterfly display.
@@ -1857,8 +1854,8 @@ class Frame(NavigableFrame, FileFrame):
                 self.figure.delaxes(placeholder)
             self._create_topomaps(bboxes)
 
+        self.figure._eelbrain_blitter.backgrounds(self.figure.axes)  # the axes are new, and are redrawn individually
         self.canvas.draw()
-        self.canvas.store_canvas()
 
         dt = time.time() - t0
         logger.debug('Page draw took %.1f seconds.', dt)
@@ -1990,8 +1987,8 @@ class Frame(NavigableFrame, FileFrame):
             bboxes = [Bbox.from_bounds(x_start + k * size, strip.y0, size, strip.height) for k in range(n_topo)]
             self._create_topomaps(bboxes)
 
+        self.figure._eelbrain_blitter.backgrounds(self.figure.axes)  # the axes are new, and are redrawn individually
         self.canvas.draw()
-        self.canvas.store_canvas()
         logger.debug('Page draw took %.1f seconds.', time.time() - t0)
         wx.EndBusyCursor()
 
@@ -2102,7 +2099,7 @@ class Frame(NavigableFrame, FileFrame):
                 if idx:
                     self._topo_interp_handles.append(smap.ax.scatter(smap.locs[idx, 0], smap.locs[idx, 1], s=20, c='blue', marker='x'))
         if redraw:
-            self.canvas.redraw(self._topo_axes)
+            self.figure._eelbrain_blitter.redraw(self._topo_axes)
 
     def ToggleChannelInterpolation(self, ax, event):
         if self.read_only:

@@ -2005,7 +2005,7 @@ class TopoFrame(SharedToolsMenu, FileFrameChild):
 
         self.axes = axes_per_comp
         self.n_h = n_h
-        self.canvas.store_canvas()
+        self.canvas.figure._eelbrain_blitter.backgrounds(fig.axes)  # the axes are redrawn individually
         self.Layout()
 
     def CaseChanged(self, index):
@@ -2027,10 +2027,7 @@ class TopoFrame(SharedToolsMenu, FileFrameChild):
                 axes.append(ax)
 
         if IS_OSX:
-            try:
-                self.canvas.redraw(axes)
-            except AttributeError:
-                self.canvas.draw()
+            self.canvas.figure._eelbrain_blitter.redraw(axes)
         else:
             self.canvas.draw()  # FIXME: optimize on non-macOS systems
 

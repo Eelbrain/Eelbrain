@@ -136,12 +136,13 @@ def test_select_epochs():
     epoch_h = frame._case_axes[0].get_position().height
     topo_h = frame._topo_axes[0].get_position().height
     assert abs(topo_h - epoch_h) < 0.02  # topomap as tall as an epoch cell
-    background = frame.canvas._background
+    blitter = frame.figure._eelbrain_blitter
+    background = blitter._background
     frame.OnForward(None)
-    assert frame.canvas._background is not background
-    background = frame.canvas._background
+    assert blitter._background is not background
+    background = blitter._background
     frame.SetVLim(1e-12)
-    assert frame.canvas._background is not background
+    assert blitter._background is not background
 
     # one dialog for the page layout and the y-axis limits; it starts from the current limit
     ch_type = frame.doc.ch_type_names[0]
