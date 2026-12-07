@@ -15,15 +15,24 @@ def test_predictor_sampling():
     uts_predictor = UTSPredictor(sampling='discrete')
     assert uts_predictor.sampling == 'discrete'
     sequence_predictor = SubjectUTSPredictor(sampling='discrete')
+    assert sequence_predictor._sampling(parse_term('envseq')) == 'discrete'
     contents = NDVar(np.zeros(2), UTS(0, 0.1, 2))
-    x = sequence_predictor._prepare_sequence(contents, 0.1, parse_term('envseq'))
-    assert x.info['sampling'] == 'discrete'
     with pytest.raises(TRFModelError):
         sequence_predictor._prepare_sequence(contents, 0.1, parse_term('envseq-value-step'))
 
     predictor = NUTSPredictor()
-    assert predictor._sampling() == 'discrete'
-    assert predictor._sampling('step') == 'continuous'
+    assert predictor._sampling(parse_term('word-value')) == 'discrete'
+    assert predictor._sampling(parse_term('word-value-step')) == 'continuous'
+    assert UTSPredictor()._sampling(parse_term('env')) == 'continuous'
+    assert EventPredictor()._sampling(parse_term('imp')) == 'discrete'
+
+    # filter_x='continuous' only filters time-continuous predictors
+    assert predictor._is_filtered(parse_term('word-value-step'), 'continuous')
+    assert not predictor._is_filtered(parse_term('word-value'), 'continuous')
+    assert predictor._is_filtered(parse_term('word-value'), True)
+    assert not predictor._is_filtered(parse_term('word-value-step'), False)
+    with pytest.raises(ValueError):
+        predictor._is_filtered(parse_term('word-value'), 'discrete')
 
 
 def test_predictor_filter_pad():
@@ -32,20 +41,47 @@ def test_predictor_filter_pad():
     for predictor in predictors.values():
         assert 'filter_pad' not in predictor._as_dict()
     assert repr(predictors['envseq']) == "SubjectUTSPredictor(filter_pad='edge')"
+    with pytest.raises(ValueError, match='filter_pad'):
+        UTSPredictor(filter_pad='zeros')
 
     node = TRFDerivative('', {'boosting': None}, predictors, 'stimulus', {})
     options = {'estimator': 'boosting', 'x': Model.coerce('env + envseq + word'), 'filter_x': False}
     assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None}
-    options['filter_x'] = 'continuous'
+    # filter_x=True: all predictors are filtered
+    options['filter_x'] = True
     assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None, 'filter_pad': {'env': 'constant', 'word': 'reflect'}}
+    # filter_x='continuous': only for predictors that are filtered (impulses are not, steps are)
+    options['filter_x'] = 'continuous'
+    assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None, 'filter_pad': {'env': 'constant'}}
+    options['x'] = Model.coerce('envseq + word-value-step')
+    assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None, 'filter_pad': {'word': 'reflect'}}
     options['x'] = Model.coerce('envseq')
     assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None}
     # an EventPredictor is only filtered with filter_x=True
     predictors['imp'] = EventPredictor()
-    options['x'] = Model.coerce('imp')
+    options['x'] = Model.coerce('imp + word')
     assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None}
     options['filter_x'] = True
-    assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None, 'filter_pad': {'imp': 'constant'}}
+    assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None, 'filter_pad': {'imp': 'constant', 'word': 'reflect'}}
+
+
+def test_filter_x_normalization():
+    "filter_x='continuous' becomes a boolean when it filters all or none of the predictors, so that identical models share a cache key"
+    predictors = {'env': UTSPredictor(), 'pulse': UTSPredictor(sampling='discrete'), 'word': NUTSPredictor(), 'imp': EventPredictor()}
+    node = TRFDerivative('', {}, predictors, 'stimulus', {})
+    for x, filter_x, normalized in [
+        ('env', 'continuous', True),
+        ('env + word-value-step', 'continuous', True),
+        ('pulse + word + word-value + imp', 'continuous', False),
+        ('env + word', 'continuous', 'continuous'),
+        ('env + imp', 'continuous', 'continuous'),
+        ('word-value + word-value-step', 'continuous', 'continuous'),
+        ('pulse + imp', True, True),
+        ('env', False, False),
+    ]:
+        ctx = SimpleNamespace(options={'x': Model.coerce(x), 'tstart': 0., 'tstop': 0.5, 'filter_x': filter_x})
+        node.validate_options(ctx)
+        assert ctx.options['filter_x'] is normalized, x
 
 
 def test_subject_uts_predictor_identity():
@@ -116,7 +152,6 @@ def test_uts_predictor_generate_continuous():
     expected[0:3] = [1, 2, 3]  # 'a' at epoch_time=2
     expected[5:8] = [4, 5, 6]  # 'b' at epoch_time=2.5 -> sample 5
     assert_array_equal(x.x, expected)
-    assert x.info['sampling'] == 'continuous'
 
 
 def test_uts_predictor_generate_continuous_out_of_bounds():

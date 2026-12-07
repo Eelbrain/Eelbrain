@@ -31,7 +31,38 @@ def t_stop_ds(ds: Dataset, t: float):
     return Dataset(out)
 
 
-class EventPredictor(Configuration):
+FILTER_PAD_MODES = ('constant', 'edge', 'linear_ramp', 'maximum', 'mean', 'median', 'minimum', 'reflect', 'reflect_limited', 'symmetric', 'wrap')  # numpy.pad modes (except 'empty', which pads with uninitialized values) and 'reflect_limited' from mne.filter.filter_data
+
+
+class Predictor(Configuration):
+    """Base class for predictor definitions
+
+    Parameters
+    ----------
+    filter_pad
+        How to pad the predictor when filtering it with ``filter_x`` (the
+        ``pad`` parameter of :func:`mne.filter.filter_data`).
+    """
+
+    def __init__(self, filter_pad: str = 'constant'):
+        if filter_pad not in FILTER_PAD_MODES:
+            raise ValueError(f"{filter_pad=}: needs to be one of {', '.join(FILTER_PAD_MODES)}")
+        self.filter_pad = filter_pad
+
+    def _sampling(self, term: Term) -> Literal['continuous', 'discrete']:
+        "Whether the predictor for ``term`` is time-continuous or discrete"
+        raise NotImplementedError
+
+    def _is_filtered(self, term: Term, filter_x: bool | str) -> bool:
+        "Whether ``filter_x`` filters the predictor for ``term`` (``'continuous'`` only filters time-continuous predictors)"
+        if isinstance(filter_x, str):
+            if filter_x != 'continuous':
+                raise ValueError(f"{filter_x=}")
+            return self._sampling(term) == 'continuous'
+        return bool(filter_x)
+
+
+class EventPredictor(Predictor):
     """Generate an impulse for each event
 
     For epoched data, one impulse per epoch;
@@ -69,27 +100,26 @@ class EventPredictor(Configuration):
         self.value = typed_arg(value, float, str)
         self.latency = typed_arg(latency, float, str)
         self.sel = typed_arg(sel, str, allow_none=True)
-        self.filter_pad = typed_arg(filter_pad, str)
+        super().__init__(filter_pad)
 
     def _generate(self, uts: UTS, ds: Dataset, term: Term) -> NDVar:
         assert term.stimulus is None
         if self.sel:
             raise NotImplementedError
-        x = epoch_impulse_predictor((ds.n_cases, uts), self.value, self.latency, term.string, ds)
-        x.info['sampling'] = 'discrete'
-        return x
+        return epoch_impulse_predictor((ds.n_cases, uts), self.value, self.latency, term.string, ds)
 
     def _generate_continuous(self, uts: UTS, events: Dataset, term: Term) -> NDVar:
         "Impulse for each event in one ContinuousEpoch segment, placed at ``epoch_time``"
         assert term.stimulus is None
         if self.sel:
             events = events.sub(self.sel)
-        x = event_impulse_predictor(uts, 'epoch_time', self.value, self.latency, term.code, events)
-        x.info['sampling'] = 'discrete'
-        return x
+        return event_impulse_predictor(uts, 'epoch_time', self.value, self.latency, term.code, events)
+
+    def _sampling(self, term: Term) -> Literal['continuous', 'discrete']:
+        return 'discrete'  # impulses
 
 
-class FilePredictorBase(Configuration):
+class FilePredictorBase(Predictor):
     """Base class for predictors stored in files corresponding to specific stimuli
 
     Use :class:`UTSPredictor` for predictors stored as uniform time series
@@ -192,7 +222,10 @@ class UTSPredictor(FilePredictorBase):
         assert sampling in ('continuous', 'discrete')
         self.resample = resample
         self.sampling = sampling
-        self.filter_pad = typed_arg(filter_pad, str)
+        super().__init__(filter_pad)
+
+    def _sampling(self, term: Term) -> Literal['continuous', 'discrete']:
+        return self.sampling
 
     def _file_stem(self, term: Term) -> str:
         "File name (without extension) of the predictor file backing ``term``"
@@ -223,9 +256,7 @@ class UTSPredictor(FilePredictorBase):
         x = self._prepare(x, tstep)
         if term.nuts_method:
             raise TRFModelError(f"{term.string}: suffix {term.nuts_method} reserved for non-uniform time series predictors")
-        x = pad(x, tmin, nsamples=n_samples, set_tmin=True)
-        x.info['sampling'] = self.sampling
-        return x
+        return pad(x, tmin, nsamples=n_samples, set_tmin=True)
 
     def _prepare_stimulus(self, contents: NDVar, tstep: float) -> NDVar:
         "One stimulus' relevant data, resampled to ``tstep`` for continuous placement"
@@ -246,7 +277,6 @@ class UTSPredictor(FilePredictorBase):
             if i_stop > len(uts):
                 raise ValueError(f"{term.string} for {stim} is longer than the data")
             x.x[i_start:i_stop] = x_stim.get_data(dimnames)
-        x.info['sampling'] = self.sampling
         return x
 
 
@@ -299,9 +329,6 @@ class NUTSPredictor(FilePredictorBase):
     """
     DICT_ATTRS = ()
 
-    def __init__(self, filter_pad: str = 'constant'):
-        self.filter_pad = typed_arg(filter_pad, str)
-
     def _file_stem(self, term: Term) -> str:
         "File name (without extension) of the predictor file backing ``term``"
         return term.nuts_file_name
@@ -311,13 +338,13 @@ class NUTSPredictor(FilePredictorBase):
         # stimulus~file-column[-mask]
         return term.string_without_nuts_method
 
-    def _sampling(self, nuts_method: str = None) -> Literal['continuous', 'discrete'] | None:
-        if nuts_method == 'step':
+    def _sampling(self, term: Term) -> Literal['continuous', 'discrete']:
+        if term.nuts_method == 'step':
             return 'continuous'
-        elif nuts_method is None:
+        elif term.nuts_method is None:
             return 'discrete'
         else:
-            raise RuntimeError(f'{nuts_method=}')
+            raise RuntimeError(f'{term.nuts_method=}')
 
     def _relevant_data(self, contents: Dataset, term: Term) -> Dataset:
         "The subset of the file contents that actually feeds the predictor"
@@ -354,9 +381,7 @@ class NUTSPredictor(FilePredictorBase):
                 tstop = x[-1, 'time'] + 0.5
             n_samples = int((tstop - tmin) // tstep)
         uts = UTS(tmin, tstep, n_samples)
-        x = self._ds_to_ndvar(x, uts, term)
-        x.info['sampling'] = self._sampling(term.nuts_method)
-        return x
+        return self._ds_to_ndvar(x, uts, term)
 
     def _prepare_stimulus(self, contents: Dataset, tstep: float) -> Dataset:
         "One stimulus' relevant data (resampling happens later at the segment's ``uts``)"
@@ -371,9 +396,7 @@ class NUTSPredictor(FilePredictorBase):
             dss.append(x)
             if term.nuts_method:
                 dss.append(t_stop_ds(x, t))
-        x = self._ds_to_ndvar(combine(dss), uts, term)
-        x.info['sampling'] = self._sampling(term.nuts_method)
-        return x
+        return self._ds_to_ndvar(combine(dss), uts, term)
 
     def _ds_to_ndvar(self, ds: Dataset, uts: UTS, term: Term):
         column_key, mask_key = term.nuts_columns
@@ -475,9 +498,7 @@ class SubjectUTSPredictor(UTSPredictor):
         "Prepare a recording-long sequence predictor"
         if term.nuts_method:
             raise TRFModelError(f"{term.string}: suffix {term.nuts_method} reserved for non-uniform time series predictors")
-        x = self._prepare(x, tstep)
-        x.info['sampling'] = self.sampling
-        return x
+        return self._prepare(x, tstep)
 
     def _path(self, term: Term, state: Mapping[str, Any], root: Path) -> Path:
         # term.string is the bare code (per_event=False) or {stimulus}~{code} (per_event=True)
