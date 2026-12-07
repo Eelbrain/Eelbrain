@@ -47,31 +47,46 @@ class EventPredictor(Configuration):
         retrieving it from the events dataset).
     sel
         Subset of events.
+    filter_pad
+        How to pad the predictor when filtering it with ``filter_x=True`` (the
+        ``pad`` parameter of :func:`mne.filter.filter_data`). The default
+        ``'constant'`` pads with zeros, which is appropriate for impulses.
+
+    Notes
+    -----
+    Impulses are discrete: they are filtered with ``filter_x=True``, but not
+    with ``filter_x='continuous'``.
     """
-    DICT_ATTRS = ('value', 'latency', 'sel')
+    DICT_ATTRS = ('value', 'latency', 'sel')  # not filter_pad: it only matters with filter_x, where TRFDerivative.fingerprint records it
 
     def __init__(
             self,
             value: float | str = 1.,
             latency: float | str = 0.,
             sel: str = None,
+            filter_pad: str = 'constant',
     ):
         self.value = typed_arg(value, float, str)
         self.latency = typed_arg(latency, float, str)
         self.sel = typed_arg(sel, str, allow_none=True)
+        self.filter_pad = typed_arg(filter_pad, str)
 
     def _generate(self, uts: UTS, ds: Dataset, term: Term) -> NDVar:
         assert term.stimulus is None
         if self.sel:
             raise NotImplementedError
-        return epoch_impulse_predictor((ds.n_cases, uts), self.value, self.latency, term.string, ds)
+        x = epoch_impulse_predictor((ds.n_cases, uts), self.value, self.latency, term.string, ds)
+        x.info['sampling'] = 'discrete'
+        return x
 
     def _generate_continuous(self, uts: UTS, events: Dataset, term: Term) -> NDVar:
         "Impulse for each event in one ContinuousEpoch segment, placed at ``epoch_time``"
         assert term.stimulus is None
         if self.sel:
             events = events.sub(self.sel)
-        return event_impulse_predictor(uts, 'epoch_time', self.value, self.latency, term.code, events)
+        x = event_impulse_predictor(uts, 'epoch_time', self.value, self.latency, term.code, events)
+        x.info['sampling'] = 'discrete'
+        return x
 
 
 class FilePredictorBase(Configuration):

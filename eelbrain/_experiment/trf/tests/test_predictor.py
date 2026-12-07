@@ -40,6 +40,12 @@ def test_predictor_filter_pad():
     assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None, 'filter_pad': {'env': 'constant', 'word': 'reflect'}}
     options['x'] = Model.coerce('envseq')
     assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None}
+    # an EventPredictor is only filtered with filter_x=True
+    predictors['imp'] = EventPredictor()
+    options['x'] = Model.coerce('imp')
+    assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None}
+    options['filter_x'] = True
+    assert node.fingerprint(SimpleNamespace(options=options)) == {'estimator': None, 'filter_pad': {'imp': 'constant'}}
 
 
 def test_subject_uts_predictor_identity():

@@ -305,7 +305,9 @@ class TRFDerivative(Derivative[object]):
             filter_pad = {}
             for term in ctx.options['x'].terms:
                 predictor = self.predictors[term.predictor_key]
-                if not isinstance(predictor, EventPredictor) and predictor.filter_pad != 'edge':
+                if isinstance(predictor, EventPredictor) and ctx.options['filter_x'] == 'continuous':
+                    continue  # impulses are discrete
+                if predictor.filter_pad != 'edge':
                     filter_pad[term.predictor_key] = predictor.filter_pad
             if filter_pad:
                 out['filter_pad'] = filter_pad
@@ -446,13 +448,14 @@ class TRFDerivative(Derivative[object]):
         filter_x = ctx.options['filter_x']
 
         if isinstance(predictor, EventPredictor):
-            if filter_x:
-                raise ValueError(f"filter_x: not available for {type(predictor).__name__}")
+            raw = ctx.state['raw']
             if is_nested:
-                return Datalist([predictor._generate_continuous(yi.time, ds[i, is_nested], term) for i, yi in enumerate(y)])
+                xs = [predictor._generate_continuous(yi.time, ds[i, is_nested], term) for i, yi in enumerate(y)]
+                return Datalist([filter_predictor(x, self.raw, raw, filter_x, predictor.filter_pad) for x in xs])
             if is_variable_time:
                 raise NotImplementedError(f"{type(predictor).__name__} for variable-length epochs")
-            return predictor._generate(y.time, ds, term)
+            x = predictor._generate(y.time, ds, term)
+            return filter_predictor(x, self.raw, raw, filter_x, predictor.filter_pad)
         elif not isinstance(predictor, (UTSPredictor, NUTSPredictor)):
             raise NotImplementedError(f"{term.string}: loading {type(predictor).__name__} is not supported")
 

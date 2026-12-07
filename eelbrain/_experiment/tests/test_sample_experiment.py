@@ -2754,6 +2754,12 @@ def test_load_trf(samples_trf_experiment):
     path = Path(e.load_trf('imp', 0, 0.1, path_only=True))
     assert path.exists()
 
+    # impulses are discrete: filtered with filter_x=True, not with filter_x='continuous'
+    x = e.load_trf_job('imp', 0, 0.1).xs[0]
+    assert_array_equal(e.load_trf_job('imp', 0, 0.1, filter_x='continuous').xs[0].x, x.x)
+    x_filtered = e.load_trf_job('imp', 0, 0.1, filter_x=True, raw='1-40').xs[0]
+    assert_array_equal(x_filtered.x, filter_data(x, 1, 40, pad='constant').x)
+
     # data-carrying, picklable job reproduces the result
     job = e.load_trf_job('imp', 0, 0.1)
     job = pickle.loads(pickle.dumps(job))
