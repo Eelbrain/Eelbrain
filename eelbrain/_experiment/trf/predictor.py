@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 import numpy
 
-from ..._data_obj import Dataset, Factor, NDVar, UTS, Var, combine
+from ..._data_obj import Dataset, Factor, NDVar, UTS, Var, asarray, combine
 from ..._ndvar import resample
 from ..._ndvar.uts import pad
 from ..._trf._predictors import epoch_impulse_predictor, event_impulse_predictor
@@ -102,18 +102,50 @@ class EventPredictor(Predictor):
         self.sel = typed_arg(sel, str, allow_none=True)
         super().__init__(filter_pad)
 
+    def _impulses(self, events: Dataset, time: str = None) -> dict[str, numpy.ndarray | float]:
+        """Evaluate the impulses for ``events``: everything that determines the predictor apart from the time axis (:class:`TRFDerivative` fingerprints this)
+
+        Parameters
+        ----------
+        events
+            Events for which to generate impulses.
+        time
+            Column with the time of each event (for continuous data).
+
+        Returns
+        -------
+        impulses
+            ``latency`` and ``value`` are scalars when they are the same for all events (keeping the fingerprint small), otherwise one entry per event.
+        """
+        if self.sel:
+            events = events.sub(self.sel)
+        out = {}
+        if time:
+            out['time'] = events[time].x
+        for key in ('latency', 'value'):
+            x = getattr(self, key)
+            if isinstance(x, str):
+                x = numpy.asarray(asarray(x, data=events), float)
+                if len(x) and numpy.all(x == x[0]):
+                    x = float(x[0])
+            out[key] = x
+        for key, x in out.items():
+            if not numpy.all(numpy.isfinite(x)):  # also keeps NaN out of the fingerprint, where it would never compare equal
+                raise ValueError(f"{self!r}: {key} is not finite for all events")
+        return out
+
     def _generate(self, uts: UTS, ds: Dataset, term: Term) -> NDVar:
         assert term.stimulus is None
         if self.sel:
             raise NotImplementedError
-        return epoch_impulse_predictor((ds.n_cases, uts), self.value, self.latency, term.string, ds)
+        impulses = self._impulses(ds)
+        return epoch_impulse_predictor((ds.n_cases, uts), impulses['value'], impulses['latency'], term.string)
 
     def _generate_continuous(self, uts: UTS, events: Dataset, term: Term) -> NDVar:
         "Impulse for each event in one ContinuousEpoch segment, placed at ``epoch_time``"
         assert term.stimulus is None
-        if self.sel:
-            events = events.sub(self.sel)
-        return event_impulse_predictor(uts, 'epoch_time', self.value, self.latency, term.code, events)
+        impulses = self._impulses(events, 'epoch_time')
+        return event_impulse_predictor(uts, impulses['time'], impulses['value'], impulses['latency'], term.code)
 
     def _sampling(self, term: Term) -> Literal['continuous', 'discrete']:
         return 'discrete'  # impulses

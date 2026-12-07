@@ -173,6 +173,37 @@ def test_event_predictor_generate_continuous():
     assert_array_equal(x.x, expected)
 
 
+def test_event_predictor_impulses():
+    "EventPredictor._impulses (the TRF cache fingerprint) only depends on the generated impulses"
+    events = Dataset({'epoch_time': Var([2.0, 2.5]), 'stimulus': Factor(['a', 'b']), 'one': Var([1, 1]), 'x': Var([1., 3.])})
+
+    def assert_impulses_equal(a: dict, b: dict):
+        assert a.keys() == b.keys()
+        for key in a:
+            assert_array_equal(a[key], b[key])
+
+    # trial-based
+    impulses = EventPredictor()._impulses(events)
+    assert impulses == {'latency': 0., 'value': 1.}  # constants are scalars
+    assert EventPredictor('one', "x * 0")._impulses(events) == impulses
+    assert_impulses_equal(EventPredictor('x', 0.1)._impulses(events), {'latency': 0.1, 'value': [1., 3.]})
+    # continuous
+    impulses = EventPredictor()._impulses(events, 'epoch_time')
+    assert_impulses_equal(impulses, {'time': [2.0, 2.5], 'latency': 0., 'value': 1.})
+    assert_impulses_equal(EventPredictor(sel="x > 0")._impulses(events, 'epoch_time'), impulses)
+    assert_impulses_equal(EventPredictor('x', sel="stimulus == 'b'")._impulses(events, 'epoch_time'), {'time': [2.5], 'latency': 0., 'value': 3.})
+    # non-finite impulses
+    events_nan = Dataset({'x': Var([1., np.nan])})
+    with pytest.raises(ValueError, match='value is not finite'):
+        EventPredictor('x')._impulses(events_nan)
+    assert EventPredictor('x', sel="x > 0")._impulses(events_nan) == {'latency': 0., 'value': 1.}
+    # the generated predictor follows the impulses
+    x = EventPredictor('x', 0.1, "stimulus == 'b'")._generate_continuous(UTS(2, 0.1, 10), events, parse_term('imp'))
+    expected = np.zeros(10)
+    expected[6] = 3.
+    assert_array_equal(x.x, expected)
+
+
 def test_nuts_predictor_generate_continuous():
     "NUTSPredictor._generate_continuous shifts each stimulus' event table by epoch_time"
     uts = UTS(2, 0.1, 10)
