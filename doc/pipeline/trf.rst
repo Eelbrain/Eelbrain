@@ -170,6 +170,7 @@ To inspect a predictor as it would enter the analysis, load it with :meth:`Pipel
     >>> x = e.load_predictor('story~gammatone-8', tstep=0.01)
 
 The ``filter_x`` parameter of the TRF methods controls whether predictors are filtered with the same filters as the M/EEG data (the :class:`RawFilter` steps of the current ``raw`` pipeline): ``True`` filters all predictors, ``'continuous'`` filters only time-continuous predictors (see the ``sampling`` parameter of :class:`UTSPredictor`).
+For filtering, predictors are zero-padded by default; this can be changed with the predictor's ``filter_pad`` parameter.
 
 
 .. _pipeline-models:

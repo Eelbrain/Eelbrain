@@ -29,7 +29,7 @@ from ..variable_def import Variables
 from .estimator import Estimator
 from .job import TRFJob
 from .model import Comparison, Model, Term, TRFModelError
-from .predictor import EventPredictor, NUTSPredictor, SubjectUTSPredictor, UTSPredictor
+from .predictor import EventPredictor, NUTSPredictor, Predictor, SubjectUTSPredictor, UTSPredictor
 
 
 @dataclass(frozen=True)
@@ -72,18 +72,20 @@ def filter_pipes(raw: dict[str, RawPipe], raw_name: str) -> list[RawFilter]:
     return pipes
 
 
-def filter_predictor(x: NDVar, raw: dict[str, RawPipe], raw_name: str, filter_x: bool | str) -> NDVar:
-    "Filter a predictor with the current ``raw`` pipeline's :class:`RawFilter` pipes when requested"
-    if isinstance(filter_x, str):
-        if filter_x == 'continuous':
-            filter_x = x.info['sampling'] == 'continuous'
-        else:
-            raise ValueError(f"{filter_x=}")
-    if filter_x:
+def filter_predictor(
+        x: NDVar,
+        predictor: Predictor,
+        term: Term,
+        raw: dict[str, RawPipe],
+        raw_name: str,
+        filter_x: bool | str,
+) -> NDVar:
+    "Filter the predictor ``x`` for ``term`` with the current ``raw`` pipeline's :class:`RawFilter` pipes when ``filter_x`` requests it"
+    if predictor._is_filtered(term, filter_x):
         with warnings.catch_warnings():
             warnings.filterwarnings('ignore', 'filter_length ', RuntimeWarning)
             for pipe in filter_pipes(raw, raw_name):
-                x = pipe._filter_ndvar(x, pad='edge')
+                x = pipe._filter_ndvar(x, pad=predictor.filter_pad)
     return x
 
 
@@ -293,7 +295,17 @@ class TRFDerivative(Derivative[object]):
         return tuple(fields)
 
     def fingerprint(self, ctx: Request) -> dict[str, object]:
-        return {'estimator': self.estimators[ctx.options['estimator']]}
+        out = {'estimator': self.estimators[ctx.options['estimator']]}
+        if ctx.options['filter_x']:
+            # filter_pad is not part of the predictors' own fingerprints (it only matters for predictors that are filtered); 'edge' is omitted because it was always used before filter_pad existed
+            filter_pad = {}
+            for term in ctx.options['x'].terms:
+                predictor = self.predictors[term.predictor_key]
+                if predictor._is_filtered(term, ctx.options['filter_x']) and predictor.filter_pad != 'edge':
+                    filter_pad[term.predictor_key] = predictor.filter_pad
+            if filter_pad:
+                out['filter_pad'] = filter_pad
+        return out
 
     def normalize_stored_fingerprint(self, fingerprint: dict[str, Any]) -> None:
         est = fingerprint.get('estimator')
@@ -311,6 +323,11 @@ class TRFDerivative(Derivative[object]):
 
     def validate_options(self, ctx: Request) -> None:
         _normalize_trf_options(ctx.options)
+        # filter_x='continuous' is equivalent to a boolean when it filters all or none of the predictors; normalize so that those share one cache key
+        if ctx.options['filter_x'] == 'continuous' and ctx.options['x'] is not None:
+            filtered = {self.predictors[term.predictor_key]._is_filtered(term, 'continuous') for term in ctx.options['x'].terms}
+            if len(filtered) == 1:
+                ctx.options['filter_x'] = filtered.pop()
 
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
         est = self.estimators[ctx.options['estimator']]
@@ -430,13 +447,14 @@ class TRFDerivative(Derivative[object]):
         filter_x = ctx.options['filter_x']
 
         if isinstance(predictor, EventPredictor):
-            if filter_x:
-                raise ValueError(f"filter_x: not available for {type(predictor).__name__}")
+            raw = ctx.state['raw']
             if is_nested:
-                return Datalist([predictor._generate_continuous(yi.time, ds[i, is_nested], term) for i, yi in enumerate(y)])
+                xs = [predictor._generate_continuous(yi.time, ds[i, is_nested], term) for i, yi in enumerate(y)]
+                return Datalist([filter_predictor(x, predictor, term, self.raw, raw, filter_x) for x in xs])
             if is_variable_time:
                 raise NotImplementedError(f"{type(predictor).__name__} for variable-length epochs")
-            return predictor._generate(y.time, ds, term)
+            x = predictor._generate(y.time, ds, term)
+            return filter_predictor(x, predictor, term, self.raw, raw, filter_x)
         elif not isinstance(predictor, (UTSPredictor, NUTSPredictor)):
             raise NotImplementedError(f"{term.string}: loading {type(predictor).__name__} is not supported")
 
@@ -467,7 +485,7 @@ class TRFDerivative(Derivative[object]):
         xs = []
         for i, yi in enumerate(y):
             x = predictor._generate_continuous(yi.time, ds[i, nested], stim_var, term, cache)
-            xs.append(filter_predictor(x, self.raw, ctx.state['raw'], filter_x))
+            xs.append(filter_predictor(x, predictor, term, self.raw, ctx.state['raw'], filter_x))
         return Datalist(xs)
 
     def _load_subject_predictor(self, ctx: Request, predictor: SubjectUTSPredictor, term: Term, ds, y, filter_x: bool | str, is_nested: bool) -> NDVar | Datalist:
@@ -478,7 +496,7 @@ class TRFDerivative(Derivative[object]):
         for recording in set(recordings):
             label = recording.dependency_label(term)
             x_full = predictor._prepare_sequence(ctx.load(label), times[0].tstep, term)
-            x_fulls[recording] = filter_predictor(x_full, self.raw, ctx.state['raw'], filter_x)
+            x_fulls[recording] = filter_predictor(x_full, predictor, term, self.raw, ctx.state['raw'], filter_x)
 
         if is_nested:
             offsets = [0.] * ds.n_cases
@@ -505,7 +523,7 @@ class TRFDerivative(Derivative[object]):
         "Build one stimulus' predictor from its file data and align it to ``time``"
         subset = ctx.load(term.file_label(stim))
         x = predictor._generate(subset, None, time.tstep, None, term)
-        x = filter_predictor(x, self.raw, ctx.state['raw'], filter_x)
+        x = filter_predictor(x, predictor, term, self.raw, ctx.state['raw'], filter_x)
         return pad(x, time.tmin, nsamples=time.nsamples, set_tmin=True)
 
     def save(self, ctx: Request, path: Path, value: object) -> None:

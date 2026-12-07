@@ -28,6 +28,7 @@ from .._info import INTERPOLATE_CHANNELS
 from .._meeg import new_rejection_ds
 from ..mne_fixes import suppress_mne_warning
 from .._ndvar import concatenate, neighbor_correlation
+from .._ndvar.uts import pad
 from .._stats.testnd import MultiEffectNDTest, NDTest
 from .._text import enumeration
 from .._types import PathArg
@@ -1349,7 +1350,8 @@ class Pipeline(StateModel):
             the :class:`RawFilter` pipes of the current ``raw`` pipeline).
             ``True`` to filter all predictors; ``'continuous'`` to filter only
             time-continuous predictors (those with ``sampling='continuous'``,
-            see :class:`UTSPredictor`).
+            see :class:`UTSPredictor`). The predictor's ``filter_pad``
+            parameter determines the padding.
         name
             Reassign the name of the predictor :class:`NDVar`.
         show_dependencies
@@ -1365,8 +1367,11 @@ class Pipeline(StateModel):
         contents = self._load_derivative('predictor', options={'term': term}, show_dependencies=show_dependencies)
         if show_dependencies:
             return contents
-        x = predictor._generate(contents, tmin, tstep, n_samples, term)
-        x = filter_predictor(x, self._raw, self.get('raw'), filter_x)
+        x = predictor._generate(contents, None, tstep, None, term)
+        x = filter_predictor(x, predictor, term, self._raw, self.get('raw'), filter_x)
+        if tmin is None and n_samples is not None:
+            tmin = x.time.tmin
+        x = pad(x, tmin, nsamples=n_samples, set_tmin=True)
         x.name = term.string if name is None else name
         return x
 
