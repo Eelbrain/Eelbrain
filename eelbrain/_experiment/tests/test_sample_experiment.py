@@ -2786,6 +2786,49 @@ def test_load_trf(samples_trf_experiment):
 
 
 @requires_mne_sample_data
+def test_load_trf_event_predictor(samples_trf_experiment):
+    "A cached TRF depends on the impulses an EventPredictor generates, not on its definition or on unrelated event variables"
+    from eelbrain._experiment.tests.sample_experiment import SampleExperiment, SampleTRF
+
+    e = samples_trf_experiment()
+    state = {key: e.get(key) for key in ('subject', 'epoch', 'epoch_rejection', 'raw', 'inv')}
+
+    def experiment(predictor: EventPredictor, **variables_):
+        class Experiment(SampleTRF):
+            predictors = {**SampleTRF.predictors, 'imp': predictor}
+            variables = {**SampleExperiment.variables, **variables_}
+
+        e_new = Experiment(e.root)
+        e_new.set(**state)
+        return e_new
+
+    def is_valid(predictor: EventPredictor, **variables_):
+        e_new = experiment(predictor, **variables_)
+        options = e_new._trf_options('imp', 0., 0.1, 'boosting', None, None, False, {})
+        return e_new._resolve_derivative('trf', options=options).is_valid()
+
+    e.load_trf('imp', 0, 0.1)
+    assert is_valid(EventPredictor())
+    assert 'events' in e._resolve_derivative('trf', options=e._trf_options('imp', 0., 0.1, 'boosting', None, None, False, {}))._manifest().dependencies
+    # different impulses
+    assert not is_valid(EventPredictor(latency=0.05))
+    assert not is_valid(EventPredictor(value="modality == 'auditory'"))
+    assert not is_valid(EventPredictor(value=2.))
+    # a different definition generating the same impulses
+    assert is_valid(EventPredictor(value="modality != ''", latency="value * 0"))
+    assert is_valid(EventPredictor(), unrelated=EvalVar("side == 'left'"))
+    # filter_pad only matters with filter_x
+    assert is_valid(EventPredictor(filter_pad='edge'))
+
+    # an event variable that the predictor uses
+    predictor = EventPredictor(value='amplitude')
+    experiment(predictor, amplitude=EvalVar("modality == 'auditory'")).load_trf('imp', 0, 0.1)
+    assert is_valid(predictor, amplitude=EvalVar("modality == 'auditory'"))
+    assert is_valid(predictor, amplitude=LabelVar('modality', {'auditory': 1, 'visual': 0}))  # same values
+    assert not is_valid(predictor, amplitude=EvalVar("side == 'left'"))
+
+
+@requires_mne_sample_data
 @hide_plots
 def test_show_partitions(samples_trf_experiment):
     "show_partitions derives the cases that enter the fit from the events"
@@ -3250,6 +3293,22 @@ def test_load_trf_continuous_predictor(samples_experiment):
     assert isinstance(res, BoostingResult)
     job = e.load_trf_job('envseq', 0, 0.1, samplingrate=samplingrate, filter_x='continuous')
     assert all(x_i.time == y_i.time for x_i, y_i in zip(job.xs[0], job.y))
+
+    # EventPredictor: the cached TRF depends on the impulses generated from the nested events
+    def imp_is_valid(predictor: EventPredictor):
+        class Experiment(SampleTRF):
+            predictors = {**SampleTRF.predictors, 'imp': predictor}
+
+        e_new = Experiment(root)
+        e_new.set(subject='R0000', epoch='cont', epoch_rejection='', raw='1-40', inv='')
+        options = e_new._trf_options('imp', 0., 0.1, 'boosting', None, samplingrate, False, {})
+        return e_new._resolve_derivative('trf', options=options).is_valid()
+
+    e.load_trf('imp', 0, 0.1, samplingrate=samplingrate)
+    assert imp_is_valid(EventPredictor())
+    assert imp_is_valid(EventPredictor(sel="modality != ''"))  # all events
+    assert not imp_is_valid(EventPredictor(latency=0.05))
+    assert not imp_is_valid(EventPredictor(sel="modality == 'auditory'"))
 
 
 @requires_mne_sample_data

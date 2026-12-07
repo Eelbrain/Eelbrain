@@ -352,6 +352,8 @@ class TRFDerivative(Derivative[object]):
             deps.append(Dependency(extra))
         if est.requires_sensor_space and _source_parc(ctx.state):
             deps.append(Dependency('annot'))  # parcellation for the forward operator's source space
+        if any(isinstance(self.predictors[term.predictor_key], EventPredictor) for term in ctx.options['x'].terms):
+            deps.append(Dependency('epoch-events', label='events', options=ctx.options_for('epoch-events', 'samplingrate', 'decim')))  # the impulses are generated from the events (see dependency_fingerprint_override)
 
         # One predictor-file edge per input. Stimulus predictors, including
         # per-event SubjectUTSPredictors, are shared across recordings;
@@ -361,7 +363,7 @@ class TRFDerivative(Derivative[object]):
         for term in ctx.options['x'].terms:
             predictor, stim_var = self._term_predictor(term)
             if isinstance(predictor, EventPredictor):
-                continue  # EventPredictor generates from the events, no file edge
+                continue  # generates from the events, no file edge
             elif not isinstance(predictor, (UTSPredictor, NUTSPredictor)):
                 raise RuntimeError(f"{predictor=}")
             # Lazy load events
@@ -387,6 +389,28 @@ class TRFDerivative(Derivative[object]):
                 edges[label] = Dependency('predictor', label=label, options={'term': term.with_stimulus(stim)})
         deps.extend(edges.values())
         return tuple(deps)
+
+    def dependency_fingerprint_override(
+            self,
+            ctx: Request,
+            dep: Dependency,
+            dep_ctx: Request,
+    ) -> dict[str, Any] | None:
+        """Depend on the impulses the :class:`EventPredictor` terms generate from the events, rather than on the predictor definitions and the complete events"""
+        if dep.name != 'epoch-events':  # not the label: a predictor file's label can be any string
+            return None
+        events = ctx.load(dep.label)
+        nested = events.info.get('nested_events')
+        out = {}
+        for term in ctx.options['x'].terms:
+            predictor = self.predictors[term.predictor_key]
+            if not isinstance(predictor, EventPredictor) or term.predictor_key in out:
+                continue
+            if nested:
+                out[term.predictor_key] = [predictor._impulses(segment_events, 'epoch_time') for segment_events in events[nested]]
+            else:
+                out[term.predictor_key] = predictor._impulses(events)
+        return out
 
     def build(self, ctx: Request) -> object:
         return self.make_job(ctx)()
