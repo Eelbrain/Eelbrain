@@ -1860,6 +1860,7 @@ def butterfly(
         smoothing_steps: int = None,
         mask: bool | ColorArg = True,
         xlim: float | tuple[float, float] = None,
+        t: float = None,
         name: str = None,
         interactive: bool = None,
 ):
@@ -1903,6 +1904,8 @@ def butterfly(
     xlim
         Initial x-axis view limits as ``(left, right)`` tuple or as ``length``
         scalar (default is the full x-axis in the data).
+    t
+        Time to display initially (default is the first time point).
     name
         The window title (default is y.name).
     interactive
@@ -1931,5 +1934,7 @@ def butterfly(
 
     p._auto_position(p_brain)
     p.link_time_axis(p_brain)
+    if t is not None:
+        p.set_time(t)
 
     return p, p_brain
