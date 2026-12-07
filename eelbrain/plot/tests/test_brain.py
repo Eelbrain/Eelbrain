@@ -149,6 +149,10 @@ def test_plot_brain(tmp_path):
     assert not np.array_equal(figure._image.get_array(), im_0)
     p.close()
     brain.close()
+    p, brain = plot.brain.butterfly(stc, t=0.090)
+    assert p.get_time() == brain.get_time() == 0.090
+    p.close()
+    brain.close()
 
     image = plot.brain.bin_table(stc, tstart=0.05, tstop=0.07, tstep=0.01, surf='white', mask=False)
     print(repr(image))
