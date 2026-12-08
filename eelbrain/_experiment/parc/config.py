@@ -45,7 +45,7 @@ def _resolve_parc(parcs: dict[str, Parcellation], parc: str) -> tuple[str, Parce
 
 class Parcellation(Configuration):
     CACHE_ATTRS = ('kind',)
-    kind = None  # used when comparing dict representations
+    kind = None  # part of the cache form
     morph_from_fsaverage = False
 
     def __init__(

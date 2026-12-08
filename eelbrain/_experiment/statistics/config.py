@@ -203,7 +203,7 @@ class TTestIndependent(Test):
         self.c0 = c0
         self.tail = tail
 
-    def _cache_form_(self):
+    def _cache_form_(self) -> dict[str, Any]:
         return {**Test._cache_form_(self), 'model': self.between_model}
 
     def _make(self, y, ds, force_permutation, kwargs):

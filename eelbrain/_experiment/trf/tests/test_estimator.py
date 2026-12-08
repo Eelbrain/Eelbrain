@@ -17,7 +17,7 @@ def test_boosting():
     d = est._cache_form_()
     assert d['type'] == 'Boosting'
     assert set(d) == {'type', *Boosting.CACHE_ATTRS}
-    # equality / repr
+    # cache form / repr
     assert est._cache_form_() == Boosting()._cache_form_()
     assert est._cache_form_() != Boosting(basis=0.1)._cache_form_()
     # cross-validation

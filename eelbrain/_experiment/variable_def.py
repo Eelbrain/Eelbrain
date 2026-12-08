@@ -351,7 +351,7 @@ class Variables(Configuration):
         self.across_subject_vars = self._find_across_subject_vars()
         self.event_vars = {name: vdef for name, vdef in self.vars.items() if name not in self.across_subject_vars}
 
-    def _cache_form_(self):
+    def _cache_form_(self) -> dict[str, VarDef]:
         return self.vars
 
     def _find_across_subject_vars(
