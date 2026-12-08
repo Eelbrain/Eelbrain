@@ -13,9 +13,9 @@ from eelbrain.pipeline import PrimaryEpoch, SecondaryEpoch, SuperEpoch, EpochCol
 
 def test_prepare_continuous_epoch_dataset():
     epoch = ContinuousEpoch('task', 'stim == 1', pad_start=0.1, pad_end=0.2, split=0.5, samplingrate=200, run='2')
-    assert 'name' not in epoch._as_dict()
+    assert 'name' not in epoch._cache_form_()
     assert epoch.run == '2'
-    assert epoch._as_dict()['run'] == '2'
+    assert epoch._cache_form_()['run'] == '2'
     ds = Dataset({
         'onset': Var([0.0, 0.1, 0.2, 1.0, 1.1]),
         'sample': Var([0, 100, 200, 1000, 1100]),
@@ -98,7 +98,7 @@ def test_assemble_epochs_stores_dependent_parameters():
     assert primary.collected_epochs == ('a',)
     assert primary.collected_tasks == ('task-a',)
     assert primary.rej_file_epochs == ('a',)
-    assert 'name' not in primary._as_dict()
+    assert 'name' not in primary._cache_form_()
 
     secondary = epochs['a-sub']
     assert secondary.name == 'a-sub'
@@ -106,10 +106,10 @@ def test_assemble_epochs_stores_dependent_parameters():
     assert secondary.tasks == ('task-a',)
     assert secondary.collected_tasks == ('task-a',)
     assert secondary.rej_file_epochs == ('a',)
-    assert 'name' not in secondary._as_dict()
-    assert 'task' not in secondary._as_dict()
-    assert 'tasks' not in secondary._as_dict()
-    assert 'rej_file_epochs' not in secondary._as_dict()
+    assert 'name' not in secondary._cache_form_()
+    assert 'task' not in secondary._cache_form_()
+    assert 'tasks' not in secondary._cache_form_()
+    assert 'rej_file_epochs' not in secondary._cache_form_()
 
     super_epoch = epochs['ab']
     assert super_epoch.name == 'ab'
@@ -118,7 +118,7 @@ def test_assemble_epochs_stores_dependent_parameters():
     assert super_epoch.collected_epochs == ('ab',)
     assert super_epoch.collected_tasks is None
     assert super_epoch.rej_file_epochs == ['a', 'b']
-    assert 'name' not in super_epoch._as_dict()
+    assert 'name' not in super_epoch._cache_form_()
     # _explicit_params records which kwargs were explicitly provided (empty here)
     assert super_epoch._explicit_params == ()
     assert repr(super_epoch) == "SuperEpoch(('a', 'b'))"
@@ -130,7 +130,7 @@ def test_assemble_epochs_stores_dependent_parameters():
     assert collection.collected_epochs == ('a', 'b')
     assert collection.collected_tasks == ('task-a', 'task-b')
     assert collection.rej_file_epochs == ['a', 'b']
-    assert 'name' not in collection._as_dict()
+    assert 'name' not in collection._cache_form_()
 
     # a collected epoch that combines tasks leaves the collection without a task per case
     collection_ab = epochs['collection-ab']
@@ -140,7 +140,7 @@ def test_assemble_epochs_stores_dependent_parameters():
     continuous = epochs['cont']
     assert continuous.name == 'cont'
     assert continuous.rej_file_epochs == ('cont',)
-    assert 'name' not in continuous._as_dict()
+    assert 'name' not in continuous._cache_form_()
 
 
 def test_super_epoch_parameter_overrides():

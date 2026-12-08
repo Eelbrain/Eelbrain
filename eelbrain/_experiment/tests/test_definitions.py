@@ -16,7 +16,7 @@ from eelbrain.testing import TempDir
 
 
 class ExampleConfiguration(Configuration):
-    DICT_ATTRS = ('a', 'b')
+    CACHE_ATTRS = ('a', 'b')
 
     def __init__(self, a, b):
         self.a = a
@@ -24,15 +24,15 @@ class ExampleConfiguration(Configuration):
 
 
 class ExampleSequenceConfiguration(Configuration):
-    DICT_ATTRS = ('items',)
+    CACHE_ATTRS = ('items',)
 
     def __init__(self, items):
         self.items = sequence_arg('items', items, str, sequence_type=list)
 
 
 class ExampleDefaultConfiguration(Configuration):
-    DICT_ATTRS = ('a', 'b')
-    DICT_DEFAULTS = {'b': False}
+    CACHE_ATTRS = ('a', 'b')
+    CACHE_DEFAULTS = {'b': False}
 
     def __init__(self, a, b=False):
         self.a = a
@@ -85,30 +85,27 @@ def test_sequence_arg():
 
 def test_config_base():
     config = ExampleConfiguration('x', 1)
-    assert config._as_dict() == {'type': 'ExampleConfiguration', 'a': 'x', 'b': 1}
-    assert config == ExampleConfiguration('x', 1)
-    assert config != ExampleConfiguration('x', 2)
-    assert config == {'type': 'ExampleConfiguration', 'a': 'x', 'b': 1}
+    assert config._cache_form_() == {'type': 'ExampleConfiguration', 'a': 'x', 'b': 1}
+    assert config._cache_form_() == ExampleConfiguration('x', 1)._cache_form_()
+    assert config._cache_form_() != ExampleConfiguration('x', 2)._cache_form_()
 
 
 def test_config_defaults():
-    "DICT_DEFAULTS entries are omitted from _as_dict() so that adding a field does not invalidate caches"
+    "CACHE_DEFAULTS entries are omitted from _cache_form_() so that adding a field does not invalidate caches"
     default = ExampleDefaultConfiguration('x')
-    assert default._as_dict() == {'type': 'ExampleDefaultConfiguration', 'a': 'x'}
-    # a config predating the field compares equal to one that leaves it at its default
-    assert default == {'type': 'ExampleDefaultConfiguration', 'a': 'x'}
-    assert default == ExampleDefaultConfiguration('x', False)
+    assert default._cache_form_() == {'type': 'ExampleDefaultConfiguration', 'a': 'x'}
+    assert default._cache_form_() == ExampleDefaultConfiguration('x', False)._cache_form_()
 
     non_default = ExampleDefaultConfiguration('x', True)
-    assert non_default._as_dict() == {'type': 'ExampleDefaultConfiguration', 'a': 'x', 'b': True}
-    assert non_default != default
+    assert non_default._cache_form_() == {'type': 'ExampleDefaultConfiguration', 'a': 'x', 'b': True}
+    assert non_default._cache_form_() != default._cache_form_()
 
 
 def test_config_normalization():
     config = ExampleSequenceConfiguration('x')
     assert config.items == ['x']
-    assert config._as_dict() == {'type': 'ExampleSequenceConfiguration', 'items': ['x']}
-    assert config == ExampleSequenceConfiguration(['x'])
+    assert config._cache_form_() == {'type': 'ExampleSequenceConfiguration', 'items': ['x']}
+    assert config._cache_form_() == ExampleSequenceConfiguration(['x'])._cache_form_()
 
 
 def test_config_canonicalization_and_variables():
@@ -120,7 +117,7 @@ def test_config_canonicalization_and_variables():
     assert canonical == {'vars': {'x': {'type': 'EvalVar', 'task': 'task-a', 'code': 'a + b'}}}
 
     test = test_def.ANOVA('x*subject', vars={'x': EvalVar('a + b', task='task-a')})
-    canonical_test = registry.canonicalize(test._as_dict())
+    canonical_test = registry.canonicalize(test._cache_form_())
     assert canonical_test['vars'] == {'x': {'type': 'EvalVar', 'task': 'task-a', 'code': 'a + b'}}
 
 
@@ -197,13 +194,13 @@ def test_groups(tmp_path):
 
 
 def test_vardef_semantic_identity():
-    assert EvalVar('a + b', task='task-a') != EvalVar('a + b', task='task-b')
-    assert GroupVar(('g1', 'g2'), task='task-a') != GroupVar(('g1', 'g2'), task='task-b')
+    assert EvalVar('a + b', task='task-a')._cache_form_() != EvalVar('a + b', task='task-b')._cache_form_()
+    assert GroupVar(('g1', 'g2'), task='task-a')._cache_form_() != GroupVar(('g1', 'g2'), task='task-b')._cache_form_()
 
     compact = LabelVar('value', {(1, 2): 'target'}, task='task-a')
     expanded = LabelVar('value', {1: 'target', 2: 'target'}, task='task-a')
-    assert compact == expanded
-    assert compact != LabelVar('value', {1: 'target', 2: 'target'}, task='task-b')
+    assert compact._cache_form_() == expanded._cache_form_()
+    assert compact._cache_form_() != LabelVar('value', {1: 'target', 2: 'target'}, task='task-b')._cache_form_()
 
 
 def test_labelvar_key_type():
@@ -456,7 +453,7 @@ def test_resolve_task():
 
 def test_raw_pipe_semantic_dict():
     pipe = RawFilter('raw', 1, 40, n_jobs=2, method='iir')
-    assert pipe._as_dict() == {
+    assert pipe._cache_form_() == {
         'type': 'RawFilter',
         'source': 'raw',
         'l_freq': 1,
@@ -464,14 +461,14 @@ def test_raw_pipe_semantic_dict():
         'n_jobs': 2,
         'kwargs': {'method': 'iir'},
     }
-    assert 'name' not in pipe._as_dict()
+    assert 'name' not in pipe._cache_form_()
 
     ica = RawICA('raw', 'task-a')
     assert ica.task == ('task-a',)
-    assert ica._as_dict()['task'] == ('task-a',)
+    assert ica._cache_form_()['task'] == ('task-a',)
     # the per_task default is omitted, so that existing ICA manifests stay valid
-    assert 'per_task' not in ica._as_dict()
-    assert RawICA('raw', per_task=True)._as_dict()['per_task'] is True
+    assert 'per_task' not in ica._cache_form_()
+    assert RawICA('raw', per_task=True)._cache_form_()['per_task'] is True
 
     reref = RawReReference('raw', ['A1', 'A2'], add='EXG1', drop='EXG8')
     assert reref.reference == ['A1', 'A2']
@@ -484,12 +481,12 @@ def test_epoch_rejection_semantic_dict():
     rej = ManualRejection(interpolation=False)
     assert isinstance(rej, EpochRejection)
     assert rej.interpolation is False
-    assert rej._as_dict() == {'type': 'ManualRejection', 'interpolation': False}
+    assert rej._cache_form_() == {'type': 'ManualRejection', 'interpolation': False}
     assert ManualRejection().interpolation is True
 
     auto = ChannelModelRejection(max_interpolate=3, score_threshold=1e-4, raw='1-40')
     assert isinstance(auto, EpochRejection)
-    assert auto._as_dict() == {
+    assert auto._cache_form_() == {
         'type': 'ChannelModelRejection', 'interpolation': True, 'fit_threshold': 50e-6,
         'score_threshold': 1e-4, 'max_interpolate': 3, 'raw': '1-40', 'continuous': 5.,
         'window': 1.0, 'hop': 0.5, 'min_duration': 0.1, 'merge_gap': None,

@@ -40,7 +40,7 @@ LEGACY_MONTAGE_NAMES = {f'standard_{suffix}': f'colin27_{suffix}' for suffix in 
 
 class RawPipe(Configuration):
     """Base class for raw-pipeline configurations."""
-    DICT_ATTRS = ()
+    CACHE_ATTRS = ()
 
     def _can_resolve(self, pipes: Mapping[str, RawPipe]) -> bool:
         """Determine whether this pipe's dependencies are available in ``pipes``."""
@@ -125,7 +125,7 @@ class RawSource(RawPipe):
         in the data (edges with unknown channel names are silently dropped).
     ...
     """
-    DICT_ATTRS = ('sysname', 'rename_channels', 'montage', 'adjacency', 'kwargs')
+    CACHE_ATTRS = ('sysname', 'rename_channels', 'montage', 'adjacency', 'kwargs')
 
     def __init__(
             self,
@@ -179,8 +179,8 @@ class RawSource(RawPipe):
         picks = mne.pick_types(raw.info, meg=True, eeg=True, ref_meg=False, exclude=())
         return normalize_sensor_names(bad_chs, [raw.ch_names[i] for i in picks])
 
-    def _as_dict(self) -> dict:
-        out = RawPipe._as_dict(self)
+    def _cache_form_(self) -> dict:
+        out = RawPipe._cache_form_(self)
         if isinstance(self.montage, mne.channels.DigMontage):
             out['montage'] = Sensor.from_montage(self.montage)
         return out
@@ -211,7 +211,7 @@ class RawSource(RawPipe):
 
 class CachedRawPipe(RawPipe):
     _bad_chs_affect_cache: bool = False
-    DICT_ATTRS = ('source',)
+    CACHE_ATTRS = ('source',)
 
     def __init__(self, source: str, cache: bool = True):
         RawPipe.__init__(self)
@@ -276,7 +276,7 @@ class RawFilter(CachedRawPipe):
     --------
     Pipeline.raw
     """
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('l_freq', 'h_freq', 'n_jobs', 'kwargs')
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('l_freq', 'h_freq', 'n_jobs', 'kwargs')
 
     def __init__(
             self,
@@ -337,7 +337,7 @@ class RawFilter(CachedRawPipe):
 
 
 class RawFilterElliptic(CachedRawPipe):
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('low_stop', 'low_pass', 'high_pass', 'high_stop', 'gpass', 'gstop')
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('low_stop', 'low_pass', 'high_pass', 'high_stop', 'gpass', 'gstop')
 
     def __init__(self, source, low_stop, low_pass, high_pass, high_stop, gpass, gstop):
         CachedRawPipe.__init__(self, source)
@@ -516,8 +516,8 @@ class RawICA(CachedRawPipe):
             }
 
     """
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('task', 'kwargs', 'fit_kwargs')
-    DICT_DEFAULTS = {'per_task': False}
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('task', 'kwargs', 'fit_kwargs')
+    CACHE_DEFAULTS = {'per_task': False}
 
     run: str | Sequence[str] = None
     # Whether to concatenate all runs per subject/session/acquisition for the ICA fit.
@@ -619,7 +619,7 @@ class RawICA(CachedRawPipe):
         fit_kwargs
             Fitting arguments, with the default artifact-rejection thresholds.
         """
-        # Copy: self.kwargs is in DICT_ATTRS and thus fingerprinted, so resolving in
+        # Copy: self.kwargs is in CACHE_ATTRS and thus fingerprinted, so resolving in
         # place would invalidate every existing ICA manifest.
         kwargs = self.kwargs.copy()
         kwargs.setdefault('max_iter', 256)
@@ -712,7 +712,7 @@ class RawApplyICA(CachedRawPipe):
             }
 
     """
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('ica_source',)
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('ica_source',)
 
     def __init__(
             self,
@@ -935,8 +935,8 @@ class RawMaxwell(CachedRawPipe):
     """
 
     _bad_chs_affect_cache = True
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('bad_condition', 'h_freq', 'flat_duration', 'head_pos', 'filter_chpi', 'rotation_velocity_limit', 'translation_velocity_limit', 'mean_distance_limit', 'kwargs')
-    DICT_DEFAULTS = {
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('bad_condition', 'h_freq', 'flat_duration', 'head_pos', 'filter_chpi', 'rotation_velocity_limit', 'translation_velocity_limit', 'mean_distance_limit', 'kwargs')
+    CACHE_DEFAULTS = {
         'h_freq': 40.,
         'flat_duration': 0.03,
         'head_pos': False,
@@ -1138,7 +1138,7 @@ class RawMaxwell(CachedRawPipe):
 
 class RawOversampledTemporalProjection(CachedRawPipe):
     """Oversampled temporal projection: see :func:`mne.preprocessing.oversampled_temporal_projection`"""
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('duration',)
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('duration',)
 
     def __init__(
             self,
@@ -1185,7 +1185,7 @@ class Reference(Configuration):
     --------
     Pipeline.references
     """
-    DICT_ATTRS = ('reference', 'add', 'drop')
+    CACHE_ATTRS = ('reference', 'add', 'drop')
 
     def __init__(
             self,
@@ -1278,7 +1278,7 @@ class RawReReference(Reference, CachedRawPipe):
     --------
     Pipeline.raw
     """
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + Reference.DICT_ATTRS
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + Reference.CACHE_ATTRS
 
     def __init__(
             self,

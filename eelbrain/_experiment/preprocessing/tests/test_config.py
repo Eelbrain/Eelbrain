@@ -57,7 +57,7 @@ def test_maxwell_head_pos_semantic_dict():
     "head_pos is omitted from the fingerprint when unset, so caches predating it stay valid"
     maxwell = RawMaxwell('raw', st_duration=10.)
     assert maxwell.head_pos is False
-    assert maxwell._as_dict() == {
+    assert maxwell._cache_form_() == {
         'type': 'RawMaxwell',
         'source': 'raw',
         'bad_condition': 'error',
@@ -65,22 +65,22 @@ def test_maxwell_head_pos_semantic_dict():
     }
 
     movecomp = RawMaxwell('raw', st_duration=10., head_pos=True)
-    assert movecomp._as_dict()['head_pos'] is True
-    assert movecomp != maxwell
+    assert movecomp._cache_form_()['head_pos'] is True
+    assert movecomp._cache_form_() != maxwell._cache_form_()
     # head_pos configures the pipe, it is never forwarded to MNE
     assert movecomp.kwargs == {'st_duration': 10.}
     with pytest.raises(TypeError):
         RawMaxwell('raw', head_position=True)
     # filter_chpi follows head_pos
     assert movecomp.filter_chpi is True
-    assert RawMaxwell('raw', st_duration=10., filter_chpi=True)._as_dict() == {**maxwell._as_dict(), 'filter_chpi': True}
+    assert RawMaxwell('raw', st_duration=10., filter_chpi=True)._cache_form_() == {**maxwell._cache_form_(), 'filter_chpi': True}
     # h_freq at its default is omitted, too; it configures bad channel detection, not maxwell_filter
     assert maxwell.h_freq == 40.
-    assert RawMaxwell('raw', st_duration=10., h_freq=40)._as_dict() == maxwell._as_dict()
-    assert RawMaxwell('raw', st_duration=10., h_freq=30.)._as_dict() == {**maxwell._as_dict(), 'h_freq': 30.}
-    assert RawMaxwell('raw', st_duration=10., h_freq=None)._as_dict() == {**maxwell._as_dict(), 'h_freq': None}
-    assert RawMaxwell('raw', st_duration=10., flat_duration=0.03)._as_dict() == maxwell._as_dict()
-    assert RawMaxwell('raw', st_duration=10., flat_duration=None)._as_dict() == {**maxwell._as_dict(), 'flat_duration': None}
+    assert RawMaxwell('raw', st_duration=10., h_freq=40)._cache_form_() == maxwell._cache_form_()
+    assert RawMaxwell('raw', st_duration=10., h_freq=30.)._cache_form_() == {**maxwell._cache_form_(), 'h_freq': 30.}
+    assert RawMaxwell('raw', st_duration=10., h_freq=None)._cache_form_() == {**maxwell._cache_form_(), 'h_freq': None}
+    assert RawMaxwell('raw', st_duration=10., flat_duration=0.03)._cache_form_() == maxwell._cache_form_()
+    assert RawMaxwell('raw', st_duration=10., flat_duration=None)._cache_form_() == {**maxwell._cache_form_(), 'flat_duration': None}
     # without the low-pass filter, cHPI signals would enter the bad channel detection
     with pytest.raises(ConfigurationError, match='h_freq=None'):
         RawMaxwell('raw', st_duration=10., h_freq=None, head_pos=True)

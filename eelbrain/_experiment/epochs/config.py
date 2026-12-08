@@ -234,7 +234,7 @@ class EpochBase(Configuration):
 
 class Epoch(EpochBase):
     """Fixed-length, time-locked epoch base (non-functional baseclass)"""
-    DICT_ATTRS = ('tmin', 'tmax', 'decim', 'samplingrate', 'baseline', 'trigger_shift', 'post_baseline_trigger_shift', 'post_baseline_trigger_shift_min', 'post_baseline_trigger_shift_max')
+    CACHE_ATTRS = ('tmin', 'tmax', 'decim', 'samplingrate', 'baseline', 'trigger_shift', 'post_baseline_trigger_shift', 'post_baseline_trigger_shift_min', 'post_baseline_trigger_shift_max')
     _allowed_eval_attrs = ('tmin', 'tmax', *EpochBase._allowed_eval_attrs)
 
     # to be set by subclass
@@ -437,7 +437,7 @@ class PrimaryEpoch(Epoch):
         PrimaryEpoch('task', "(variable == 'label') & (other_variable == 'other_label)")
 
     """
-    DICT_ATTRS = Epoch.DICT_ATTRS + ('task', 'run', 'sel',)
+    CACHE_ATTRS = Epoch.CACHE_ATTRS + ('task', 'run', 'sel',)
     _rej_file_epochs_from_name = True
     _needs_task = True
 
@@ -489,7 +489,7 @@ class SecondaryEpoch(Epoch):
     --------
     Pipeline.epochs
     """
-    DICT_ATTRS = Epoch.DICT_ATTRS + ('sel_epoch', 'sel')
+    CACHE_ATTRS = Epoch.CACHE_ATTRS + ('sel_epoch', 'sel')
     INHERITED_PARAMS = ('tmin', 'tmax', 'decim', 'samplingrate', 'baseline', 'post_baseline_trigger_shift', 'post_baseline_trigger_shift_min', 'post_baseline_trigger_shift_max')
 
     def __init__(
@@ -536,7 +536,7 @@ class SuperEpoch(Epoch):
     --------
     Pipeline.epochs
     """
-    DICT_ATTRS = Epoch.DICT_ATTRS + ('sub_epochs',)
+    CACHE_ATTRS = Epoch.CACHE_ATTRS + ('sub_epochs',)
     INHERITED_PARAMS = ('tmin', 'tmax', 'decim', 'samplingrate', 'baseline')
 
     def __init__(self, sub_epochs: Sequence[str], **kwargs):
@@ -597,7 +597,7 @@ class EpochCollection(EpochBase):
     #
     #  - Logistic complication: I would want to be able to fit only cell 1
     #    first, and later fit cell 2, without redundant refitting.
-    DICT_ATTRS = ('collect',)
+    CACHE_ATTRS = ('collect',)
 
     def __init__(self, collect: Sequence[str]):
         self.collect = sequence_arg('collect', collect)
@@ -671,7 +671,7 @@ class ContinuousEpoch(EpochBase):
         Restrict the epoch to a specific run. By default (``None``), events are
         combined across all available runs for the given task.
     """
-    DICT_ATTRS = ('task', 'sel', 'pad_start', 'pad_end', 'split', 'samplingrate', 'run')
+    CACHE_ATTRS = ('task', 'sel', 'pad_start', 'pad_end', 'split', 'samplingrate', 'run')
     _rej_file_epochs_from_name = True
     _needs_task = True
 
