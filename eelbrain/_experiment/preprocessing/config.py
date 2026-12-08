@@ -1049,7 +1049,10 @@ class RawMaxwell(CachedRawPipe):
         logging.getLogger('mne').addFilter(mne_log)
         phase = 'detection'
         try:
-            origin = raw.info['dev_head_t']['trans'][:3, 3]  if raw.info['dev_head_t'] else 'auto'
+            if raw.info['dev_head_t']:
+                origin = raw.info['dev_head_t']['trans'][:3, 3]
+            else:
+                origin = 'auto'
             shared_kwargs.update(origin=origin)
             # find bad channels
             detector_kwargs = {key: value for key, value in self.kwargs.items() if key in self._detector_only_kwargs}
