@@ -62,6 +62,7 @@ def test_maxwell_head_pos_semantic_dict():
         'source': 'raw',
         'bad_condition': 'error',
         'kwargs': {'st_duration': 10.},
+        'algorithm_version': 2,
     }
 
     movecomp = RawMaxwell('raw', st_duration=10., head_pos=True)
