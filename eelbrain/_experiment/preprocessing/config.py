@@ -9,7 +9,6 @@ concrete artifacts from these configurations live in
 :mod:`._experiment.preprocessing.nodes`.
 """
 from __future__ import annotations
-from curses import raw
 import fnmatch
 import logging
 from pathlib import Path
