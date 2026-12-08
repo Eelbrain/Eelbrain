@@ -465,10 +465,10 @@ class NCRF(Estimator):
                 y = Datalist([yi.sub(sensor=cov.ch_names) for yi in y])
             else:
                 y = y.sub(sensor=cov.ch_names)
-        x = xs[0] if len(xs) == 1 else xs
+        x = list(zip(*xs, strict=True))
         # Use component API because xs is organized by predictor [pred1, pred2, ...] whereas fit_ncrf expects xs organized by trial
         from ncrf import ChampLasso, NCRFEstimator, RegressionData
-        data = RegressionData.from_data(y, x, tstart, tstop, self.basis_stride, basis_std=self.basis_std)
+        data = RegressionData.from_data(y, x, tstart, tstop, self.basis_stride, basis_std=self.basis_std, stim_is_single=len(xs) == 1)
         if isinstance(self.mu, Real):
             splits = None  # a single mu is not cross-validated
         else:
