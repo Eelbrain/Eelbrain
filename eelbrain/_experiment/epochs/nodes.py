@@ -405,11 +405,14 @@ class EpochsDerivative(UncachedDerivative[Dataset]):
         out = {'sample': ds['sample']}
         for attr in epoch._eval_attrs():
             out[attr] = getattr(epoch, attr)
-        if ds.info.get(INTERPOLATE_CHANNELS, False) and INTERPOLATE_CHANNELS in ds:
-            out[INTERPOLATE_CHANNELS] = ds[INTERPOLATE_CHANNELS]
-        if ds.info.get(INTERPOLATE_WINDOWS, False) and INTERPOLATE_WINDOWS in ds:
-            out[INTERPOLATE_WINDOWS] = ds[INTERPOLATE_WINDOWS]
         return out
+
+    def normalize_stored_dependencies(self, dependencies: dict[str, Any]) -> None:
+        # <= 0.43.0b6: the interpolation columns were also recorded for 'epoch-events'
+        fingerprint = dependencies.get('epoch-events', {}).get('fingerprint')
+        if isinstance(fingerprint, dict):
+            fingerprint.pop(INTERPOLATE_CHANNELS, None)
+            fingerprint.pop(INTERPOLATE_WINDOWS, None)
 
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
         return {
