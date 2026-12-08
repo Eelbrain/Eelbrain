@@ -2578,7 +2578,7 @@ class DerivativeRegistry:
     def write_manifest(self, path: str | Path, manifest: ArtifactManifest) -> None:
         manifest_path = Path(path)
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_text(manifest_path, json.dumps(manifest.to_dict(), sort_keys=True, indent=2))
+        _atomic_write_text(manifest_path, json.dumps(manifest.to_dict(), sort_keys=True, separators=(',', ':')))
         if (cache := self._description_cache.get()) is not None:
             cache.clear()
 
