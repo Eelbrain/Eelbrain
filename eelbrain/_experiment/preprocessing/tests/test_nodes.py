@@ -14,7 +14,8 @@ from mne_bids import BIDSPath
 from eelbrain._experiment.derivative_cache.base import DerivativeRegistry
 from eelbrain._experiment.preprocessing import RawSource
 from eelbrain._experiment.preprocessing.config import CHPI_MIN_ACTIVE_FRACTION
-from eelbrain._experiment.preprocessing.nodes import CanonicalHeadPositionDerivative, RawHeadPositionDerivative, RawSourceInput, find_chpi
+from eelbrain._exceptions import DataError
+from eelbrain._experiment.preprocessing.nodes import CanonicalHeadPositionDerivative, RawHeadPositionDerivative, RawSourceDerivative, RawSourceInput, find_chpi
 from eelbrain.testing import requires_mne_testing_data
 
 
@@ -194,6 +195,31 @@ def test_head_position_ctf():
     reference = mne.chpi.read_head_pos(path.with_suffix('.pos'))
     for column in (4, 5, 6):
         assert np.allclose(head_pos[:, column], np.interp(head_pos[:, 0], reference[:, 0], reference[:, column]), atol=5e-3)
+
+
+@requires_mne_testing_data
+def test_match_compensation_grade():
+    "Empty room recordings take on the CTF compensation grade of the task recording"
+    path = mne.datasets.testing.data_path(download=False) / 'CTF' / 'testdata_ctf.ds'
+    raw = mne.io.read_raw_ctf(path, verbose=False)
+    grade = raw.compensation_grade
+    assert grade != 0
+    # empty room stored without compensation, as in some BIDS data sets
+    for preload in (False, True):
+        raw_er = mne.io.read_raw_ctf(path, preload=preload, verbose=False).apply_gradient_compensation(0)
+        RawSourceDerivative._match_compensation_grade(raw_er, raw)
+        assert raw_er.compensation_grade == grade
+        np.testing.assert_allclose(raw_er.get_data(stop=100), raw.get_data(stop=100), rtol=1e-6, atol=1e-20)
+    # same grade: unchanged
+    raw_er = mne.io.read_raw_ctf(path, verbose=False)
+    RawSourceDerivative._match_compensation_grade(raw_er, raw)
+    assert raw_er.compensation_grade == grade
+    # without compensation matrices, the grade can not be changed
+    raw_er = mne.io.read_raw_ctf(path, preload=True, verbose=False).apply_gradient_compensation(0)
+    with raw_er.info._unlock():
+        raw_er.info['comps'] = []
+    with pytest.raises(DataError, match='no compensation matrices'):
+        RawSourceDerivative._match_compensation_grade(raw_er, raw)
 
 
 @requires_mne_testing_data

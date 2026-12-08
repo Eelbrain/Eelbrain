@@ -43,6 +43,8 @@ from .config import (
 )
 
 REINDEX_ICA = 'reindex_ica'
+# Dependency label of the task recording whose CTF compensation grade an empty room recording takes on
+COMPENSATION_REFERENCE = 'compensation-reference'
 # Scaling factors from BIDS coordinate units to metres
 COORD_SCALE = {'mm': 1e-3, 'cm': 1e-2, 'm': 1.0}
 BIDS_MEG_CHANNEL_TYPES = (
@@ -415,6 +417,8 @@ class RawSourceInput(Input[mne.io.BaseRaw]):
         return fp
 
     def normalize_stored_fingerprint(self, fingerprint: dict[str, Any]) -> None:
+        if 'pipe' not in fingerprint:  # recorded by a dependent in place of this node's fingerprint (see RawSourceDerivative.dependency_fingerprint_override)
+            return
         montage = fingerprint['pipe']['montage']  # None, a montage name, or a Sensor form for a DigMontage
         if isinstance(montage, str) and montage in LEGACY_MONTAGE_NAMES:  # recorded before the configuration was updated for MNE 1.13
             fingerprint['pipe']['montage'] = LEGACY_MONTAGE_NAMES[montage]
@@ -556,6 +560,11 @@ class RawSourceDerivative(UncachedDerivative[mne.io.BaseRaw]):
     Write operations route here so that they can load the raw file (owned by
     :class:`RawSourceInput`) before delegating the actual sidecar write to
     :class:`RawBadChannelsInput`.
+
+    Empty room recordings take on the CTF gradient compensation grade of the
+    corresponding task recording, which may differ in how it was stored (e.g.,
+    in BIDS, empty room data with grade 0 alongside task data with grade 3), so
+    that ICA and noise covariance match the data.
     """
     key_fields = ('subject', 'session', 'task', 'acquisition', 'run')
     key_options = {'noise': False}
@@ -579,16 +588,62 @@ class RawSourceDerivative(UncachedDerivative[mne.io.BaseRaw]):
         return (
             Dependency(source_name, options=ctx.options_for(source_name, 'noise', preload=False)),
             Dependency(bads_name, options=ctx.options_for(bads_name, 'noise')),
+            # Declared for task recordings too (where it is the recording itself and is never loaded), so that the dependency manifest has the same form, and existing manifests can be migrated in normalize_stored_dependencies()
+            Dependency(source_name, label=COMPENSATION_REFERENCE, options={'noise': False, 'preload': False}),
         )
 
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
         return {'pipe': self.pipe}
 
+    def normalize_stored_dependencies(self, dependencies: dict[str, Any]) -> None:
+        # Recorded before empty room recordings took on the compensation grade of the task recording; until then, the compensation grade was never changed
+        dependencies.setdefault(COMPENSATION_REFERENCE, {'name': raw_input_name(self.raw_name), 'fingerprint': {'compensation_grade': None}})
+
+    def dependency_fingerprint_override(
+            self,
+            ctx: Request,
+            dep: Dependency,
+            dep_ctx: Request,
+    ) -> dict[str, Any] | None:
+        """Record only the compensation grade the empty room recording is changed to (``None`` if unchanged), rather than the task recording itself"""
+        if dep.label != COMPENSATION_REFERENCE:
+            return None
+        grade = None
+        if ctx.options['noise']:
+            raw = ctx.load(raw_input_name(self.raw_name))
+            reference = ctx.load(COMPENSATION_REFERENCE)
+            if raw.compensation_grade != reference.compensation_grade:
+                grade = reference.compensation_grade
+        return {'compensation_grade': grade}
+
     def build(self, ctx: Request) -> mne.io.BaseRaw:
         source_name = raw_input_name(self.raw_name)
         raw = ctx.load(source_name)
+        if ctx.options['noise']:
+            self._match_compensation_grade(raw, ctx.load(COMPENSATION_REFERENCE))
         raw.info['bads'] = ctx.load(raw_bad_channels_input_name(self.raw_name))
         return raw
+
+    @staticmethod
+    def _match_compensation_grade(
+            raw: mne.io.BaseRaw,
+            reference: mne.io.BaseRaw,
+    ) -> None:
+        """Change the CTF compensation grade of an empty room recording to that of the task recording (in place)
+
+        Parameters
+        ----------
+        raw
+            Empty room recording.
+        reference
+            Task recording.
+        """
+        grade = reference.compensation_grade
+        if raw.compensation_grade == grade:
+            return
+        if not raw.info['comps']:
+            raise DataError(f"The empty room recording {raw.filenames[0]} has CTF compensation grade {raw.compensation_grade}, but the task recording {reference.filenames[0]} has grade {grade}, and the empty room recording contains no compensation matrices to change its grade")
+        raw.apply_gradient_compensation(grade, verbose=MNE_VERBOSITY)
 
     def apply_view_options(self, ctx: Request, raw: mne.io.BaseRaw) -> mne.io.BaseRaw:
         if ctx.view_options['preload'] and not raw.preload:
@@ -602,7 +657,12 @@ class RawSourceDerivative(UncachedDerivative[mne.io.BaseRaw]):
         if view == 'bads':
             return bads
         if view == 'info':
-            info = ctx.load(source_name, options=ctx.options_for(source_name, 'noise'), view='info')
+            if ctx.options['noise']:
+                raw = ctx.load(source_name, options={'noise': True, 'preload': False})
+                self._match_compensation_grade(raw, ctx.load(source_name, options={'noise': False, 'preload': False}))
+                info = raw.info
+            else:
+                info = ctx.load(source_name, options=ctx.options_for(source_name, 'noise'), view='info')
             with info._unlock():
                 info['bads'] = bads
             return info
