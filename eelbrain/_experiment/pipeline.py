@@ -20,14 +20,16 @@ from .. import fmtxt
 from .. import gui
 from .. import load
 from .. import plot
+from .. import report
 from .. import save
 from .._data_obj import CellArg, Datalist, Dataset, Factor, Var, NDVar, SourceSpace, VolumeSourceSpace, assert_is_legal_dataset_key, combine
-from .._exceptions import ConfigurationError, DimensionMismatchError
+from .._exceptions import ConfigurationError, DimensionMismatchError, MissingMRISubjectError
 from .._info import INTERPOLATE_CHANNELS
 from .._meeg import new_rejection_ds
 from ..mne_fixes import suppress_mne_warning
 from .._ndvar import concatenate, neighbor_correlation
-from .._stats.testnd import NDTest
+from .._ndvar.uts import pad
+from .._stats.testnd import MultiEffectNDTest, NDTest
 from .._text import enumeration
 from .._types import PathArg
 from .._utils import ask, keydefaultdict, log_level, user_activity, ScreenHandler
@@ -42,10 +44,10 @@ from .epochs import (
 )
 from .epoch_rejection import ChannelModelRejection, ChannelModelRejectionDerivative, EpochRejection, ManualRejection, RejectionInput
 from .events import EpochEventsDerivative, EventsDerivative, EventsInput, LabeledEventsDerivative, SelectedEventsDerivative
-from .exceptions import FileMissingError, ICAChannelsChangedError
+from .exceptions import FileMissingError, ICAChannelsChangedError, NoSignificantSourceError
 from .logging import CACHE_EVENT_COLUMNS, StructuredFormatter
 from .state_model import StateModel
-from .statistics.nodes import ROITestResult
+from .statistics.nodes import TEST_DATA_OPTION_NAMES, ROITestResult
 from .groups import assemble_groups
 from .pathing import (
     LOG_DIR, MRI_SDIR, bids_path, join_stem_parts, mri_dir, raw_basename,
@@ -191,7 +193,8 @@ class Pipeline(StateModel):
     # with Reference('average', add='Cz')).
     references = {}
 
-    # groups can be defined as subject lists: {'group': ('member1', 'member2', ...)}
+    # groups can be defined as subject lists: {'group': ('member1', 'member2', ...)},
+    # as expression based on participants.tsv columns: {'group': "hand == 'R'"}
     # or by exclusion: {'group': {'base': 'all', 'exclude': ('member1', 'member2')}}
     groups = {}
 
@@ -205,10 +208,14 @@ class Pipeline(StateModel):
     # here (e.g. {'baseline': EpochCovariance('baseline')})
     noise_covariance: dict[str, Covariance] = {}
 
-    # MRI subject names: {subject: mrisubject} mappings
-    # selected with e.set(mri=dict_name)
-    # default is identity (mrisubject = subject)
-    mri_subjects = {'': keydefaultdict(lambda s: s)}
+    # MRI subject names: {name: {subject: mri_subject}} mappings, selected with
+    # e.set(mri=name); the 'sub-' prefix is added to mri_subject unless it is a template.
+    # The identity mapping '' is always available unless mri_subjects overrides it.
+    _default_mri_subjects = {'': keydefaultdict(lambda s: s)}
+    mri_subjects: dict[str, dict[str, str]] = {}
+    # FreeSurfer subjects that are not derived from a MEG/EEG subject; their
+    # directories are named without the 'sub-' prefix
+    mri_templates: Sequence[str] = ('fsaverage', 'fsaverage_sym')
 
     # Parcellations
     _default_parcs = {
@@ -301,7 +308,7 @@ class Pipeline(StateModel):
         matching_paths = tuple(
             path
             for path in find_matching_paths(root, subjects=self._subjects, sessions=self._sessions, tasks=self._tasks, datatypes=datatype, suffixes=datatype, extensions=extensions, ignore_nosub=True)
-            if not path.acquisition or path.acquisition in acquisitions
+            if (not path.acquisition or path.acquisition in acquisitions) and (not path.run or path.run in self._runs)
         )
         self._acquisitions = tuple(sorted({path.acquisition or '' for path in matching_paths}))
 
@@ -355,18 +362,17 @@ class Pipeline(StateModel):
         # Experiment arguments
         ######################
         # groups
-        self._groups = ConfigurationDict('group', assemble_groups(self.groups, set(self._subjects)))
+        self._groups = ConfigurationDict('group', assemble_groups(self.groups, set(self._subjects), root))
 
         # preprocessing
         self._raw = assemble_raw_pipes({'raw': RawSource(), **self.raw}, self._tasks)
 
         # variables
         self._variables = Variables(self.variables)
-        self._variables._check_trigger_vars()
         self._variables._check_group_vars(self._groups, 'Pipeline.variables')
 
         # epochs
-        self._epochs = ConfigurationDict('epoch', assemble_epochs(self.epochs, self._tasks))
+        self._epochs = ConfigurationDict('epoch', assemble_epochs(self.epochs, self._tasks, self._runs))
 
         # epoch rejection; 'manual' is always available, '' selects no rejection
         epoch_rejection: dict[str, EpochRejection | None] = {'': None}
@@ -392,7 +398,30 @@ class Pipeline(StateModel):
         self._references = ConfigurationDict('reference', references)
 
         # mri_subjects
-        self._mri_subjects = self.mri_subjects.copy()
+        if not isinstance(self.mri_subjects, dict):
+            raise TypeError(f"{self.__class__.__name__}.mri_subjects={self.mri_subjects!r}: need a dict of {{name: {{subject: mri_subject}}}} mappings")
+        check_names(self.mri_subjects, 'mri_subjects', allow_empty=True)
+        templates = sequence_arg(f"{self.__class__.__name__}.mri_templates", self.mri_templates, allow_none=False, sequence_type=frozenset) | {'fsaverage', 'fsaverage_sym'}
+        # self._mri_subjects holds FreeSurfer directory names (sub- prefix applied), resolved on demand
+        self._mri_subjects = {}
+        for name, mapping in {**self._default_mri_subjects, **self.mri_subjects}.items():
+            if not isinstance(mapping, dict):
+                raise TypeError(f"mri_subjects[{name!r}]={mapping!r}: need a dict mapping subject to MRI subject (or a keydefaultdict)")
+
+            def resolve(subject: str, name: str = name, mapping: dict = mapping) -> str:
+                try:
+                    mri_subject = mapping[subject]
+                except KeyError as error:
+                    if error.args != (subject,):  # a KeyError from inside a keydefaultdict factory is a bug in the mapping, not a missing entry
+                        raise
+                    raise MissingMRISubjectError(f"mri_subjects[{name!r}] has no entry for subject {subject!r}") from None
+                if not isinstance(mri_subject, str):
+                    raise TypeError(f"mri_subjects[{name!r}][{subject!r}]={mri_subject!r}: need an MRI subject name")
+                if mri_subject in templates or mri_subject.startswith('sub-'):
+                    return mri_subject
+                return f'sub-{mri_subject}'
+
+            self._mri_subjects[name] = keydefaultdict(resolve)
 
         # Sensor noise covariance estimates
         check_names(self.noise_covariance, 'noise_covariance', allow_empty=False)
@@ -584,7 +613,7 @@ class Pipeline(StateModel):
         self._derivatives.register(SrcDerivative())
         self._derivatives.register(SourceMorphDerivative())
         self._derivatives.register(FwdDerivative(self._raw, self._references, self._recordings))
-        self._derivatives.register(InvDerivative(self._raw, self._references, self._recordings, self.cache_inv))
+        self._derivatives.register(InvDerivative(self._covs, self._raw, self._references, self._recordings, self.cache_inv))
         self._derivatives.register(AnnotDerivative(self._parcs))
 
         # --- Source-space: epochs/evoked projected to source space ---
@@ -597,7 +626,7 @@ class Pipeline(StateModel):
         self._derivatives.register(TwoStageDataDerivative(self.tests, self._epochs))
         self._derivatives.register(TwoStageLevel1Derivative(self.tests))
         self._derivatives.register(TestResultDerivative(*result_args))
-        self._derivatives.register(TwoStageLevel2Derivative(*result_args))
+        self._derivatives.register(TwoStageLevel2Derivative(*result_args, self._mri_subjects))
 
     def _resolve_derivative(
             self,
@@ -605,7 +634,10 @@ class Pipeline(StateModel):
             options: dict[str, Any] | None = None,
             controls: frozenset[str] | set[str] | tuple[str, ...] = (),
     ) -> Request:
-        return self._derivatives.resolve(name, state=self.state, options=options, controls=controls)
+        ctx = self._derivatives.resolve(name, state=self.state, options=options, controls=controls)
+        if 'mrisubject' in ctx.node._get_key_fields(ctx):
+            self._mrisubject()  # raises for a subject the mri mapping omits
+        return ctx
 
     def _load_derivative(
             self,
@@ -614,11 +646,15 @@ class Pipeline(StateModel):
             view: str | None = None,
             *,
             controls: frozenset[str] | set[str] | tuple[str, ...] = (),
+            path_only: bool = False,
             show_dependencies: bool = False,
     ) -> Any:
+        ctx = self._resolve_derivative(name, options=options, controls=controls)
         if show_dependencies:
-            return self._derivatives.dependency_tree(name, state=self.state, options=options, view=view, controls=controls)
-        return self._resolve_derivative(name, options=options, controls=controls).load(view=view)
+            return ctx.dependency_tree(view=view)
+        if path_only:
+            return ctx.artifact_path
+        return ctx.load(view=view)
 
     def _job_spec(
             self,
@@ -744,7 +780,9 @@ class Pipeline(StateModel):
         field
             Field for which to find values.
         exclude
-            Exclude these values.
+            Exclude these values. For ``mrisubject``, these are the resulting
+            MRI subject names, i.e., directory names with the ``sub-`` prefix
+            (see :attr:`mri_subjects`).
         ...
             State parameters.
         """
@@ -756,13 +794,18 @@ class Pipeline(StateModel):
         if field == 'mrisubject':
             subjects = StateModel.get_field_values(self, 'subject')
             mri_subjects = self._mri_subjects[self.get('mri')]
-            mrisubjects = sorted(mri_subjects[s] for s in subjects)
+            mrisubjects = set()
+            for subject in subjects:
+                try:
+                    mrisubjects.add(mri_subjects[subject])
+                except MissingMRISubjectError:  # a subject the mapping omits has no MRI subject
+                    pass
+            mrisubjects = sorted(mrisubjects)
+            common_brain = self.get('common_brain')
+            if common_brain and common_brain not in mrisubjects:
+                mrisubjects.insert(0, common_brain)
             if exclude:
                 mrisubjects = [s for s in mrisubjects if s not in exclude]
-            common_brain = self.get('common_brain')
-            if common_brain and (not exclude or common_brain not in exclude):
-                mrisubjects.insert(0, common_brain)
-            mrisubjects = ['sub-' + s for s in mrisubjects if (s != common_brain and not s.startswith('sub-'))]
             return mrisubjects
         else:
             return StateModel.get_field_values(self, field, exclude)
@@ -830,20 +873,20 @@ class Pipeline(StateModel):
                 self.set(**{field: value})
                 yield value
 
-    def fix_events(self, ds: Dataset) -> Dataset:
+    def fix_events(self, data: Dataset) -> Dataset:
         """Modify event order or timing
 
         Parameters
         ----------
-        ds
+        data
             A Dataset containing events (with variables as returned by
             :func:`load.mne.events`).
 
         Returns
         -------
-        ds : Dataset
+        data : Dataset
             Should return the modified events dataset. Needs to contain at least
-            the ``i_start`` and ``trigger`` columns.
+            the ``sample`` and ``value`` columns.
 
 
         See Also
@@ -858,7 +901,7 @@ class Pipeline(StateModel):
         and is called *before* adding other variables.
 
         The subject and session the events are from can be determined with
-        ``ds.info['subject']`` and ``ds.info['session']``.
+        ``data.info['subject']`` and ``data.info['session']``.
 
         Calling the original (super-class) method is not necessary.
 
@@ -868,26 +911,26 @@ class Pipeline(StateModel):
 
             class Experiment(Pipeline):
 
-                def fix_events(self, ds):
-                    if ds.info['subject'] == 'S01':
-                        return ds[:-1]
+                def fix_events(self, data):
+                    if data.info['subject'] == 'S01':
+                        return data[:-1]
                     else:
-                        return ds
+                        return data
         """
-        return ds
+        return data
 
-    def label_events(self, ds: Dataset) -> Dataset:
+    def label_events(self, data: Dataset) -> Dataset:
         """Add event labels to events loaded from raw files
 
         Parameters
         ----------
-        ds
+        data
             A Dataset containing events (with variables as returned by
             :func:`load.mne.events`).
 
         Returns
         -------
-        ds : Dataset
+        data : Dataset
             Should return the modified events dataset.
 
         See Also
@@ -901,7 +944,7 @@ class Pipeline(StateModel):
         *after* adding other variables.
 
         The subject and session the events are from can be determined with
-        ``ds.info['subject']`` and ``ds.info['session']``.
+        ``data.info['subject']`` and ``data.info['session']``.
 
         Calling the original (super-class) method is not necessary.
 
@@ -911,14 +954,14 @@ class Pipeline(StateModel):
 
             class Experiment(Pipeline):
 
-                def label_events(self, ds):
+                def label_events(self, data):
                     # assign 'no' to all events
-                    ds[:, 'new'] = 'no'
+                    data[:, 'new'] = 'no'
                     # assign 'yes' to events where value 2 follows value 1
-                    for i in range(1, ds.n_cases):
-                        if ds[i, 'value'] == 2 and ds[i-1, 'value'] == 1:
-                            ds[i, 'new'] = 'yes'
-                    return ds
+                    for i in range(1, data.n_cases):
+                        if data[i, 'value'] == 2 and data[i-1, 'value'] == 1:
+                            data[i, 'new'] = 'yes'
+                    return data
 
         Add events based on separate files. This assumes that the events in
         the recording only indicate trial onsets, and separate files contain
@@ -926,11 +969,11 @@ class Pipeline(StateModel):
 
             class Experiment(Pipeline):
 
-                def label_events(self, ds):
-                    samplingrate = ds.info['raw.samplingrate']
+                def label_events(self, data):
+                    samplingrate = data.info['raw.samplingrate']
                     new_events = []
                     # loop through trials
-                    for sample, value in ds.zip('sample', 'value'):
+                    for sample, value in data.zip('sample', 'value'):
                         # load the event file, assuming that the trigger value
                         # in the data was used to indicate the trial ID
                         trial_events = load.tsv(f'/files/trial_{value}.txt')
@@ -945,22 +988,22 @@ class Pipeline(StateModel):
                     # combine the trials to a single dataset
                     return combine(new_events)
         """
-        return ds
+        return data
 
-    def label_subjects(self, ds: Dataset) -> None:
-        """Label the subjects in ds
+    def label_subjects(self, data: Dataset) -> None:
+        """Label the subjects in data
 
-        Creates a boolean :class:`Var` in ``ds`` for each group marking group
+        Creates a boolean :class:`Var` in ``data`` for each group marking group
         membership.
 
         Parameters
         ----------
-        ds
+        data
             A Dataset with 'subject' entry.
         """
-        subject = ds['subject']
+        subject = data['subject']
         for name, subjects in self._groups.items():
-            ds[name] = Var(subject.isin(subjects))
+            data[name] = Var(subject.isin(subjects))
 
     def label_groups(self, subject: Factor, groups: Sequence[str] | dict) -> Factor:
         """Generate Factor for group membership
@@ -1086,9 +1129,10 @@ class Pipeline(StateModel):
         """Resolve the ``data`` argument into a :class:`DataSpec` for analysis.
 
         :class:`DataSpec` parses the value; this method supplies the default for
-        ``data=None`` and checks the parsed *space* against the ``inv`` state
-        (``inv=''`` → sensor, non-empty → source). Must be called after
-        ``**state`` has been applied so that ``self.get('inv')`` is current.
+        ``data=None`` from the ``inv`` state (``inv=''`` → sensor, non-empty →
+        source). Explicit data selects the space regardless of ``inv`` (nodes
+        do not use ``inv`` for sensor data). Must be called after ``**state``
+        has been applied so that ``self.get('inv')`` is current.
 
         Parameters
         ----------
@@ -1097,15 +1141,10 @@ class Pipeline(StateModel):
             sensor type (``'meg'``/``'mag'``/``'grad'``/``'eeg'``) or
             ``'source'``, optionally with a ``'.mean'``/``'.rms'`` aggregation.
         """
-        source_space = bool(self.get('inv'))
         if data is None:
-            data = 'source' if source_space else self._default_data
+            data = 'source' if self.get('inv') else self._default_data
         spec = DataSpec.coerce(data)
-        if source_space and not spec.source:
-            raise ValueError(f"data={data!r} is sensor-space data, but the analysis is in source space (inv={self.get('inv')!r}); set inv='' for sensor-space analysis")
-        if not source_space and spec.source:
-            raise ValueError(f"data={data!r} is source-space data, but the analysis is in sensor space (inv=''); set a non-empty inverse for source-space analysis")
-        if spec.sensor and spec.string.split('.', 1)[0] == 'sensor':
+        if spec.space == 'sensor':
             raise ValueError(f"data={data!r}: 'sensor' selects all sensor types; specify a single type ('mag', 'grad', 'eeg') for analysis")
         return spec
 
@@ -1123,7 +1162,7 @@ class Pipeline(StateModel):
             tstop: float = None,
             interpolate_bads: Literal[True, False, 'keep'] = False,
             src_baseline: BaselineArg = False,
-            morph: bool = None,
+            morph: bool = False,
             keep_mne: bool = False,
             show_dependencies: bool = False,
             **state,
@@ -1133,11 +1172,6 @@ class Pipeline(StateModel):
 
         Parameters
         ----------
-        subjects
-            Subject(s) for which to load data. Can be a single subject
-            name or a group name such as ``'all'``. ``1`` to use the current
-            subject; ``-1`` for the current group. Default is current subject
-            (or group if ``group`` is specified).
         baseline
             Apply baseline correction using this period. ``True`` (default) to
             use the epoch's baseline specification; ``False`` to not apply
@@ -1148,7 +1182,9 @@ class Pipeline(StateModel):
             type (``'meg'``/``'mag'``/``'grad'``/``'eeg'``), optionally aggregated
             (e.g. ``'eeg.rms'``/``'eeg.mean'``), returns a single :class:`NDVar`;
             ``False`` returns :class:`mne.Epochs` with key ``'epochs'``. In source
-            space (``inv`` set) the source estimates are returned as ``'src'``.
+            space (``inv`` set) the source estimates are returned as ``'src'``;
+            a sensor type, or ``'sensor'`` for all sensor types, loads sensor
+            data regardless of ``inv``.
         reject
             Reject bad trials. If ``True`` (default), bad trials are removed
             from the Dataset. Set to ``False`` to ignore the trial rejection.
@@ -1180,8 +1216,7 @@ class Pipeline(StateModel):
             space only; ``True`` to use the epoch's baseline specification).
         morph
             Morph source estimates to the common brain (source space only;
-            default ``False``, except when loading multiple subjects with
-            ``ndvar=True``).
+            default ``False``).
         keep_mne
             Also include the underlying :class:`mne.Epochs` (sensor space) or
             sensor-space data (source space) in the returned :class:`Dataset`.
@@ -1197,11 +1232,12 @@ class Pipeline(StateModel):
                a non-empty inverse for source space)
 
         """
-        if self.get('inv', **state):  # source space
+        sensor_ndvar = isinstance(ndvar, str) and DataSpec(ndvar).sensor
+        if isinstance(ndvar, str) and not sensor_ndvar:
+            raise ValueError(f"{ndvar=}: to load source estimates use ndvar=True or ndvar=False")
+        if self.get('inv', **state) and not sensor_ndvar:  # source space
             if interpolate_bads or tmin is not None or tmax is not None or tstop is not None:
                 raise ValueError("interpolate_bads/tmin/tmax/tstop are not available for source-space epochs; set inv='' for sensor space")
-            if isinstance(ndvar, str):
-                raise ValueError(f"{ndvar=}: a data-kind ndvar is only valid for sensor-space epochs; in source space use ndvar=True or ndvar=False")
             self._current_source_parc()
             options = {
                 'baseline': baseline,
@@ -1217,8 +1253,10 @@ class Pipeline(StateModel):
             return self._load_derivative('epochs-stc', options=options, show_dependencies=show_dependencies)
 
         # sensor space
+        if morph or src_baseline:
+            raise ValueError(f"{morph=}, {src_baseline=}: morphing and source baseline only apply to source estimates, which need a non-empty inv and ndvar=True or ndvar=False")
         if isinstance(ndvar, str):
-            data = self._resolve_data(ndvar)
+            data = DataSpec(ndvar)
             node_ndvar = 'both' if keep_mne else True
         elif ndvar:
             data = DataSpec('sensor')
@@ -1312,7 +1350,8 @@ class Pipeline(StateModel):
             the :class:`RawFilter` pipes of the current ``raw`` pipeline).
             ``True`` to filter all predictors; ``'continuous'`` to filter only
             time-continuous predictors (those with ``sampling='continuous'``,
-            see :class:`UTSPredictor`).
+            see :class:`UTSPredictor`). The predictor's ``filter_pad``
+            parameter determines the padding.
         name
             Reassign the name of the predictor :class:`NDVar`.
         show_dependencies
@@ -1328,8 +1367,11 @@ class Pipeline(StateModel):
         contents = self._load_derivative('predictor', options={'term': term}, show_dependencies=show_dependencies)
         if show_dependencies:
             return contents
-        x = predictor._generate(contents, tmin, tstep, n_samples, term)
-        x = filter_predictor(x, self._raw, self.get('raw'), filter_x)
+        x = predictor._generate(contents, None, tstep, None, term)
+        x = filter_predictor(x, predictor, term, self._raw, self.get('raw'), filter_x)
+        if tmin is None and n_samples is not None:
+            tmin = x.time.tmin
+        x = pad(x, tmin, nsamples=n_samples, set_tmin=True)
         x.name = term.string if name is None else name
         return x
 
@@ -1355,12 +1397,9 @@ class Pipeline(StateModel):
         """
         if state:
             self.set(**state)
-        # Resolve the data kind against the analysis space (inv state) and the estimator.
         est = self._estimators[estimator]
-        if est.requires_sensor_space:
-            if inv := self.get('inv'):
-                raise ValueError(f"{inv=} for {estimator=}: {estimator} uses sensor data and localizes internally; set inv='' for sensor-space analysis")
-            elif data is not None:
+        if est.requires_sensor_space:  # uses sensor data regardless of inv
+            if data is not None:
                 raise ValueError(f"{data=}: estimator {estimator!r} uses all sensor data; leave data unset")
             data_string = 'sensor'
         else:
@@ -1401,13 +1440,12 @@ class Pipeline(StateModel):
         data
             Sensor-space data *kind* to fit: a sensor type
             (``'meg'``/``'mag'``/``'grad'``/``'eeg'``), optionally aggregated
-            (e.g. ``'eeg.rms'``/``'eeg.mean'``). The default (``None``) uses
-            :attr:`default_data`. The analysis *space* is set by the ``inv``
-            state (``inv=''`` for sensor space; a non-empty inverse for source
-            space); in source space leave ``data`` unset. NCRF requires
-            ``inv=''`` and leaves ``data`` unset. In source space, the ``parc``
-            state masks the source space: sources labeled ``"unknown"`` are
-            excluded.
+            (e.g. ``'eeg.rms'``/``'eeg.mean'``). The default (``None``) follows
+            the ``inv`` state: :attr:`default_data` in sensor space
+            (``inv=''``), source estimates with a non-empty inverse. Sensor
+            data is always fit in sensor space, regardless of ``inv``. In
+            source space, the ``parc`` state masks the source space: sources
+            labeled ``"unknown"`` are excluded.
         samplingrate
             Samplingrate in Hz for the analysis.
         filter_x
@@ -1420,12 +1458,7 @@ class Pipeline(StateModel):
             State parameters.
         """
         options = self._trf_options(x, tstart, tstop, estimator, data, samplingrate, filter_x, state)
-        if show_dependencies:
-            return self._derivatives.dependency_tree('trf', state=self.state, options=options)
-        ctx = self._resolve_derivative('trf', options=options)
-        if path_only:
-            return ctx.artifact_path
-        return ctx.load()
+        return self._load_derivative('trf', options=options, path_only=path_only, show_dependencies=show_dependencies)
 
     def _trf_job_spec(
             self,
@@ -1579,6 +1612,8 @@ class Pipeline(StateModel):
             test: str = None,
             pmin: PMinArg = 'tfce',
             samples: int = 10000,
+            xhemi: bool = False,
+            xhemi_mask: bool = True,
             return_data: bool = False,
             show_dependencies: bool = False,
             **state,
@@ -1625,6 +1660,17 @@ class Pipeline(StateModel):
         samples
             Number of permutations used to determine cluster p-values (see
             ``pmin``).
+        xhemi
+            Test lateralization instead of predictive power: project the metric
+            (difference) maps of both hemispheres onto the left hemisphere of
+            ``fsaverage_sym`` (see :func:`xhemi`) and compare the hemispheres
+            with a related-measures test (a named ``test`` is applied to the
+            ``lh - rh`` difference instead). Surface source space only; the
+            ``fsaverage_sym`` brain has to be in the MRI directory.
+        xhemi_mask
+            For the ``xhemi`` test, only consider sources that are significant
+            in at least one hemisphere in the corresponding test of predictive
+            power (default ``True``).
         return_data
             Return the :class:`Dataset` used for the test together with the
             statistical result.
@@ -1640,6 +1686,10 @@ class Pipeline(StateModel):
         data, result
             With ``return_data=True``, the data used for the test and the
             statistical result.
+
+        See Also
+        --------
+        show_model_test : report section with tables and plots of model tests
         """
         self.set(**state)
         trf_options = self._trf_options(x, tstart, tstop, estimator, data, samplingrate, filter_x, comparison=True)
@@ -1660,6 +1710,8 @@ class Pipeline(StateModel):
             'test': test,
             'pmin': pmin,
             'samples': samples,
+            'xhemi': xhemi,
+            'xhemi_mask': xhemi_mask,
             'return_data': return_data,
         }
         return self._load_derivative('trf-model-test', options=options, show_dependencies=show_dependencies)
@@ -1701,7 +1753,8 @@ class Pipeline(StateModel):
             (e.g. ``'eeg.rms'``/``'eeg.mean'``), returns a single :class:`NDVar`;
             ``False`` returns the :class:`mne.Evoked` objects as ``'evoked'``. In
             source space (``inv`` set) the source estimates are returned as
-            ``'src'``.
+            ``'src'``; a sensor type, or ``'sensor'`` for all sensor types, loads
+            sensor data regardless of ``inv``.
         cat
             Only load data for these cells (cells of model).
         samplingrate
@@ -1717,7 +1770,7 @@ class Pipeline(StateModel):
             space only; ``True`` to use the epoch's baseline specification).
         morph
             Morph source estimates to the common brain (source space only;
-            default ``False``, except when loading multiple subjects with
+            default ``False``, except when loading a group of subjects with
             ``ndvar=True``).
         keep_mne
             Also include the underlying :class:`mne.Evoked` (sensor space) or
@@ -1747,12 +1800,15 @@ class Pipeline(StateModel):
         """
         subject, group = self._process_subject_arg(subjects, state)
         model = self._eval_model(model)
-        if inv := self.get('inv'):  # source space
+        sensor_ndvar = isinstance(ndvar, str) and DataSpec(ndvar).sensor
+        if isinstance(ndvar, str) and not sensor_ndvar:
+            raise ValueError(f"{ndvar=}: to load source estimates use ndvar=True or ndvar=False")
+        if self.get('inv') and not sensor_ndvar:  # source space
             if interpolate_bads:
                 raise ValueError("interpolate_bads not available for source-space data; set inv='' for sensor space")
-            if isinstance(ndvar, str):
-                raise ValueError(f"{ndvar=} with {inv=}: a data-kind ndvar is only valid for sensor-space evoked; in source space use ndvar=True or ndvar=False")
             self._current_source_parc()
+            if morph is None:
+                morph = group is not None and bool(ndvar)
             options = {
                 'model': model,
                 'baseline': baseline,
@@ -1769,8 +1825,10 @@ class Pipeline(StateModel):
             return self._load_derivative('evoked-stc', options=options, show_dependencies=show_dependencies)
 
         # sensor space
+        if morph or src_baseline:
+            raise ValueError(f"{morph=}, {src_baseline=}: morphing and source baseline only apply to source estimates, which need a non-empty inv and ndvar=True or ndvar=False")
         if isinstance(ndvar, str):
-            data = self._resolve_data(ndvar)
+            data = DataSpec(ndvar)
             node_ndvar = 'both' if keep_mne else True
         elif ndvar:
             data = DataSpec('sensor')
@@ -1875,11 +1933,8 @@ class Pipeline(StateModel):
         """
         raw_name = self.get('raw', **state)
         ica_raw_name = self._raw.ica_name(raw_name)
-        state = {**self.state, 'raw': ica_raw_name}
         controls = {REINDEX_ICA} if accept_stale else ()
-        if show_dependencies:
-            return self._derivatives.dependency_tree(ica_input_name(ica_raw_name), state=state, controls=controls)
-        return self._derivatives.resolve(ica_input_name(ica_raw_name), state=state, controls=controls).load()
+        return self._load_derivative(ica_input_name(ica_raw_name), controls=controls, show_dependencies=show_dependencies)
 
     def load_inv(
             self,
@@ -2021,15 +2076,15 @@ class Pipeline(StateModel):
             epoch_params = self._epochs[epoch]
             if len(epoch_params.tasks) != 1:
                 raise ValueError(f"{epoch=}: epoch has multiple tasks")
+            ds = self.load_epochs(epoch=epoch, reject=False, decim=1, ndvar='sensor', show_dependencies=show_dependencies, **state)
             if show_dependencies:
-                return self.load_epochs(epoch=epoch, reject=False, decim=1, show_dependencies=True, **state)
-            ds = self.load_epochs(epoch=epoch, reject=False, decim=1, **state)
+                return ds
             key = ds.info['sensor_types'][0]
             data = concatenate(ds[key])
         else:
+            data = self.load_raw(ndvar=True, show_dependencies=show_dependencies, **state)
             if show_dependencies:
-                return self.load_raw(ndvar=True, show_dependencies=True, **state)
-            data = self.load_raw(ndvar=True, **state)
+                return data
         n_corr = neighbor_correlation(data)
         if return_data:
             return data, n_corr
@@ -2223,7 +2278,7 @@ class Pipeline(StateModel):
             data: str = None,
             baseline: BaselineArg = True,
             smooth: float = None,
-            src_baseline: BaselineArg = None,
+            src_baseline: BaselineArg = False,
             samplingrate: int = None,
             return_data: bool = False,
             show_dependencies: bool = False,
@@ -2253,17 +2308,17 @@ class Pipeline(StateModel):
             number ≥ ``samples`` the cached version is returned, otherwise the
             test is recomputed.
         data
-            Data *kind* to test (the analysis *space* is set by the ``inv``
-            state: ``inv=''`` for sensor space, a non-empty inverse for source
-            space). The default (``None``) uses :attr:`default_data` in sensor
-            space, or the full source estimates in source space. Examples:
+            Data *kind* to test. The default (``None``) follows the ``inv``
+            state: :attr:`default_data` in sensor space (``inv=''``), the full
+            source estimates with a non-empty inverse. Sensor data is always
+            tested in sensor space, regardless of ``inv``. Examples:
 
             - ``None`` with ``inv`` set: spatio-temporal test in source space.
             - ``None`` with ``inv=''``: spatio-temporal test in sensor space
               (using :attr:`default_data`, e.g. ``'meg'`` or ``'eeg'``).
             - ``'source.mean'`` with ``inv`` set: ROI mean time course.
-            - ``'eeg.rms'`` with ``inv=''``: RMS across the EEG sensors.
-            - ``'eeg'`` with ``inv=''``: spatio-temporal test of EEG sensors.
+            - ``'eeg.rms'``: RMS across the EEG sensors.
+            - ``'eeg'``: spatio-temporal test of EEG sensors.
 
         baseline
             Apply baseline correction using this period in sensor space.
@@ -2320,7 +2375,7 @@ class Pipeline(StateModel):
             return result
         elif isinstance(test_obj, TwoStageTest):
             raise NotImplementedError("Data for two-stage test")
-        data_options = {key: value for key, value in options.items() if key != 'disconnect_labels'}
+        data_options = {key: options[key] for key in TEST_DATA_OPTION_NAMES}
         data = self._load_derivative('evoked-test-data', options=data_options)
         return data, result
 
@@ -2523,7 +2578,9 @@ class Pipeline(StateModel):
             Load data from this :ref:`state-epoch` for visualization during
             component selection (does not affect the ICA components themselvs).
             If unspecified, the default is to load the data form the entire
-            :ref:`state-task` that the ICA is based on.
+            :ref:`state-task` that the ICA is based on. For a
+            :class:`pipeline.RawICA` step with ``per_task=True``, the epoch's
+            task selects the ICA (the epoch can not combine several tasks).
         samplingrate
             Samplingrate in Hz for the visualization (set to a lower value to
             improve GUI performance; for raw data, the default is ~100 Hz, for
@@ -2533,7 +2590,8 @@ class Pipeline(StateModel):
         task
             One or more tasks for which to plot the raw data (this parameter
             can not be used together with ``epoch``; default is the task used
-            for ICA estimation).
+            for ICA estimation). For a :class:`pipeline.RawICA` step with
+            ``per_task=True``, this is a single task and selects the ICA.
         ...
             State parameters.
 
@@ -2548,20 +2606,32 @@ class Pipeline(StateModel):
             ...
         """
         debug = state.pop('debug', False)
+        if task is not None:
+            if epoch is not None:
+                raise TypeError(f"{task=} with {epoch=}")
+            task = sequence_arg('task', task)
+        raw_name = self.get('raw', **state)
+        pipe = self._raw.ica_pipe(raw_name)
+        if pipe.per_task:  # one ICA per task: the epoch or task selects the ICA
+            if epoch is not None:
+                if epoch in self._epochs and len(self._epochs[epoch].tasks) != 1:
+                    raise ValueError(f"{epoch=} contains data from tasks {enumeration(self._epochs[epoch].tasks)}, but the ICA {pipe.name!r} is estimated separately for each task (per_task=True); use an epoch with a single task")
+                state['epoch'] = epoch  # sets task (and run) through the state; an unknown epoch is reported by set()
+            elif task is not None:
+                if len(task) != 1:
+                    raise ValueError(f"{task=}: the ICA is estimated separately for each task (per_task=True), specify a single task")
+                state['task'] = task[0]
         # ICA
         path = self.make_ica(**state)  # sets raw to ica-raw
         # display data
         subject = self.get('subject')
         ica_name = self.get('raw')
-        pipe = self._raw.ica_pipe(ica_name)
         bads = self._load_derivative(raw_node_name(ica_name), options={'noise': False}, view='bads')
         labeled_events = None
         if epoch is None:
-            if task is None:
-                task = pipe.task
-            else:
-                task = sequence_arg('task', task)
             ctx = self._resolve_derivative(ica_input_name(ica_name))
+            if task is None:
+                task = pipe.fit_tasks(ctx)
             raw = ctx.node.load_concatenated_source_raw(ctx, task, preload=False)
             decim = decim_param(samplingrate, decim, None, raw.info, minimal=True)
             info = raw.info
@@ -2578,11 +2648,9 @@ class Pipeline(StateModel):
                         event_dss.append(ds_t)
                         offset += (ds_t.info['raw.last_samp'] - ds_t.info['raw.first_samp'] + 1) / ds_t.info['raw.samplingrate']
                 labeled_events = combine(event_dss, incomplete='fill in')
-        elif task is not None:
-            raise TypeError(f"{task=} with {epoch=}")
         else:
             with self._temporary_state:
-                ds = self.load_epochs(ndvar=False, epoch=epoch, reject=False, raw=pipe.source, samplingrate=samplingrate, decim=decim)
+                ds = self.load_epochs(ndvar=False, epoch=epoch, reject=False, raw=pipe.source, samplingrate=samplingrate, decim=decim, inv='')
                 epochs = ds['epochs']
                 if isinstance(epochs, Datalist):
                     for epoch_ in epochs:
@@ -2666,6 +2734,10 @@ class Pipeline(StateModel):
 
             >>> for subject in e:
             ...     e.make_ica()
+
+        For a :class:`pipeline.RawICA` step with ``per_task=True``, the ICA is
+        computed for the current :ref:`state-task`; to precompute all of them
+        iterate over ``e.iter(('subject', 'task'))``.
 
         If an existing ICA file is stale, that means Eelbrain can still see
         the file but can no longer confirm that it was created from the
@@ -2962,10 +3034,9 @@ class Pipeline(StateModel):
 
         state_ = self._fields
         subjects_dir = str(self.root / MRI_SDIR)
+        subject = self._mrisubject()
         if (not plot_on_scaled_common_brain) and is_fake_mri(self.root / mri_dir(state_)):
             subject = self.get('common_brain')
-        else:
-            subject = self.get('mrisubject')
 
         kwa = self._surfer_plot_kwargs(surf, views, foreground, background, None, hemi)
         brain = plot.brain.annot(parc_name, subject, borders=borders, alpha=alpha, w=w, h=h, axw=axw, axh=axh, subjects_dir=subjects_dir, **kwa)
@@ -3010,11 +3081,9 @@ class Pipeline(StateModel):
         brain_args['subjects_dir'] = str(self.root / MRI_SDIR)
 
         # find subject
+        mrisubject = self._mrisubject()
         if common_brain and is_fake_mri(self.root / mri_dir(state_)):
             mrisubject = self.get('common_brain')
-            self.set(mrisubject=mrisubject, match=False)
-        else:
-            mrisubject = self.get('mrisubject')
 
         return Brain(mrisubject, **brain_args)
 
@@ -3048,8 +3117,9 @@ class Pipeline(StateModel):
         self.set(**state)
         with self._temporary_state:
             raw = self.load_raw(raw='raw')
-        state_ = self._fields
-        fig = mne.viz.plot_alignment(raw.info, self.root / trans_file_path(state_, datatype=self._datatype), self.get('mrisubject'), self.root / MRI_SDIR, surfaces, meg=meg, dig=dig, interaction='terrain')
+        mrisubject = self._mrisubject()
+        trans = self.root / trans_file_path(self._fields, datatype=self._datatype)
+        fig = mne.viz.plot_alignment(raw.info, trans, mrisubject, self.root / MRI_SDIR, surfaces, meg=meg, dig=dig, interaction='terrain')
         if parallel:
             fig.plotter.enable_parallel_projection()
         return fig
@@ -3077,7 +3147,7 @@ class Pipeline(StateModel):
             for subject in self.iter_range(s_start, s_stop):
                 cov = self.load_cov()
                 picks = np.arange(len(cov.ch_names))
-                ds = self.load_evoked(baseline=True, ndvar=False)
+                ds = self.load_evoked(baseline=True, ndvar=False, inv='')
                 whitened_evoked = mne.whiten_evoked(ds[0, 'evoked'], cov, picks)
                 gfp = whitened_evoked.data.std(0)
 
@@ -3171,7 +3241,7 @@ class Pipeline(StateModel):
             plots = []
             vlim = []
             for subject in self.iter(group=group):
-                ds = self.load_evoked(baseline=baseline, model=model)
+                ds = self.load_evoked(baseline=baseline, ndvar='sensor', model=model)
                 y = sensor_data.response_key(ds)
                 title = f"{subject} {epoch} {model_name}"
                 p = plot.TopoButterfly(y, model or None, data=ds, axh=h, name=title, run=False)
@@ -3212,7 +3282,7 @@ class Pipeline(StateModel):
                 out.extend(plots)
             right_of = out[2]
         else:
-            ds = self.load_evoked(subject_arg, baseline=baseline, inv='', model=model)
+            ds = self.load_evoked(subject_arg, baseline=baseline, ndvar='sensor', model=model)
             out = [ds]
             right_of = None
         if sns:
@@ -3265,6 +3335,89 @@ class Pipeline(StateModel):
         if subtract_mean:
             raw -= raw.mean('time')
         return plot.TopoButterfly(raw, w=0, h=3, xlim=xlim, vmax=vmax, name=name)
+
+    def show_partitions(
+            self,
+            estimator: str = None,
+            partitions: int = None,
+            split: Literal['case', 'time', 'within-case'] = None,
+            scheme: Literal['k-fold', 'walk-forward'] = None,
+            validate: float = None,
+            test: int = None,
+            min_section: float = None,
+            **kwargs,
+    ) -> plot.DataSplit:
+        """Visualize how the data of an epoch is partitioned for cross-validation
+
+        Specify an ``estimator`` to show how that estimator partitions the
+        data, or specify cross-validation parameters to explore how they
+        would partition the data.
+
+        Parameters
+        ----------
+        estimator
+            Name of an estimator in :attr:`estimators`: show the partitions
+            that this estimator uses. Can not be combined with the
+            cross-validation parameters.
+        partitions
+            Number of partitions to divide the data into (default 5).
+        split
+            How to form partitions (default ``'time'``).
+        scheme
+            Which partitions are used for training when a partition is held
+            out (default ``'k-fold'``).
+        validate
+            Size of each validation set.
+        test
+            Number of partitions in each test set (0 or 1; default 1).
+        min_section
+            Minimum duration (in seconds) of the pieces left when a case is cut.
+        ...
+            State parameters; other parameters are plotting parameters (see
+            :class:`eelbrain.plot.DataSplit` and :ref:`general-layout-parameters`).
+
+        See Also
+        --------
+        eelbrain.plot.preview_partitions : preview partitions independently of an experiment
+
+        Notes
+        -----
+        The cross-validation parameters, and their defaults, are those of
+        :func:`eelbrain.split_data`, which are also the defaults of the
+        :class:`Boosting` estimator. The defaults of :class:`NCRF` differ:
+
+         - :func:`eelbrain.split_data` and :class:`Boosting`: ``partitions=5, split='time', scheme='k-fold', test=1``
+         - :class:`NCRF`: ``partitions=4, split='within-case', scheme='walk-forward', validate=0.05, test=0`` (NCRF never uses a test set)
+
+        The plot shows the cases of the current epoch as they enter :meth:`load_trf`
+        (i.e., after epoch rejection).
+        """
+        split_args = {'partitions': partitions, 'split': split, 'scheme': scheme, 'validate': validate, 'test': test, 'min_section': min_section}
+        specified = {key: value for key, value in split_args.items() if value is not None}
+        if estimator is None:
+            concatenate_cases = False
+            split_args = {**Boosting()._split_args, **specified}
+        else:
+            if specified:
+                raise TypeError(f"{estimator=} with {', '.join(specified)}: specify either an estimator or cross-validation parameters")
+            est = self._estimators[estimator]
+            split_args = est._split_args
+            concatenate_cases = est._concatenate_cases
+        state = {key: kwargs.pop(key) for key in list(kwargs) if key in self._fields}
+        if state:
+            self.set(**state)
+        ctx = self._resolve_derivative('epoch-events')
+        ds = ctx.load()
+        tmin, tmax, tstop, decim, variable_tmax = self._epochs[self.get('epoch')]._extraction_parameters(ds, ctx.options)
+        if tstop is None:
+            tstop = tmax + decim / ds.info['raw.samplingrate']  # tmax is the last sample
+        if variable_tmax:
+            durations = list(tstop.x - tmin)
+        else:
+            durations = [tstop - tmin] * ds.n_cases
+        if concatenate_cases:
+            durations = [sum(durations)]
+        return plot.preview_partitions(durations, **split_args, **kwargs)
 
     def set(self, subject: str = None, **state):
         """
@@ -3472,10 +3625,17 @@ class Pipeline(StateModel):
         mri = fields['mri']
         if subject == '*' or mri == '*':
             return '*'
-        mrisubject = self._mri_subjects[mri][subject]
-        if mrisubject == self.get('common_brain') or mrisubject.startswith('sub-'):
-            return mrisubject
-        return 'sub-' + mrisubject
+        try:
+            return self._mri_subjects[mri][subject]
+        except MissingMRISubjectError:  # a subject the mapping omits can still be iterated over, see _mrisubject
+            return ''
+
+    def _mrisubject(self) -> str:
+        "The current MRI subject; raises for a subject the mri mapping omits (whose mrisubject is empty, see _update_mrisubject)"
+        mrisubject = self.get('mrisubject')
+        if not mrisubject:  # a failed lookup is not cached, so this re-raises the mapping's MissingMRISubjectError
+            return self._mri_subjects[self.get('mri')][self.get('subject')]
+        return mrisubject
 
     def _update_task(self, fields: dict) -> str | None:
         epoch = fields['epoch']
@@ -3856,6 +4016,122 @@ class Pipeline(StateModel):
         """
         return self._eval_trf_x(x).term_table()
 
+    def show_model_test(
+            self,
+            x: str | dict[str, str],
+            brain_view: Sequence[float] = None,
+            axw: float = None,
+            surf: str = 'inflated',
+            cortex: Any = ((1.00,) * 3, (.4,) * 3),
+            sig: bool = True,
+            heading: fmtxt.FMTextArg = None,
+            caption: fmtxt.FMTextArg = None,
+            vmax: float = None,
+            cmap: str = None,
+            alpha: float = 1.,
+            view: str | Sequence[str] = 'lateral',
+            xhemi: bool = False,
+            xhemi_mask: bool = True,
+            **test_args,
+    ) -> fmtxt.Section | fmtxt.FMText:
+        """Report section for one or several model tests
+
+        The section contains a table with the test results and, for
+        mass-univariate tests, a plot of the (significant) effects: brain
+        plots for source-space data, topographic maps for sensor-space data.
+
+        Parameters
+        ----------
+        x
+            Model comparison (see :meth:`load_model_test`), or dictionary with
+            labeled comparisons ``{label: comparison}``.
+        brain_view
+            Parallel view parameters for the brain plots ``(forward [mm], up
+            [mm], scale)`` (see
+            :meth:`~plot._brain_object.Brain.set_parallel_view`).
+        axw
+            Width of each brain image or topomap in inches.
+        surf
+            FreeSurfer surface to plot.
+        cortex
+            Brain color scheme (see
+            :meth:`plot.brain.SequencePlotter.set_brain_args`).
+        sig
+            Mask the effect maps by significance (default ``True``); a row of
+            brain plots is omitted when none of its tests is significant.
+        heading
+            Heading for the report section (without a heading, the content is
+            returned without a section).
+        caption
+            Caption for the model-test table.
+        vmax
+            Colormap range.
+        cmap
+            Colormap.
+        alpha
+            Alpha of the colormap (brain plots).
+        view
+            Brain view(s) to plot.
+        xhemi
+            Add a test of lateralization (see :meth:`load_model_test`) for
+            each comparison, as a second table and a second brain plot.
+        xhemi_mask
+            For the ``xhemi`` test, only consider sources that are significant
+            in the test of predictive power (see :meth:`load_model_test`);
+            comparisons without any significant source get no lateralization
+            test.
+        ...
+            Parameters for :meth:`load_model_test` (including ``tstart``,
+            ``tstop``, ``data`` and state parameters).
+
+        See Also
+        --------
+        load_model_test : load the results of a single model test
+        """
+        if unsupported := {'return_data', 'show_dependencies'}.intersection(test_args):
+            raise TypeError(f"show_model_test does not support {', '.join(sorted(unsupported))}")
+        if isinstance(x, str):
+            x = {x: x}
+        ress = {label: self.load_model_test(comparison, **test_args) for label, comparison in x.items()}
+        ress_hemi = {}
+        if xhemi:
+            for label, comparison in x.items():
+                try:
+                    ress_hemi[label] = self.load_model_test(comparison, xhemi=True, xhemi_mask=xhemi_mask, **test_args)
+                except NoSignificantSourceError:
+                    pass  # no significant source to test for lateralization
+
+        if heading is None:
+            doc = fmtxt.FMText()
+        else:
+            doc = fmtxt.Section(heading)
+        if caption is None:
+            caption = 'Test of predictive power' if xhemi else 'Model test'
+        tables = [report.result_table(ress, caption=caption)]
+        if ress_hemi:
+            tables.append(report.result_table(ress_hemi, caption='Test of lateralization'))
+        doc.append(fmtxt.Figure(fmtxt.FloatingLayout(tables)))
+
+        res = next(iter(ress.values()))
+        if not isinstance(res, NDTest):  # univariate: nothing to plot
+            return doc
+        elif isinstance(res, MultiEffectNDTest):
+            raise NotImplementedError("show_model_test: plots for multi-effect tests")
+        if res.p.has_dim('source'):
+            panels = []
+            for ress_i in filter(None, (ress, ress_hemi)):
+                if sig and all(res_i.p.min() > 0.05 for res_i in ress_i.values()):
+                    continue
+                panel = report.source_brain_table(ress_i, brain_view=brain_view, axw=axw, surf=surf, cortex=cortex, sig=sig, vmax=vmax, cmap=cmap, alpha=alpha, view=view)
+                panels.append(panel.image(close=True))
+            if panels:
+                doc.append(fmtxt.Figure(panels))
+        elif res.p.has_dim('sensor'):
+            doc.append(report.sensor_topomaps(ress, axw=axw, vmax=vmax, cmap=cmap, sig=sig))
+        else:
+            raise NotImplementedError(f"Model test with dims {res.p.dimnames}")
+        return doc
+
     def show_raw_info(self, **state) -> fmtxt.Table | None:
         """Display the selected pipeline for raw processing
 
@@ -3870,31 +4146,33 @@ class Pipeline(StateModel):
 
         # pipe-specific
         if isinstance(pipe, RawICA):
+            # one row per combination of the ICA's key fields that vary in this experiment
+            fields = tuple(field for field in pipe.ica_key_fields() if field == 'subject' or len(self._field_values.get(field, ())) > 1)
             rows = []
-            for subject in self:
+            for key in self.iter(fields):
                 ctx = self._resolve_derivative(ica_input_name(raw))
                 status = ctx.load(view='status')
                 if status == 'ok':
                     ica = ctx.load()
-                    rows.append((subject, ica.n_components_, len(ica.exclude)))
+                    rows.append((key, ica.n_components_, len(ica.exclude)))
                 elif status == 'missing-ica':
-                    rows.append((subject, "No ICA-file", -1))
+                    rows.append((key, "No ICA-file", -1))
                 elif status == 'missing-raw':
-                    rows.append((subject, "No data", -1))
+                    rows.append((key, "No data", -1))
                 else:
                     raise RuntimeError(f"{status=}")
 
             n_selected = [row[-1] for row in rows]
             mark_unselected = any(n_selected) and not all(n_selected)
 
-            table = fmtxt.Table('lrr' + 'r' * mark_unselected)
-            table.cells('Subject', 'n components', 'reject')
+            table = fmtxt.Table('l' * len(fields) + 'rr' + 'r' * mark_unselected)
+            table.cells(*(field.capitalize() for field in fields), 'n components', 'reject')
             if mark_unselected:
                 table.cell('*')
                 table.caption("*: ICA with no rejected components")
             table.midrule()
-            for subject, n, n_selected in rows:
-                table.cells(subject, n)
+            for key, n, n_selected in rows:
+                table.cells(*key, n)
                 if not isinstance(n, str):
                     table.cell(n_selected)
                     if mark_unselected and n_selected == 0:
@@ -4022,7 +4300,7 @@ class Pipeline(StateModel):
     def show_subjects(
             self,
             raw: bool = False,
-            mri: bool = None,
+            mri: bool | str | None = None,
             mrisubject: bool = False,
             caption: str | bool = True,
             asds: bool = False,
@@ -4036,7 +4314,9 @@ class Pipeline(StateModel):
             Display which raw input files exist.
         mri
             Add a column specifying whether the subject is using a scaled MRI
-            or whether it has its own MRI.
+            or whether it has its own MRI. A string selects the
+            :attr:`mri_subjects` mapping (the ``mri`` state) and adds the
+            column.
         mrisubject
             Add a column showing the MRI subject corresponding to each subject.
         caption
@@ -4077,7 +4357,9 @@ class Pipeline(StateModel):
                 raw_list.append(', '.join(basenames))
             if mri:
                 subject_mri_dir = str(self.root / mri_dir(self._fields))
-                if not exists(subject_mri_dir):
+                if not mrisubject_:
+                    mri_list.append('*not mapped')
+                elif not exists(subject_mri_dir):
                     mri_list.append('*missing')
                 elif is_fake_mri(subject_mri_dir):
                     subjects_dir = str(self.root / MRI_SDIR)

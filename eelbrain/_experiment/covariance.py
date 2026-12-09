@@ -205,7 +205,7 @@ class Covariance(Configuration):
     default ever produces are regularized.
     """
 
-    DICT_ATTRS = ('method', 'max_condition')
+    CACHE_ATTRS = ('method', 'max_condition')
 
     def __init__(
             self,
@@ -279,7 +279,7 @@ class EpochCovariance(Covariance):
         :class:`Covariance` for details.
     """
 
-    DICT_ATTRS = (*Covariance.DICT_ATTRS, 'epoch', 'keep_sample_mean')
+    CACHE_ATTRS = (*Covariance.CACHE_ATTRS, 'epoch', 'keep_sample_mean')
 
     def __init__(
             self,
@@ -383,7 +383,7 @@ class CovDerivative(Derivative[mne.Covariance]):
         }
 
     def dependency_fingerprint(self, ctx: Request, view: str | None = None) -> dict[str, Any]:
-        cov = {key: value for key, value in self._covs[ctx.state['cov']]._as_dict().items() if key != 'max_condition'}
+        cov = {key: value for key, value in self._covs[ctx.state['cov']]._cache_form_().items() if key != 'max_condition'}
         fingerprint = {'cov': cov, 'source_reference_add': self._references['average'].add}
         ctx.ensure()  # the stored metadata describes the current covariance only once it is up to date
         regularization = ctx.artifact_metadata.get('regularization')

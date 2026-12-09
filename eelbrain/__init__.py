@@ -27,10 +27,11 @@ from ._ndvar.edge_detector import edge_detector
 from ._ndvar.gammatone import gammatone_bank
 from ._ndvar.uts import pad
 from ._stats.testnd import NDTest, MultiEffectNDTest
-from ._trf._boosting import boosting, BoostingResult
+from ._trf._boosting import boosting, BoostingResult, ExecutionContext
 from ._trf._predictors import epoch_impulse_predictor, event_impulse_predictor
-from ._trf.shared import Splits
+from ._trf.shared import Split, Splits, split_data
 from ._utils import set_log_level
+from ._utils.basic import keydefaultdict
 from ._utils.system import system_info
 
 from . import datasets
@@ -42,13 +43,19 @@ from . import save
 from . import table
 from . import test
 from . import testnd
+from . import trf
 
 from .fmtxt import Report
 
-from importlib.metadata import version
-
 try:
-    __version__ = version("eelbrain")
-except Exception:
-    __version__ = "0.0.0"
-del version
+    # Written by setuptools_scm when the package is built
+    from ._version import __version__
+except ImportError:
+    # Source tree that has never been built
+    from importlib.metadata import version
+
+    try:
+        __version__ = version("eelbrain")
+    except Exception:
+        __version__ = "0.0.0"
+    del version

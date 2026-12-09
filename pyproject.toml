@@ -1,7 +1,7 @@
 [build-system]
 requires = [
     "setuptools >= 70.1.0",
-    "setuptools_scm >= 6.2",
+    "setuptools_scm >= 9.2",  # [tool.setuptools_scm.scm.git]
     "numpy >= 2,< 3",  # build code 2.0 and 1.x compatible
     "cython >= 3",
 ]
@@ -24,14 +24,13 @@ classifiers = [
 dependencies = [
   'appnope',
   'colormath >= 2.1',
+  'h5io',  # for mne.SourceMorph.save()
   'keyring >= 5',
-  'libclang',
   'matplotlib >= 3.6',
   'mne >= 1.13',
   'nibabel >= 2.5',
   'numpy >= 1.20',
   'pillow',
-  'psutils',
   'pymatreader',
   'pyparsing >= 3',
   'scipy >= 1.5',
@@ -104,7 +103,7 @@ test-requires = [
 ]
 test-command = [
   "python -c \"import eelbrain; v = eelbrain.__version__; assert v != '0.0.0' and v[0].isdigit(), f'Bad version: {v!r}'\"",
-  "pytest -m \"not (slow or framework_build or file_test)\" -rsx -v --pyargs eelbrain --cov eelbrain --cov-report=xml:{project}/coverage.xml",
+  "pytest -m \"not (slow or gui or file_test)\" -rsx -v --pyargs eelbrain --cov eelbrain --cov-report=xml:{project}/coverage.xml",
 ]
 
 [tool.cibuildwheel.linux]
@@ -148,7 +147,7 @@ spaces_before_inline_comment = 2
 trailing_comma_inline_array = true
 
 [project.scripts]
-eelbrain-gui = "eelbrain._experiment.gui:main"
+eelbrain = "eelbrain._experiment.gui:main"
 
 [project.urls]
 documentation = 'https://eelbrain.readthedocs.io'
@@ -163,3 +162,8 @@ include-package-data = false
 include = ['eelbrain*']
 
 [tool.setuptools_scm]
+version_file = "eelbrain/_version.py"
+
+[tool.setuptools_scm.scm.git]
+# Only consider version tags (the default pattern is '*[0-9]*')
+describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--match", "v[0-9]*"]

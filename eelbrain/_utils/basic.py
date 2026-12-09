@@ -2,7 +2,7 @@
 "A few basic operations needed throughout Eelbrain"
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import fields
 import functools
 import inspect
 import logging
@@ -216,17 +216,6 @@ def deprecate_kwarg(
     return _decorator
 
 
-def deprecate_ds_arg(func):
-    """Backwards compatibility and deprecation for the `ds` parameter (renamed to `data`)"""
-    @functools.wraps(func)
-    def new(*args, ds=None, **kwargs):
-        if ds is not None:
-            warn("The `ds` argument has been renamed to `data`. `ds` will stop working in Eelbrain 0.41.", DeprecationWarning)
-            kwargs['data'] = ds
-        return func(*args, **kwargs)
-    return new
-
-
 def log_level(arg):
     """Convert string to logging module constant"""
     if isinstance(arg, int):
@@ -294,8 +283,8 @@ def intervals(seq, first=None):
         last = item
 
 
-@dataclass
 class PickleableDataClass:
+    "Pickle a dataclass by its fields, so that fields added later get their default when loading older pickles"
 
     def __getstate__(self) -> dict:
         return {f.name: getattr(self, f.name) for f in fields(self)}
@@ -324,7 +313,27 @@ def n_decimals(number):
 
 
 class keydefaultdict(defaultdict):  # noqa
-    "http://stackoverflow.com/a/2912455/166700"
+    """Dictionary whose missing entries are generated as a function of the key
+
+    Parameters
+    ----------
+    default_factory : callable
+        Function that produces the value for a missing ``key``, called as
+        ``default_factory(key)``; the value is stored in the dictionary.
+
+    Examples
+    --------
+    An MRI-subject mapping for :attr:`~eelbrain.pipeline.Pipeline.mri_subjects`
+    that scales the template brain for every subject::
+
+        >>> mri_subjects = keydefaultdict(lambda subject: f'{subject}-scaled')
+        >>> mri_subjects['S001']
+        'S001-scaled'
+
+    Notes
+    -----
+    Based on http://stackoverflow.com/a/2912455/166700
+    """
 
     def __missing__(self, key):
         if self.default_factory is None:

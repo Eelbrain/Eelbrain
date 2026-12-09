@@ -4,9 +4,10 @@ import itertools
 import json
 import logging
 from os.path import join, exists, relpath
-from os import remove
+from os import remove, utime
 from pathlib import Path
 import shutil
+from tempfile import mkdtemp
 import tomllib
 from unittest.mock import patch
 import pytest
@@ -18,6 +19,7 @@ import numpy as np
 from numpy.testing import assert_allclose, assert_almost_equal, assert_array_equal
 
 from eelbrain import *
+from eelbrain import gui
 from eelbrain.pipeline import *
 from eelbrain._exceptions import ConfigurationError
 from eelbrain._experiment.covariance import EpochCovariance
@@ -28,7 +30,7 @@ from eelbrain._experiment.pathing import BIDS_ENTITY_KEYS, LOG_DIR, ica_file_pat
 from eelbrain._experiment.preprocessing import RawFilterElliptic, ica_input_name, raw_node_name
 from eelbrain._experiment.data import DataSpec
 from eelbrain._experiment.variable_def import EvalVar, LabelVar, Variables
-from eelbrain.testing import assert_dataobj_equal, requires_mne_sample_data
+from eelbrain.testing import assert_dataobj_equal, hide_plots, requires_mne_sample_data
 
 
 def _test_result_manifest_path(
@@ -85,13 +87,29 @@ def _samples_template(
         mris: bool = False,
         pick: str = 'mag',
 ) -> Path:
-    "Session-cached bare dataset template for one setup configuration"
+    """Session-cached dataset template for one setup configuration
+
+    Templates for the standard single-task dataset additionally contain the
+    cached ``tsss`` and ``1-40`` raw derivatives of :class:`SampleExperiment`,
+    which most tests start from, and with ``mris`` the ``ico-2`` source space.
+    The derivative cache is root-relative and ``copytree`` preserves mtimes, so
+    each test's copy starts with cache hits.
+    """
     key = (n_subjects, n_tasks, n_segments, n_runs, mris, pick)
     if key not in cache:
-        template = template_dir / f'template-{len(cache)}'
-        template.mkdir()
+        template = Path(mkdtemp(prefix='template-', dir=template_dir))  # unique, so that a failed build does not block later templates
         datasets.setup_samples_experiment(template, n_subjects, n_tasks, n_segments, n_runs, mris, pick=pick)
-        cache[key] = template / 'SampleExperiment'
+        root = template / 'SampleExperiment'
+        if (n_tasks, n_runs, pick) == (1, 1, 'mag'):
+            from eelbrain._experiment.tests.sample_experiment import SampleExperiment
+
+            set_log_level('warning', 'mne')
+            e = SampleExperiment(root)
+            for _ in e:
+                e.load_raw(raw='1-40')
+                if mris:
+                    e.load_src(src='ico-2')
+        cache[key] = root
     return cache[key]
 
 
@@ -129,7 +147,7 @@ def samples_experiment(_samples_templates, tmp_path):
 def samples_trf_experiment(_samples_templates, tmp_path):
     """Configured :class:`SampleTRF` experiments backed by a warmed session template.
 
-    Like ``samples_experiment(n_subjects=1, n_segments=4)``, but the
+    Like ``samples_experiment(n_subjects=1)``, but the
     session-cached template additionally contains the ``{stim}~env.pickle``
     UTS predictor files (one 60-sample random time series per ``modality``
     stimulus, at the epochs' native tstep) and the derived raw/epoch artifacts
@@ -152,7 +170,7 @@ def samples_trf_experiment(_samples_templates, tmp_path):
         set_log_level('warning', 'mne')
         if 'trf' not in cache:
             base = _samples_template(template_dir, cache, n_subjects=1)
-            template = template_dir / f'template-{len(cache)}' / 'SampleExperiment'
+            template = Path(mkdtemp(prefix='template-', dir=template_dir)) / 'SampleExperiment'
             shutil.copytree(base, template)
             e = SampleTRF(template)
             e.set(**state)
@@ -179,7 +197,7 @@ def test_sample(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=3, n_segments=2, mris=True)
+    root = samples_experiment(mris=True)
     e = SampleExperiment(root)
 
     assert e.get('raw') == '1-40'
@@ -208,11 +226,11 @@ def test_sample(samples_experiment):
     # events
     e.set('R0001', epoch_rejection='')
     ds = e.load_selected_events(epoch='target')
-    assert ds.n_cases == 39
+    assert ds.n_cases == 76
     ds = e.load_selected_events(epoch='auditory')
-    assert ds.n_cases == 20
+    assert ds.n_cases == 38
     ds = e.load_selected_events(epoch='av')
-    assert ds.n_cases == 39
+    assert ds.n_cases == 76
 
     # mrisubject
     assert e.get('mrisubject') == 'sub-R0001'
@@ -274,6 +292,30 @@ def test_sample(samples_experiment):
     remove(test_manifest)
     _ = e.load_test('a>v', 0.05, 0.2, 0.05, samples=100, data='meg.rms', inv='', baseline=False)
     assert exists(test_manifest)
+    # explicit sensor data selects sensor space regardless of the inv state
+    e.set(inv='free-3-dSPM')
+    res_inv = e.load_test('a>v', 0.05, 0.2, 0.05, samples=100, data='meg.rms', baseline=False)
+    assert _test_result_manifest_path(e, 'a>v', 0.05, 0.2, 0.05, samples=100, data='meg.rms', baseline=False) == test_manifest
+    assert_dataobj_equal(res_inv.c1_mean, res.c1_mean)
+    evoked_mag = e.load_evoked(ndvar='mag')
+    epochs_mag = e.load_epochs(ndvar='mag')
+    evoked_sensor = e.load_evoked(ndvar='sensor')
+    neighbor_correlation = e.load_neighbor_correlation(epoch=True)  # uses sensor data
+    with pytest.raises(ValueError, match='to load source estimates'):
+        e.load_evoked(ndvar='source')
+    # parameters for source estimates do not apply to sensor data
+    with pytest.raises(ValueError, match='only apply to source estimates'):
+        e.load_evoked(ndvar='mag', src_baseline=True)
+    with pytest.raises(ValueError, match='only apply to source estimates'):
+        e.load_epochs(ndvar='mag', morph=True)
+    e.set(inv='')
+    # source data without an inverse solution can not be computed
+    with pytest.raises(ValueError, match='require an inverse solution'):
+        e.load_test('a>v', 0.05, 0.2, 0.05, samples=100, data='source', baseline=False)
+    assert_dataobj_equal(e.load_evoked(ndvar='mag'), evoked_mag)
+    assert_dataobj_equal(e.load_epochs(ndvar='mag'), epochs_mag)
+    assert_dataobj_equal(e.load_evoked(), evoked_sensor)
+    assert_dataobj_equal(e.load_neighbor_correlation(epoch=True), neighbor_correlation)
 
     meg_rms = combine(meg.rms('sensor') for meg in megs).mean('case', name='auditory')
     assert_dataobj_equal(res.c1_mean, meg_rms, decimal=21)
@@ -281,11 +323,13 @@ def test_sample(samples_experiment):
     meg_mean = combine(meg.mean('sensor') for meg in megs).mean('case', name='auditory')
     assert_dataobj_equal(res.c1_mean, meg_mean, decimal=21)
     res = e.load_test('a>v', 0.05, 0.2, 0.05, samples=20, inv='', baseline=False)
-    assert res.p.min() == pytest.approx(.143, abs=.001)
-    assert res.difference.max() == pytest.approx(4.47e-13, 1e-15)
-    # plot (skip to avoid using framework build)
-    # e.plot_evoked(1, epoch='target', model='')
-
+    assert res.p.min() == 0
+    assert res.difference.max() == pytest.approx(4.47e-13, abs=1e-15)
+    # return_data: the data underlying the (cached) test
+    ds, res_with_data = e.load_test('a>v', 0.05, 0.2, 0.05, samples=20, inv='', baseline=False, return_data=True)
+    assert isinstance(ds, Dataset)
+    assert ds.n_cases == 2 * len(megs)
+    assert_dataobj_equal(res_with_data.difference, res.difference)
     # post_baseline_trigger_shift
     # use multiple of tstep to shift by even number of samples
     tstep = 0.008324800548266162
@@ -445,6 +489,16 @@ def test_sample(samples_experiment):
     assert ica_manifest_data['resolve_options'] == {}
     assert not [entry for entry in e._derivatives.scan_cache().entries if entry.manifest_path == Path(ica_manifest)]
 
+    # turning the cache of a source step off does not change the data the ICA was estimated from
+    class UncachedExperiment(Experiment):
+        raw = {
+            **Experiment.raw,
+            '1-40': RawFilter('tsss', 1, 40, cache=False),
+        }
+    e_uncached = UncachedExperiment(root)
+    assert isinstance(e_uncached.load_ica(raw='ica'), mne.preprocessing.ICA)
+    assert json.loads(Path(ica_manifest).read_text()) == ica_manifest_data
+
     class ChangedExperiment(Experiment):
         raw = {
             **Experiment.raw,
@@ -529,7 +583,7 @@ def test_sample(samples_experiment):
 
     e = Experiment(root)
     events = e.load_events()
-    assert_array_equal(events['new_var'], [67402, 75306])
+    assert_array_equal(events['new_var'], [101092, 108976, 118102, 126124])
 
     # Parc
     # ----
@@ -554,6 +608,21 @@ def test_sample(samples_experiment):
 
 
 @requires_mne_sample_data
+@hide_plots
+def test_plot_evoked(samples_experiment):
+    "plot_evoked with sensor data leaves the inv state unchanged"
+    set_log_level('warning', 'mne')
+    from eelbrain._experiment.tests.sample_experiment import SampleExperiment
+
+    e = SampleExperiment(samples_experiment(n_subjects=1))
+    e.set(inv='free-3-dSPM')
+    inv = e.get('inv')
+    ds, p = e.plot_evoked(data='meg', run=False)
+    p.close()
+    assert e.get('inv') == inv
+
+
+@requires_mne_sample_data
 def test_group_membership_cache_relevance(samples_experiment):
     """Group membership is cache-relevant only where a test reads it
 
@@ -564,7 +633,7 @@ def test_group_membership_cache_relevance(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=3, n_segments=2, mris=False)
+    root = samples_experiment()
 
     def experiment(g0):
         class Experiment(SampleExperiment):
@@ -648,7 +717,7 @@ def test_test_result_tracks_event_variables(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=3, n_segments=2, mris=False)
+    root = samples_experiment()
 
     def experiment(age_labels):
         class Experiment(SampleExperiment):
@@ -734,7 +803,7 @@ def test_evoked_artifact_is_consumer_independent(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=3, n_segments=2, mris=False)
+    root = samples_experiment()
 
     class Experiment(SampleExperiment):
         variables = {
@@ -775,7 +844,7 @@ def test_scaled_mri_from_cfg(samples_experiment):
     """A subject directory holding only MRI scaling parameters is scaled on demand"""
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_segments=1, mris=True)
+    root = samples_experiment(n_subjects=1, mris=True)
     e = SampleExperiment(root)
     mri_dir = Path(root) / 'derivatives' / 'freesurfer' / 'sub-R0000'
     cfg_path = mri_dir / 'MRI scaling parameters.cfg'
@@ -816,7 +885,7 @@ def test_sample_source(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=3, n_segments=1, mris=True)  # TODO: use sample MRI which already has forward solution
+    root = samples_experiment(mris=True)  # TODO: use sample MRI which already has forward solution
 
     class Experiment(SampleExperiment):
         raw = {
@@ -852,6 +921,15 @@ def test_sample_source(samples_experiment):
     assert set(ds_all['side'].cells) == {'left', 'right'}
     assert set(ds_left['side'].cells) == {'left'}
     assert ds_left.n_cases < ds_all.n_cases
+    # morph defaults to False for a single subject, and to True for a group with ndvar=True
+    ds_subject = e.load_evoked('R0000', model='side')
+    assert ds_subject['src'].source.subject == 'sub-R0000'
+    ds_group = e.load_evoked('all', model='side')
+    assert isinstance(ds_group['src'], NDVar)
+    assert ds_group['src'].source.subject == 'fsaverage'
+    ds_group_unmorphed = e.load_evoked('all', model='side', morph=False)
+    assert isinstance(ds_group_unmorphed['src'], list)
+    assert ds_group_unmorphed['src'][0].source.subject == 'sub-R0000'
     with open(_test_result_manifest_path(e, 'left=right', 0.05, 0.2, 0.05, samples=8, data='source')) as fid:
         source_manifest_data = json.load(fid)
     with open(_test_result_manifest_path(e, 'left=right', 0.05, 0.2, 0.05, samples=8, data='source', disconnect_labels=True)) as fid:
@@ -945,7 +1023,7 @@ def test_sample_tasks(monkeypatch, samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment_sessions import SampleExperiment
 
-    root = samples_experiment(2, 2, 1)
+    root = samples_experiment(n_subjects=2, n_tasks=2, n_segments=1)
 
     class Experiment(SampleExperiment):
         defaults = {**SampleExperiment.defaults, 'epoch_rejection': 'manual'}
@@ -1062,7 +1140,7 @@ def test_make_ica_job(samples_experiment):
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
     set_log_level('warning', 'mne')
-    root = samples_experiment(n_subjects=1, n_segments=2)
+    root = samples_experiment(n_subjects=1)
 
     class Experiment(SampleExperiment):
         raw = {
@@ -1157,7 +1235,7 @@ def test_ica_all_tasks_after_maxwell(samples_experiment):
 
     e.set('R0000', raw='ica')
     # the ICA spans all tasks/runs, so the file is per subject/session/acquisition (no task/run entity)
-    assert str(ica_file_path(e.state, 'ica', concatenate_runs=True, datatype='meg')) == join('derivatives', 'mne', 'sub-R0000', 'meg', 'sub-R0000_desc-ica_ica.fif')
+    assert str(ica_file_path(e.state, 'ica', ('subject', 'session', 'acquisition'), datatype='meg')) == join('derivatives', 'mne', 'sub-R0000', 'meg', 'sub-R0000_desc-ica_ica.fif')
     with catch_warnings():
         filterwarnings('ignore', "FastICA did not converge", UserWarning)
         ica_path = e.make_ica()
@@ -1169,12 +1247,94 @@ def test_ica_all_tasks_after_maxwell(samples_experiment):
 
 
 @requires_mne_sample_data
+def test_ica_per_task(samples_experiment, monkeypatch):
+    "RawICA(per_task=True) estimates and applies one ICA per task"
+    set_log_level('warning', 'mne')
+    from eelbrain._experiment.tests.sample_experiment_sessions import SampleExperiment
+
+    root = samples_experiment(n_subjects=2, n_tasks=2, n_segments=1)
+
+    class Experiment(SampleExperiment):
+        raw = {
+            'ica': RawICA('raw', method='fastica', max_iter=1, n_components=0.95, per_task=True),
+            **SampleExperiment.raw,
+        }
+    e = Experiment(root)
+    pipe = e._raw['ica']
+    # per_task resolves task=None to all tasks without a RawMaxwell step; no run concatenation
+    assert pipe.task == ('sample1', 'sample2')
+    assert pipe._concatenate_runs is False
+    assert e._resolve_derivative(ica_input_name('ica')).node.key_fields == ('subject', 'session', 'task', 'acquisition', 'run')
+
+    e.set('R0000', raw='ica', task='sample1')
+    ica_dir = Path(root) / 'derivatives' / 'mne' / 'sub-R0000' / 'meg'
+    ctx = e._resolve_derivative(ica_input_name('ica'))
+    assert ctx.node.path(ctx) == ica_dir / 'sub-R0000_task-sample1_desc-ica_ica.fif'
+    # the fit uses the current task only
+    assert pipe.fit_tasks(ctx) == ('sample1',)
+    assert ctx.node._source_states(ctx) == [{'task': 'sample1', 'run': ''}]
+    with catch_warnings():
+        filterwarnings('ignore', "FastICA did not converge", UserWarning)
+        path1 = e.make_ica()
+        assert e.make_ica() == path1
+        path2 = e.make_ica(task='sample2')
+    assert path1 == ica_dir / 'sub-R0000_task-sample1_desc-ica_ica.fif'
+    assert path2 == ica_dir / 'sub-R0000_task-sample2_desc-ica_ica.fif'
+    ica1 = e.load_ica(task='sample1')
+    ica2 = e.load_ica(task='sample2')
+    assert not np.allclose(ica1.pca_components_[0], ica2.pca_components_[0])
+    # each task is cleaned with its own ICA, which the epoch's task selects
+    for task, path in (('sample1', path1), ('sample2', path2)):
+        e.set(epoch=f'target{task[-1]}')
+        assert e.get('task') == task
+        ica_ctx = e._resolve_derivative(ica_input_name('ica'))
+        assert ica_ctx.node.path(ica_ctx) == path
+        raw_deps = e._resolve_derivative(raw_node_name('ica')).dependency_fingerprints()
+        assert Path(str(raw_deps[ica_input_name('ica')]['fingerprint']['ica_path'])) == path.relative_to(root)
+        assert isinstance(e.load_raw(), mne.io.BaseRaw)
+    assert e.load_epochs(epoch='super').info['epoch'] == 'super'
+    e.show_raw_info()
+    # component selection: the task or the epoch selects the ICA (the GUI is replaced by a recorder)
+    selections = []
+    monkeypatch.setattr(gui, 'select_components', lambda path, data, *args, **kwargs: selections.append((path, data)))
+    e.set(epoch='target2')
+    e.make_ica_selection(task='sample1', subject='R0000')  # other state arguments survive the task selection
+    e.make_ica_selection(epoch='target2')
+    assert [path for path, _ in selections] == [path1, path2]
+    assert isinstance(selections[0][1], mne.io.BaseRaw)
+    assert selections[1][1].info['epoch'] == 'target2'
+    with pytest.raises(ValueError, match='per_task'):
+        e.make_ica_selection(task=('sample1', 'sample2'))
+    with pytest.raises(TypeError, match='task='):
+        e.make_ica_selection(epoch='target1', task='sample1')
+    with pytest.raises(ValueError, match="epoch='super'"):
+        e.make_ica_selection(epoch='super')
+    with pytest.raises(ValueError, match="epoch='targt1'"):
+        e.make_ica_selection(epoch='targt1')
+
+    # without per_task, an ICA estimated from one task can be inspected with epochs from another task
+    class SingleTaskICA(SampleExperiment):
+        raw = {
+            'ica1': RawICA('raw', 'sample1', method='fastica', max_iter=1, n_components=0.95),
+            **SampleExperiment.raw,
+        }
+    e = SingleTaskICA(root)
+    with catch_warnings():
+        filterwarnings('ignore', "FastICA did not converge", UserWarning)
+        ica1_path = e.make_ica(raw='ica1', subject='R0000')
+    selections.clear()
+    e.make_ica_selection(epoch='target2')
+    assert selections[0][0] == ica1_path
+    assert selections[0][1].info['epoch'] == 'target2'
+
+
+@requires_mne_sample_data
 def test_head_pos_without_chpi(samples_experiment):
     "RawMaxwell(head_pos=True) is a no-op for recordings without continuous HPI; the empty room follows the task recording"
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_segments=1)
+    root = samples_experiment(n_subjects=1)
 
     class Experiment(SampleExperiment):
         raw = {
@@ -1255,7 +1415,7 @@ def test_maxwell_st_only_destination(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_segments=1)
+    root = samples_experiment(n_subjects=1)
     e = SampleExperiment(root)
     e.set('R0000', raw='1-40')
     e.load_raw()
@@ -1288,7 +1448,7 @@ def test_covariance_max_condition(samples_experiment):
     from eelbrain._experiment.covariance import RawCovariance
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_segments=2)
+    root = samples_experiment(n_subjects=1)
 
     def experiment(max_condition):
         class Experiment(SampleExperiment):
@@ -1326,7 +1486,7 @@ def test_head_pos_movement_compensation(samples_experiment):
     from eelbrain._experiment.preprocessing.nodes import RawHeadPositionDerivative
     from eelbrain._experiment.tests.sample_experiment_sessions import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_tasks=2, n_segments=1, n_runs=2)
+    root = samples_experiment(n_subjects=2, n_tasks=2, n_segments=1, n_runs=2)
 
     class Experiment(SampleExperiment):
         raw = {
@@ -1386,7 +1546,7 @@ def test_epoch_reference(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(1, 1, pick='')  # keep EEG channels
+    root = samples_experiment(n_subjects=1, pick='')  # keep EEG channels
 
     class Experiment(SampleExperiment):
         references = {'avg': Reference('average')}
@@ -1420,7 +1580,7 @@ def test_epoch_reference(samples_experiment):
 
     # MEG-only data: a reference with no EEG to apply raises (rather than
     # silently producing a duplicate cache entry); reference='' works
-    meg_root = samples_experiment(1, 1, pick='mag')
+    meg_root = samples_experiment(n_subjects=1)
     e_meg = Experiment(meg_root)
     e_meg.set(subject='R0000', epoch='target', epoch_rejection='', raw='raw')
     with pytest.raises(ConfigurationError):
@@ -1434,7 +1594,7 @@ def test_interpolate_bads(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(1, 1, pick='mag')
+    root = samples_experiment(n_subjects=1)
     bad = 'MEG 0111'
     e = SampleExperiment(root)
     e.set(subject='R0000', epoch='target', epoch_rejection='', raw='raw')
@@ -1470,7 +1630,7 @@ def test_interpolate_bads_after_ica(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(1, 1, pick='')  # keep EEG channels
+    root = samples_experiment(n_subjects=1, pick='')  # keep EEG channels
 
     class Experiment(SampleExperiment):
         raw = {
@@ -1505,7 +1665,7 @@ def test_variable_length_epochs(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(1, n_segments=2, mris=False)
+    root = samples_experiment(n_subjects=1)
 
     class Experiment(SampleExperiment):
         epochs = {
@@ -1585,9 +1745,9 @@ def test_channel_model_rejection(samples_experiment):
 
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
-    from eelbrain._info import INTERPOLATE_CHANNELS
+    from eelbrain._info import INTERPOLATE_CHANNELS, INTERPOLATE_WINDOWS
 
-    root = samples_experiment(1, 1, pick='')  # keep EEG channels
+    root = samples_experiment(n_subjects=1, pick='')  # keep EEG channels
 
     class Experiment(SampleExperiment):
         epoch_rejection = {'auto': ChannelModelRejection(model='ridge', fit_threshold=None, score_threshold=2e-5, max_interpolate=2)}
@@ -1604,6 +1764,7 @@ def test_channel_model_rejection(samples_experiment):
     assert exists(str(cache_path))
     assert 'cache' in cache_path.parts and 'epoch-rejection-channel-model' in cache_path.parts
     assert rej_ds.n_cases == n_total
+    assert INTERPOLATE_WINDOWS not in rej_ds  # epochs shorter than the default ``continuous`` (5 s) use whole-epoch detection
     n_rejected = int((~rej_ds['accept']).sum())
     n_interp = sum(1 for x in rej_ds[INTERPOLATE_CHANNELS] if x)
     assert n_rejected > 0  # some epochs rejected (> max_interpolate bad channels)
@@ -1625,7 +1786,7 @@ def test_channel_model_rejection(samples_experiment):
     assert_dataobj_equal(job(), rej_ds)
 
     # MEG-only data: ChannelModelRejection has no EEG to model -> raises
-    meg_root = samples_experiment(1, 1, pick='mag')
+    meg_root = samples_experiment(n_subjects=1)
     e_meg = Experiment(meg_root)
     e_meg.set(subject='R0000', epoch='target', raw='raw', epoch_rejection='auto')
     with pytest.raises(ConfigurationError):
@@ -1639,7 +1800,7 @@ def test_channel_model_rejection_continuous(samples_experiment):
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
     from eelbrain._info import INTERPOLATE_CHANNELS, INTERPOLATE_WINDOWS
 
-    root = samples_experiment(1, 1, pick='')  # keep EEG channels
+    root = samples_experiment(n_subjects=1, pick='')  # keep EEG channels
 
     # ``continuous`` below the (equal) epoch duration -> time-resolved detection
     class Experiment(SampleExperiment):
@@ -1652,16 +1813,6 @@ def test_channel_model_rejection_continuous(samples_experiment):
     assert INTERPOLATE_CHANNELS not in rej_ds
     assert rej_ds['accept'].x.all()  # windowed detection never rejects wholesale
 
-    # with the default ``continuous`` (5 s) the same short epoch uses whole-epoch detection
-    class Experiment2(SampleExperiment):
-        epoch_rejection = {'auto': ChannelModelRejection(model='ridge', fit_threshold=None, score_threshold=1e-5, max_interpolate=2)}
-
-    e2 = Experiment2(root)
-    e2.set(subject='R0000', epoch='target', raw='raw', epoch_rejection='auto')
-    rej_ds2 = e2._resolve_derivative('epoch-rejection-channel-model').load()
-    assert INTERPOLATE_CHANNELS in rej_ds2
-    assert INTERPOLATE_WINDOWS not in rej_ds2
-
 
 @requires_mne_sample_data
 def test_channel_model_rejection_variable_length(samples_experiment):
@@ -1671,7 +1822,7 @@ def test_channel_model_rejection_variable_length(samples_experiment):
     from eelbrain._info import INTERPOLATE_WINDOWS, INTERPOLATE_WINDOWS_MAX
     from eelbrain._meeg import BadChannelWindow
 
-    root = samples_experiment(1, 1, pick='')  # keep EEG channels
+    root = samples_experiment(n_subjects=1, pick='')  # keep EEG channels
 
     class Experiment(SampleExperiment):
         epochs = {
@@ -1744,7 +1895,7 @@ def test_evoked_backed_test_vars_are_post_aggregation_only(samples_experiment):
             'anova-bad': ANOVA('modality_num * subject', vars={'modality_num': LabelVar('modality', {'auditory': 0, 'visual': 1})}),
         }
 
-    root = samples_experiment(n_subjects=3, n_segments=2, mris=False)
+    root = samples_experiment()
     e = Experiment(root, epoch_rejection='')
 
     options = {
@@ -1767,7 +1918,7 @@ def test_raw_bad_channel_derivatives_follow_pipe_graph(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment_sessions import SampleExperiment
 
-    root = samples_experiment(1, 2, 1)
+    root = samples_experiment(n_subjects=2, n_tasks=2, n_segments=1)
 
     class Experiment(SampleExperiment):
         raw = {
@@ -1794,7 +1945,7 @@ def test_raw_reader_warnings_are_summarized(monkeypatch, samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_segments=1, mris=False)
+    root = samples_experiment(n_subjects=1)
     e = SampleExperiment(root)
 
     original = mne.io.read_raw_fif
@@ -1842,7 +1993,7 @@ def test_evoked_cache_reuse(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment_sessions import SampleExperiment
 
-    root = samples_experiment(2, 2, 1)
+    root = samples_experiment(n_subjects=2, n_tasks=2, n_segments=1)
     e = SampleExperiment(root)
     e.set(subject='R0000', epoch='target1', epoch_rejection='')
 
@@ -1866,7 +2017,7 @@ def test_evoked_cached_load_bypasses_epochs(monkeypatch, samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment_sessions import SampleExperiment
 
-    root = samples_experiment(2, 2, 1)
+    root = samples_experiment(n_subjects=2, n_tasks=2, n_segments=1)
     e = SampleExperiment(root)
     e.set(subject='R0000', epoch='target1', epoch_rejection='')
 
@@ -1899,7 +2050,7 @@ def test_evoked_cached_load_applies_cat_without_rebuilding_epochs(monkeypatch, s
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment_sessions import SampleExperiment
 
-    root = samples_experiment(2, 2, 1)
+    root = samples_experiment(n_subjects=2, n_tasks=2, n_segments=1)
     e = SampleExperiment(root)
     e.set(subject='R0000', epoch='target1', epoch_rejection='')
 
@@ -1933,7 +2084,7 @@ def test_evoked_cache_ignores_irrelevant_selected_events_changes(samples_experim
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment_sessions import SampleExperiment
 
-    root = samples_experiment(1, 2, 1)
+    root = samples_experiment(n_subjects=2, n_tasks=2, n_segments=1)
     e = SampleExperiment(root)
 
     e.set(subject='R0000', epoch='target1', epoch_rejection='')
@@ -1964,7 +2115,7 @@ def test_evoked_cache_stales_on_model_change(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_segments=2, mris=False)
+    root = samples_experiment(n_subjects=1)
 
     e = SampleExperiment(root)
     e.set(subject='R0000', epoch='target', epoch_rejection='')
@@ -2004,7 +2155,7 @@ def test_epochs_dependency_distinguishes_model_sensitivity(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_segments=2, mris=False)
+    root = samples_experiment(n_subjects=1)
 
     class CachedEpochsExperiment(SampleExperiment):
         cache_epochs = True
@@ -2054,7 +2205,7 @@ def test_recording_epochs_cache_uses_fif(samples_experiment):
     class CachedEpochsExperiment(SampleExperiment):
         cache_epochs = True
 
-    root = samples_experiment(1, 2, 1)
+    root = samples_experiment(n_subjects=2, n_tasks=2, n_segments=1)
     e = CachedEpochsExperiment(root)
     e.set(subject='R0000', epoch='target1', epoch_rejection='')
 
@@ -2094,6 +2245,73 @@ def test_recording_epochs_cache_uses_fif(samples_experiment):
 
 
 @requires_mne_sample_data
+def test_recording_epochs_factor_valued_trigger(samples_experiment):
+    "RecordingEpochsDerivative builds correct epochs when 'value' is a Factor"
+    set_log_level('warning', 'mne')
+    from eelbrain._experiment.tests.sample_experiment import SampleExperiment
+    from eelbrain._data_obj import Factor
+
+    root = samples_experiment(n_subjects=1)
+
+    class BaseExperiment(SampleExperiment):
+        epochs = {
+            **SampleExperiment.epochs,
+            'varlen': PrimaryEpoch(
+                'sample', "event == 'target'",
+                tmin=-0.1, tmax='0.2 + 0.1*(index % 2)',
+            ),
+        }
+
+    class FactorValueExperiment(BaseExperiment):
+        def label_events(self, ds):
+            ds = super().label_events(ds)
+            # a user's label_events (or a `variables` entry) can legally
+            # overwrite 'value' with string labels instead of numbers
+            ds['value'] = Factor(
+                ds['value'],
+                labels={int(v): str(int(v)) for v in set(ds['value'].x)},
+            )
+            return ds
+
+    e_factor = FactorValueExperiment(root)
+    e_baseline = BaseExperiment(root)
+
+    # fixed-length epochs (RecordingEpochsDerivative's non-variable_tmax branch)
+    e_factor.set(subject='R0000', epoch='target', raw='raw', epoch_rejection='')
+    e_baseline.set(subject='R0000', epoch='target', raw='raw', epoch_rejection='')
+    ds_factor = e_factor.load_epochs()
+    ds_baseline = e_baseline.load_epochs()
+    assert ds_factor.n_cases == ds_baseline.n_cases
+    assert_array_equal(ds_factor['mag'].x, ds_baseline['mag'].x)
+
+    epochs_factor = e_factor._resolve_derivative('recording-epochs').load()
+    events = epochs_factor.events
+    assert events.dtype == np.int32
+    assert (events[:, 2] >= 0).all()
+    # event_id preserves the original Factor labels, for code that works
+    # with the raw mne.Epochs independently of the enclosing Dataset
+    assert set(epochs_factor.event_id) == set(ds_factor['value'])
+    for label, code in epochs_factor.event_id.items():
+        assert (events[ds_factor['value'] == label, 2] == code).all()
+
+    # variable-length epochs (the variable_tmax branch)
+    e_factor.set(epoch='varlen')
+    e_baseline.set(epoch='varlen')
+    ds_factor = e_factor.load_epochs()
+    ds_baseline = e_baseline.load_epochs()
+    assert ds_factor.n_cases == ds_baseline.n_cases
+    assert isinstance(ds_factor['mag'], Datalist)
+    for y_factor, y_baseline in zip(ds_factor['mag'], ds_baseline['mag']):
+        assert_array_equal(y_factor.x, y_baseline.x)
+
+    events_list = e_factor._resolve_derivative('recording-epochs').load()
+    assert all(epochs.events.dtype == np.int32 for epochs in events_list)
+    # each single-trial mne.Epochs keeps only the entry for its own label
+    for epochs, label in zip(events_list, ds_factor['value']):
+        assert epochs.event_id == {label: epochs.events[0, 2]}
+
+
+@requires_mne_sample_data
 def test_epochs_with_cached_recording_use_current_selected_events(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment_sessions import SampleExperiment
@@ -2101,7 +2319,7 @@ def test_epochs_with_cached_recording_use_current_selected_events(samples_experi
     class CachedEpochsExperiment(SampleExperiment):
         cache_epochs = True
 
-    root = samples_experiment(1, 2, 1)
+    root = samples_experiment(n_subjects=2, n_tasks=2, n_segments=1)
     e = CachedEpochsExperiment(root)
     e.set(subject='R0000', epoch='target1', epoch_rejection='')
 
@@ -2157,7 +2375,7 @@ def test_selected_events_manifest_uses_real_dependencies(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_segments=2, mris=False)
+    root = samples_experiment(n_subjects=1)
 
     e = SampleExperiment(root)
     e.set(subject='R0000', epoch='target', epoch_rejection='')
@@ -2185,7 +2403,7 @@ def test_labeled_events_sidecar_copies_raw_info_from_raw(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_segments=2, mris=False)
+    root = samples_experiment(n_subjects=1)
 
     e = SampleExperiment(root)
     e.set(subject='R0000', epoch='target', epoch_rejection='')
@@ -2210,7 +2428,7 @@ def test_events_input(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_segments=2, mris=False)
+    root = samples_experiment(n_subjects=1)
 
     # Add a numeric-looking column with n/a values to the events.tsv sidecar
     path = Path(root) / 'sub-R0000' / 'meg' / 'sub-R0000_task-sample_events.tsv'
@@ -2241,13 +2459,37 @@ def test_events_input(samples_experiment):
     with pytest.raises(ConfigurationError, match="reserved"):
         ReservedExperiment(root)
 
+    # A 'value' column with non-numeric entries is read as Factor; LabelVar keys match
+    # its labels whether they are written as int or as str (#254)
+    lines = path.read_text().splitlines()
+    i_value = lines[0].split('\t').index('value')
+    for i in range(5, len(lines), 5):
+        fields = lines[i].split('\t')
+        fields[i_value] = 'unknown'
+        lines[i] = '\t'.join(fields)
+    path.write_text('\n'.join(lines) + '\n')
+
+    class StringValueExperiment(SampleExperiment):
+        variables = {
+            **SampleExperiment.variables,
+            'side_str': LabelVar('value', {('1', '3'): 'left', ('2', '4'): 'right'}),
+        }
+
+    e = StringValueExperiment(root)
+    ds = e.load_events(subject='R0000')
+    assert isinstance(ds['value'], Factor)
+    assert 'unknown' in ds['value'].cells
+    assert set(ds['side'].cells) == {'left', 'right', ''}
+    assert list(ds['side_str']) == list(ds['side'])
+    assert set(ds['side'][ds['value'] == 'unknown'].cells) == {''}
+
 
 @requires_mne_sample_data
 def test_raw_cache_identity_ignores_view_options(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_segments=2, mris=False)
+    root = samples_experiment(n_subjects=1)
 
     e = SampleExperiment(root)
     e.set(subject='R0000')
@@ -2267,7 +2509,7 @@ def test_raw_info_view_matches_source_and_processed_raws(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_segments=2, mris=False)
+    root = samples_experiment(n_subjects=1)
 
     e = SampleExperiment(root)
     e.set(subject='R0000')
@@ -2290,7 +2532,7 @@ def test_raw_filter_elliptic_info_view_matches_artifact(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_segments=2, mris=False)
+    root = samples_experiment(n_subjects=1)
 
     class Experiment(SampleExperiment):
         raw = {
@@ -2314,7 +2556,7 @@ def test_selected_events_vardef_is_local(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=1, n_segments=2, mris=False)
+    root = samples_experiment(n_subjects=1)
 
     e = SampleExperiment(root)
     e.set(subject='R0000', epoch='target', epoch_rejection='')
@@ -2365,7 +2607,8 @@ def test_sample_neuromag(samples_experiment):
 
 @requires_mne_sample_data
 def test_epoch_run(samples_experiment):
-    """Test run aggregation for PrimaryEpoch and ContinuousEpoch."""
+    """Test run aggregation for PrimaryEpoch and ContinuousEpoch, including
+    that ignore_runs excludes an ignored run from that aggregation."""
     set_log_level('warning', 'mne')
 
     root = samples_experiment(n_subjects=2, n_segments=2, n_runs=2)
@@ -2451,6 +2694,26 @@ def test_epoch_run(samples_experiment):
     assert cont_epochs.n_cases == cont_all.n_cases
     assert all(events[0, 'epoch_time'] == pytest.approx(y.time.tmin + 0.1, abs=0.002) for events, y in cont_epochs.zip('events', 'mag'))
 
+    # ignore_runs excludes the ignored run from the combine-all aggregation; with a
+    # single run left, run is unambiguous and stays in ds.info instead of a column
+    class IgnoreRunExperiment(MultiRunExperiment):
+        ignore_entities = {'ignore_runs': ('2',)}
+        # epochs pinned to the ignored run are rejected at initialization
+        epochs = {name: epoch for name, epoch in MultiRunExperiment.epochs.items() if not name.endswith('-r2')}
+
+    e_ignore = IgnoreRunExperiment(root)
+    e_ignore.set(epoch='target')
+    primary_ignoring_2 = e_ignore.load_epochs()
+    assert 'run' not in primary_ignoring_2
+    assert primary_ignoring_2.info['run'] == '1'
+    assert primary_ignoring_2.n_cases == ds_r1.n_cases
+
+    e_ignore.set(epoch='cont')
+    cont_ignoring_2 = e_ignore.load_epochs()
+    assert 'run' not in cont_ignoring_2
+    assert cont_ignoring_2.info['run'] == '1'
+    assert cont_ignoring_2.n_cases == cont_r1.n_cases
+
 
 @requires_mne_sample_data
 def test_sample_eeg(samples_experiment):
@@ -2491,6 +2754,12 @@ def test_load_trf(samples_trf_experiment):
     path = Path(e.load_trf('imp', 0, 0.1, path_only=True))
     assert path.exists()
 
+    # impulses are discrete: filtered with filter_x=True, not with filter_x='continuous'
+    x = e.load_trf_job('imp', 0, 0.1).xs[0]
+    assert_array_equal(e.load_trf_job('imp', 0, 0.1, filter_x='continuous').xs[0].x, x.x)
+    x_filtered = e.load_trf_job('imp', 0, 0.1, filter_x=True, raw='1-40').xs[0]
+    assert_array_equal(x_filtered.x, filter_data(x, 1, 40, pad='constant').x)
+
     # data-carrying, picklable job reproduces the result
     job = e.load_trf_job('imp', 0, 0.1)
     job = pickle.loads(pickle.dumps(job))
@@ -2517,6 +2786,90 @@ def test_load_trf(samples_trf_experiment):
 
 
 @requires_mne_sample_data
+def test_load_trf_event_predictor(samples_trf_experiment):
+    "A cached TRF depends on the impulses an EventPredictor generates, not on its definition or on unrelated event variables"
+    from eelbrain._experiment.tests.sample_experiment import SampleExperiment, SampleTRF
+
+    e = samples_trf_experiment()
+    state = {key: e.get(key) for key in ('subject', 'epoch', 'epoch_rejection', 'raw', 'inv')}
+
+    def experiment(predictor: EventPredictor, **variables_):
+        class Experiment(SampleTRF):
+            predictors = {**SampleTRF.predictors, 'imp': predictor}
+            variables = {**SampleExperiment.variables, **variables_}
+
+        e_new = Experiment(e.root)
+        e_new.set(**state)
+        return e_new
+
+    def is_valid(predictor: EventPredictor, **variables_):
+        e_new = experiment(predictor, **variables_)
+        options = e_new._trf_options('imp', 0., 0.1, 'boosting', None, None, False, {})
+        return e_new._resolve_derivative('trf', options=options).is_valid()
+
+    e.load_trf('imp', 0, 0.1)
+    assert is_valid(EventPredictor())
+    assert 'events' in e._resolve_derivative('trf', options=e._trf_options('imp', 0., 0.1, 'boosting', None, None, False, {}))._manifest().dependencies
+    # different impulses
+    assert not is_valid(EventPredictor(latency=0.05))
+    assert not is_valid(EventPredictor(value="modality == 'auditory'"))
+    assert not is_valid(EventPredictor(value=2.))
+    # a different definition generating the same impulses
+    assert is_valid(EventPredictor(value="modality != ''", latency="value * 0"))
+    assert is_valid(EventPredictor(), unrelated=EvalVar("side == 'left'"))
+    # filter_pad only matters with filter_x
+    assert is_valid(EventPredictor(filter_pad='edge'))
+
+    # an event variable that the predictor uses
+    predictor = EventPredictor(value='amplitude')
+    experiment(predictor, amplitude=EvalVar("modality == 'auditory'")).load_trf('imp', 0, 0.1)
+    assert is_valid(predictor, amplitude=EvalVar("modality == 'auditory'"))
+    assert is_valid(predictor, amplitude=LabelVar('modality', {'auditory': 1, 'visual': 0}))  # same values
+    assert not is_valid(predictor, amplitude=EvalVar("side == 'left'"))
+
+
+@requires_mne_sample_data
+@hide_plots
+def test_show_partitions(samples_trf_experiment):
+    "show_partitions derives the cases that enter the fit from the events"
+    e = samples_trf_experiment()
+    y = e.load_trf_job('imp', 0, 0.1).y
+    # partitions of an estimator
+    p = e.show_partitions('boosting')
+    splits = p.splits
+    assert (splits.split, splits.n_partitions, splits.n_test) == ('time', 5, 1)
+    assert len(splits.segments) == len(y)
+    assert (splits.segments[0, 1] - splits.segments[0, 0]) * splits.tstep == pytest.approx(y.time.tstep * y.time.nsamples, abs=splits.tstep)
+    p.close()
+    # cross-validation parameters, with the defaults of the Boosting estimator
+    p = e.show_partitions(partitions=4)
+    splits = p.splits
+    assert (splits.split, splits.n_partitions, splits.n_test) == ('time', 4, 1)
+    assert len(splits.segments) == len(y)
+    p.close()
+    p = e.show_partitions(partitions=3, split='within-case', test=0)
+    splits = p.splits
+    assert (splits.split, splits.n_partitions, splits.n_test) == ('within-case', 3, 0)
+    p.close()
+    with pytest.raises(TypeError, match="estimator='boosting' with partitions, test"):
+        e.show_partitions('boosting', partitions=3, test=0)
+    # variable-length cases
+    y = e.load_trf_job('imp', 0, 0.1, epoch='cont').y
+    p = e.show_partitions('boosting', epoch='cont', w=6, h=3, legend=False)
+    assert tuple(p.figure.get_size_inches()) == (6, 3)
+    splits = p.splits
+    durations = (splits.segments[:, 1] - splits.segments[:, 0]) * splits.tstep
+    assert durations == pytest.approx([yi.time.tstep * yi.time.nsamples for yi in y], abs=splits.tstep)
+    p.close()
+    # walk-forward: windows at the end of every case
+    p = e.show_partitions(partitions=4, split='within-case', scheme='walk-forward', test=0)
+    splits = p.splits
+    assert (splits.split, splits.scheme, len(splits.splits)) == ('within-case', 'walk-forward', 3)
+    assert len(splits.split_segments) == 4 * len(y)
+    p.close()
+
+
+@requires_mne_sample_data
 def test_trf_ncrf_dependencies(samples_trf_experiment):
     "NCRF reads sensor-space epochs, whose output depends on the EEG 'reference' state; like source localization, it pins reference=''"
     from eelbrain._experiment.tests.sample_experiment import SampleTRF
@@ -2529,36 +2882,59 @@ def test_trf_ncrf_dependencies(samples_trf_experiment):
     options = e._trf_options('env', 0., 0.1, 'ncrf', None, None, False)
     ctx = e._resolve_derivative('trf', options=options)
     # every edge satisfies key coverage (used to raise RuntimeError for the 'epochs' edge)
-    deps = {dep.label or dep.name: dep for dep, _ in e._derivatives._dependency_handles(ctx)}
+    deps = {dep.label or dep.name: dep for dep, _ in ctx._dependency_handles()}
     assert {'fwd', 'cov'} <= set(deps)
     assert deps['response'].name == 'epochs'
     assert deps['response'].state == {'reference': ''}
     assert 'annot' in deps  # the parc state masks the source space
     assert 'reference' not in ctx.node._get_key_fields(ctx)
     assert 'parc' in ctx.node._get_key_fields(ctx)
+    # NCRF does not use the inv state, so the request is the same, and the pipeline state is unchanged
+    assert 'inv' not in ctx.node._get_key_fields(ctx)
+    e.set(inv='free-6-MNE')
+    assert e._trf_options('env', 0., 0.1, 'ncrf', None, None, False) == options
+    assert e._resolve_derivative('trf', options=options).key() == ctx.key()
+    group_ctx = e._derivatives.resolve('trf-group-dataset', state={**e.state, 'group': 'all'}, options=options)
+    assert 'inv' not in group_ctx.node._get_key_fields(group_ctx)
+    assert e.get('inv') == 'free-6-MNE-0'
+    e.set(inv='')
     # boosting on sensor data is keyed on the reference
     boosting_ctx = e._resolve_derivative('trf', options=e._trf_options('env', 0., 0.1, 'boosting', None, None, False))
     assert 'reference' in boosting_ctx.node._get_key_fields(boosting_ctx)
+    # explicit sensor data selects sensor space regardless of the inv state
+    mag_ctx = e._resolve_derivative('trf', options=e._trf_options('env', 0., 0.1, 'boosting', 'mag', None, False))
+    e.set(inv='free-6-MNE')
+    assert e._resolve_derivative('trf', options=e._trf_options('env', 0., 0.1, 'boosting', 'mag', None, False)).key() == mag_ctx.key()
+    assert e._trf_options('env', 0., 0.1, 'boosting', None, None, False)['data'] == 'source'
+    e.set(inv='')
+    # source data without an inverse solution can not be computed
+    with pytest.raises(ValueError, match='require an inverse solution'):
+        e.load_trf('env', 0., 0.1, data='source')
     # the dataset nodes key the estimator's extra input fields (dependency_tree validates every edge)
-    e._derivatives.dependency_tree('trf-group-dataset', state={**e.state, 'group': 'all'}, options=options)
+    e._derivatives.resolve('trf-group-dataset', state={**e.state, 'group': 'all'}, options=options).dependency_tree()
     # NCRF results are in source space: morphed to the common brain, and smoothing is available
     group_ctx = e._derivatives.resolve('trf-group-dataset', state={**e.state, 'group': 'all'}, options={**options, 'smooth': 0.005})
     assert 'common_brain' in group_ctx.node._get_key_fields(group_ctx)
     assert 'reference' not in group_ctx.node._get_key_fields(group_ctx)
+    # the group keys on the mri mapping, not on the current subject's mrisubject (NCRF's extra input field, pinned per edge)
+    assert 'mri' in group_ctx.node._get_key_fields(group_ctx)
+    assert 'mrisubject' not in group_ctx.node._get_key_fields(group_ctx)
+    assert 'mrisubject' in ctx.node._get_key_fields(ctx)
     options = e._trf_options('env > 0', 0., 0.1, 'ncrf', None, None, False, comparison=True)
-    e._derivatives.dependency_tree('trf-model-test', state={**e.state, 'group': 'all'}, options={**options, 'metric': 'explained_variance'})
+    e._derivatives.resolve('trf-model-test', state={**e.state, 'group': 'all'}, options={**options, 'metric': 'explained_variance'}).dependency_tree()
 
 
 @requires_mne_sample_data
+@pytest.mark.slow
 def test_trf_ncrf_job(samples_experiment):
     "NCRF job: sensor data with the forward operator as fixed-orientation (sensor, source) NDVar"
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleTRF
 
     class Experiment(SampleTRF):
-        estimators = {**SampleTRF.estimators, 'ncrf': NCRF()}
+        estimators = {**SampleTRF.estimators, 'ncrf': NCRF(n_iter=2, n_iterc=2, n_iterf=5, solver_args={'store': ('objective',)})}
 
-    root = samples_experiment(n_subjects=1, n_segments=4, mris=True)
+    root = samples_experiment(n_subjects=1, mris=True)
     e = Experiment(root)
     e.set(epoch='target', epoch_rejection='', raw='1-40', src='ico-2', parc='ac', inv='')
     job = e.load_trf_job('imp', 0, 0.1, estimator='ncrf')
@@ -2568,6 +2944,12 @@ def test_trf_ncrf_job(samples_experiment):
     assert job.fwd.source.parc.name == 'ac'
     assert not job.fwd.source.parc.startswith('unknown').any()
     assert set(job.y.sensor.names) >= set(job.fwd.sensor.names)
+    # the fit selects mu through cross-validation with the estimator's partitions
+    pytest.importorskip('ncrf')
+    fit = job()
+    assert fit.cv_info() is not None
+    assert fit.solver.mu > 0
+    assert fit.solver.store == ('objective',)  # from solver_args
 
 
 @requires_mne_sample_data
@@ -2698,14 +3080,13 @@ def test_predictor_subset_fingerprint(samples_trf_experiment):
 
 
 @requires_mne_sample_data
-@pytest.mark.slow
 def test_load_trf_source(samples_experiment):
     "load_trf in source space"
     from eelbrain import BoostingResult
     from eelbrain._experiment.tests.sample_experiment import SampleTRF
 
     set_log_level('warning', 'mne')
-    root = samples_experiment(n_subjects=1, n_segments=4, mris=True)
+    root = samples_experiment(n_subjects=1, mris=True)
     e = SampleTRF(root)
     e.set(subject='R0000', epoch='target', epoch_rejection='', raw='1-40', src='ico-2', parc='ac')
     res = e.load_trf('imp', 0, 0.1)
@@ -2730,6 +3111,10 @@ def test_load_trf_filepredictor(samples_trf_experiment):
     assert isinstance(x, NDVar)
     assert x.time.tstep == tstep
     assert x.name == 'auditory~env'
+    # the predictor is cropped after filtering, as for a TRF
+    x_filtered = e.load_predictor('auditory~env', tstep, filter_x=True)
+    assert not np.array_equal(x_filtered.x, x.x)
+    assert_array_equal(e.load_predictor('auditory~env', tstep, 30, filter_x=True).x, x_filtered.x[:30])
 
     # compute
     res = e.load_trf('env', 0, 0.1, samplingrate=samplingrate)
@@ -2780,7 +3165,7 @@ def test_load_trf_subject_predictor(samples_experiment):
     from eelbrain._experiment.tests.sample_experiment import SampleTRF
 
     set_log_level('warning', 'mne')
-    root = samples_experiment(n_subjects=2, n_segments=4)
+    root = samples_experiment()
     e = SampleTRF(root)
     e.set(epoch='target', epoch_rejection='', raw='1-40', inv='')
 
@@ -2801,7 +3186,6 @@ def test_load_trf_subject_predictor(samples_experiment):
     # in this dataset, so no ses-/acq- entities in the path)
     predictor_ndvars = {s: NDVar(rng.normal(size=n_samples), uts, name='envseq') for s in subjects}
     for subject, ndvar in predictor_ndvars.items():
-        assert 'sampling' not in ndvar.info
         save.pickle(ndvar, _subject_predictor_path(root, subject, 'envseq'))
 
     # load_predictor returns each subject's own file (it bypasses the assembly path)
@@ -2815,10 +3199,10 @@ def test_load_trf_subject_predictor(samples_experiment):
     with pytest.raises(TRFModelError):
         e.load_predictor('auditory~envseq', tstep, subject='R0000')
 
-    # filter_x='continuous' determines whether to filter from metadata supplied
-    # by the predictor configuration, not from the raw predictor file
+    # filter_x='continuous' filters based on the predictor configuration (the predictor file carries no sampling metadata)
+    x_unfiltered = e.load_trf_job('envseq', 0, 0.1, samplingrate=samplingrate, subject='R0000').xs[0]
     job = e.load_trf_job('envseq', 0, 0.1, samplingrate=samplingrate, filter_x='continuous', subject='R0000')
-    assert job.xs[0].info['sampling'] == 'continuous'
+    assert not np.array_equal(job.xs[0].x, x_unfiltered.x)
 
     # compute per subject; the (stimulus-free) predictor edge is in the manifest
     options = e._trf_options('envseq', 0., 0.1, 'boosting', None, samplingrate, False, {})
@@ -2845,7 +3229,7 @@ def test_load_trf_continuous_predictor(samples_experiment):
     from eelbrain._experiment.tests.sample_experiment import SampleTRF
 
     set_log_level('warning', 'mne')
-    root = samples_experiment(n_subjects=1, n_segments=4)
+    root = samples_experiment(n_subjects=1)
     e = SampleTRF(root)
     e.set(subject='R0000', epoch='cont', epoch_rejection='', raw='1-40', inv='')
 
@@ -2908,8 +3292,23 @@ def test_load_trf_continuous_predictor(samples_experiment):
     res = e.load_trf('envseq', 0, 0.1, samplingrate=samplingrate)
     assert isinstance(res, BoostingResult)
     job = e.load_trf_job('envseq', 0, 0.1, samplingrate=samplingrate, filter_x='continuous')
-    assert all(x_i.info['sampling'] == 'continuous' for x_i in job.xs[0])
     assert all(x_i.time == y_i.time for x_i, y_i in zip(job.xs[0], job.y))
+
+    # EventPredictor: the cached TRF depends on the impulses generated from the nested events
+    def imp_is_valid(predictor: EventPredictor):
+        class Experiment(SampleTRF):
+            predictors = {**SampleTRF.predictors, 'imp': predictor}
+
+        e_new = Experiment(root)
+        e_new.set(subject='R0000', epoch='cont', epoch_rejection='', raw='1-40', inv='')
+        options = e_new._trf_options('imp', 0., 0.1, 'boosting', None, samplingrate, False, {})
+        return e_new._resolve_derivative('trf', options=options).is_valid()
+
+    e.load_trf('imp', 0, 0.1, samplingrate=samplingrate)
+    assert imp_is_valid(EventPredictor())
+    assert imp_is_valid(EventPredictor(sel="modality != ''"))  # all events
+    assert not imp_is_valid(EventPredictor(latency=0.05))
+    assert not imp_is_valid(EventPredictor(sel="modality == 'auditory'"))
 
 
 @requires_mne_sample_data
@@ -2919,7 +3318,7 @@ def test_load_trf_continuous_predictor_multiple_runs(samples_experiment):
     from eelbrain._experiment.tests.sample_experiment import SampleTRF
 
     set_log_level('warning', 'mne')
-    root = samples_experiment(n_subjects=1, n_segments=4, n_runs=2)
+    root = samples_experiment(n_subjects=2, n_segments=2, n_runs=2)
     e = SampleTRF(root)
     e.set(subject='R0000', epoch='cont', epoch_rejection='', raw='1-40', inv='')
 
@@ -3004,7 +3403,7 @@ def test_load_trfs(samples_experiment):
     from eelbrain._experiment.tests.sample_experiment import SampleTRF
 
     set_log_level('warning', 'mne')
-    root = samples_experiment(n_subjects=2, n_segments=4)
+    root = samples_experiment()
     e = SampleTRF(root)
     e.set(epoch='target', epoch_rejection='', raw='1-40', inv='')
 
@@ -3022,8 +3421,8 @@ def test_load_trfs(samples_experiment):
 
     # group -> one case per subject
     ds_all = e.load_trfs('all', 'imp', 0, 0.1)
-    assert ds_all.n_cases == 2
-    assert sorted(ds_all['subject'].cells) == ['R0000', 'R0001']
+    assert ds_all.n_cases == 3
+    assert sorted(ds_all['subject'].cells) == ['R0000', 'R0001', 'R0002']
     assert ds_all['task'].cells == ('sample',)
 
     # the shell describes those columns without loading data
@@ -3053,7 +3452,7 @@ def test_trf_subject_variable(samples_experiment):
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment, SampleTRF
 
     set_log_level('warning', 'mne')
-    root = samples_experiment(n_subjects=3, n_segments=4)
+    root = samples_experiment()
 
     def experiment(scores):
         class Experiment(SampleTRF):
@@ -3113,9 +3512,8 @@ def test_trf_subject_variable(samples_experiment):
     assert events_identity(e_extra) == events_identity(e)
 
 
-@requires_mne_sample_data
-def test_load_model_test(samples_experiment):
-    """load_model_test: model data assembly, result caching, and named tests"""
+def _model_test_trf(root: str):
+    "SampleTRF with a model comparison ('full > base') and a named one-sample test"
     from eelbrain._experiment.tests.sample_experiment import SampleTRF
 
     class ModelTestTRF(SampleTRF):
@@ -3125,10 +3523,36 @@ def test_load_model_test(samples_experiment):
             'full': 'imp + modality_imp',
         }
         tests = {**SampleTRF.tests, 'trf-one-sample': TTestOneSample()}
+        parcs = {**SampleTRF.parcs, 'temporal': SubParc('aparc', ('bankssts', 'inferiortemporal', 'middletemporal', 'superiortemporal', 'supramarginal', 'transversetemporal'))}
 
     set_log_level('warning', 'mne')
-    root = samples_experiment(n_subjects=3, n_segments=4)
-    e = ModelTestTRF(root)
+    return ModelTestTRF(root)
+
+
+def _add_fsaverage_sym(mri_sdir: Path):
+    "Add the files for xhemi morphing: fsaverage_sym surfaces from the MNE sample data, sphere.reg for the sample fsaverage, and an aparc annotation for fsaverage_sym (the sample data's can not be read)"
+    # fetch_fsaverage would download the MNE fsaverage dataset; skip instead when it is not already present
+    subjects_dir = mne.get_config('SUBJECTS_DIR') or Path(mne.get_config('MNE_DATA', Path.home() / 'mne_data')) / 'MNE-fsaverage-data'
+    fsaverage = Path(subjects_dir) / 'fsaverage'
+    if not (fsaverage / 'surf' / 'lh.sphere.reg').exists():
+        pytest.skip("MNE fsaverage dataset unavailable")
+    sample_sdir = Path(mne.datasets.sample.data_path(download=False)) / 'subjects'
+    (mri_sdir / 'fsaverage_sym' / 'surf').mkdir(parents=True)
+    (mri_sdir / 'fsaverage_sym' / 'label').mkdir()
+    for hemi in ('lh', 'rh'):
+        for name in ('white', 'inflated', 'curv', 'sphere', 'sphere.reg', 'sphere.left_right'):
+            shutil.copy(sample_sdir / 'fsaverage_sym' / 'surf' / f'{hemi}.{name}', mri_sdir / 'fsaverage_sym' / 'surf' / f'{hemi}.{name}')
+        shutil.copy(fsaverage / 'surf' / f'{hemi}.sphere.reg', mri_sdir / 'fsaverage' / 'surf' / f'{hemi}.sphere.reg')
+    labels = mne.read_labels_from_annot('fsaverage', 'aparc', subjects_dir=mri_sdir, verbose=False)
+    labels = mne.morph_labels(labels, 'fsaverage_sym', 'fsaverage', mri_sdir, verbose=False)
+    mne.write_labels_to_annot(labels, 'fsaverage_sym', 'aparc', subjects_dir=mri_sdir, verbose=False)
+
+
+@requires_mne_sample_data
+def test_load_model_test(samples_experiment):
+    """load_model_test: model data assembly, result caching, and named tests"""
+    root = samples_experiment()
+    e = _model_test_trf(root)
     e.set(epoch='target', epoch_rejection='', raw='1-40', inv='')
 
     # Default non-null comparison: paired model values, reduced only for the test
@@ -3186,6 +3610,139 @@ def test_load_model_test(samples_experiment):
         e.load_model_test('base > 0', 0, 0.1, metric='ev.median')
     with pytest.raises(ValueError, match='available metrics'):
         e.load_model_test('base > 0', 0, 0.1, metric='r1.mean', pmin=None, samples=0)
+    # xhemi applies to source space only
+    with pytest.raises(ValueError, match='xhemi_mask=False only applies'):
+        e.load_model_test('full > base', 0, 0.1, xhemi_mask=False)
+    with pytest.raises(ValueError, match='requires source-space data'):
+        e.load_model_test('full > base', 0, 0.1, xhemi=True)
+
+
+@requires_mne_sample_data
+def test_show_model_test(samples_experiment):
+    """show_model_test: result table for univariate tests, plus topomaps for sensor-space tests"""
+    root = samples_experiment()
+    e = _model_test_trf(root)
+    e.set(epoch='target', epoch_rejection='', raw='1-40', inv='')
+
+    # univariate: table only
+    doc = e.show_model_test('full > base', heading='Modality', tstart=0, tstop=0.1, metric='ev.mean', pmin=None, samples=0)
+    assert isinstance(doc, fmtxt.Section)
+    text = str(doc)
+    assert 'full > base' in text
+    assert 'Model test' in text
+    assert '<svg' not in fmtxt.html(doc)
+
+    # sensor space: labeled comparisons, one topomap per test
+    doc = e.show_model_test({'Modality': 'full > base', 'Baseline': 'base > 0'}, tstart=0, tstop=0.1, pmin=None, samples=10)
+    assert isinstance(doc, fmtxt.FMText)
+    text = str(doc)
+    assert 'Modality' in text
+    assert 'Baseline' in text
+    assert 'full > base' not in text
+    assert fmtxt.html(doc).count('<svg') == 3  # 2 topomaps + colorbar
+    # the proportion of explained variance is displayed in %
+    res = e.load_model_test('full > base', 0, 0.1, pmin=None, samples=10)
+    assert res.difference.info['unit'] == 'proportion'
+    scale = plot._base.AxisScale(res.difference)
+    assert scale.label == 'ev [%]'
+    assert scale.scale == 100
+    # ... including tests that were cached before the metric carried its unit
+    artifacts = {}
+    for path in (Path(root) / 'derivatives' / 'eelbrain' / 'cache' / 'trf-model-test').rglob('*.pickle'):
+        cached_res = load.unpickle(path)
+        if isinstance(cached_res, testnd.NDTest):
+            for attr in ('difference', 'c1_mean', 'c0_mean'):  # a related-measures test stores the condition means, not the difference
+                if (ndvar := getattr(cached_res, attr, None)) is not None:
+                    ndvar.info.clear()
+            save.pickle(cached_res, path)
+            artifacts[path] = path.stat().st_mtime_ns
+    assert len(artifacts) == 2
+    for comparison in ('full > base', 'base > 0'):
+        res = e.load_model_test(comparison, 0, 0.1, pmin=None, samples=10)
+        assert res.difference.info['unit'] == 'proportion'
+    assert {path: path.stat().st_mtime_ns for path in artifacts} == artifacts  # loaded from the cache, not rebuilt
+
+    # mass-univariate test without p-values
+    with pytest.raises(ValueError, match='needs p-values'):
+        e.show_model_test('full > base', tstart=0, tstop=0.1, pmin=None, samples=0)
+    with pytest.raises(TypeError, match='does not support return_data'):
+        e.show_model_test('full > base', tstart=0, tstop=0.1, return_data=True)
+
+
+@requires_mne_sample_data
+@pytest.mark.slow
+def test_load_model_test_xhemi(samples_experiment):
+    "load_model_test with xhemi: hemispheres projected onto fsaverage_sym and masked by the test of predictive power"
+    root = samples_experiment(mris=True)
+    _add_fsaverage_sym(Path(root) / 'derivatives' / 'freesurfer')
+    e = _model_test_trf(root)
+    e.set(epoch='target', epoch_rejection='', raw='1-40', src='ico-2', parc='temporal', inv='free-6-MNE')
+
+    with pytest.raises(ValueError, match='full source map'):
+        e.load_model_test('full > base', 0, 0.1, metric='ev.mean', pmin=None, samples=0, xhemi=True)
+    with pytest.raises(ValueError, match='full source map'):
+        e.load_model_test('full > base', 0, 0.1, data='source.mean', xhemi=True)
+
+    # Default: related-measures test between hemispheres, on the left hemisphere of fsaverage_sym
+    ds, res = e.load_model_test('full > base', 0, 0.1, pmin=None, samples=4, xhemi=True, return_data=True)
+    assert isinstance(res, testnd.TTestRelated)
+    assert ds.n_cases == 6
+    assert ds['hemi'].cells == ('lh', 'rh')
+    assert sorted(ds['subject'].cells) == ['R0000', 'R0001', 'R0002']
+    assert res.p.source.subject == 'fsaverage_sym'
+    assert res.p.source.rh_n == 0
+    assert res.p.source.lh_n > 0
+    # The data is masked by the significance of the non-lateralized test
+    base_res = e.load_model_test('full > base', 0, 0.1, pmin=None, samples=4)
+    assert base_res.p.source.subject == 'fsaverage'
+    mask_lh, mask_rh = xhemi(base_res.p <= 0.05, parc='temporal')
+    expected_mask = (mask_lh > 0.5) | (mask_rh > 0.5)
+    assert expected_mask.x.any()
+    assert_array_equal(ds['ev'].x.any(0), expected_mask.x)
+    cache_dir = Path(root) / 'derivatives' / 'eelbrain' / 'cache' / 'trf-model-test'
+    manifests = [json.loads(path.read_text()) for path in cache_dir.rglob('*.manifest.json')]
+    assert any({'x1', 'x0', 'base', 'xhemi-annot', 'xhemi-src'} == set(manifest['dependencies']) for manifest in manifests)
+
+    # Without the mask, the whole hemisphere is tested
+    ds_unmasked, res_unmasked = e.load_model_test('full > base', 0, 0.1, pmin=None, samples=4, xhemi=True, xhemi_mask=False, return_data=True)
+    assert res_unmasked.p.source == res.p.source
+    assert_array_equal(ds['ev'].x, ds_unmasked['ev'].x * expected_mask.x)  # the masked data is the unmasked data times the mask
+    assert len(list(cache_dir.rglob('*.pickle'))) == 3
+
+    # A named test applies to the lh - rh difference; its (two-tailed) non-lateralized test is not significant, so the mask is empty
+    with pytest.raises(ValueError, match='no source is significant'):
+        e.load_model_test('full > base', 0, 0.1, test='trf-one-sample', pmin=None, samples=4, xhemi=True)
+    ds_diff, res_diff = e.load_model_test('full > base', 0, 0.1, test='trf-one-sample', pmin=None, samples=4, xhemi=True, xhemi_mask=False, return_data=True)
+    assert isinstance(res_diff, testnd.TTestOneSample)
+    assert ds_diff.n_cases == 3
+    assert 'hemi' not in ds_diff
+    assert res_diff.p.source.subject == 'fsaverage_sym'
+
+    # Report section: tables for both tests, brain plots for both tests (brain rendering is stubbed out)
+    with patch('eelbrain.report.source_brain_table') as source_brain_table:
+        source_brain_table.return_value.image.return_value = 'BRAIN-PLOT'
+        doc = e.show_model_test('full > base', heading='Modality', tstart=0, tstop=0.1, pmin=None, samples=4, xhemi=True, xhemi_mask=False, sig=False)
+    text = str(doc)
+    assert 'Test of predictive power' in text
+    assert 'Test of lateralization' in text
+    assert text.count('BRAIN-PLOT') == 2
+    assert source_brain_table.call_count == 2
+    args, _ = source_brain_table.call_args_list[1]
+    assert list(args[0]) == ['full > base']
+    assert_dataobj_equal(args[0]['full > base'].p, res_unmasked.p)
+    # With sig=True, each row of brain plots needs a significant test
+    with patch('eelbrain.report.source_brain_table') as source_brain_table:
+        source_brain_table.return_value.image.return_value = 'BRAIN-PLOT'
+        doc = e.show_model_test('full > base', heading='Modality', tstart=0, tstop=0.1, pmin=None, samples=4, xhemi=True)
+    assert 'Test of lateralization' in str(doc)
+    assert source_brain_table.call_count == (base_res.p.min() <= 0.05) + (res.p.min() <= 0.05)
+    # A comparison without significant predictive power gets no lateralization test
+    with patch('eelbrain.report.source_brain_table') as source_brain_table:
+        doc = e.show_model_test('full > base', heading='Modality', tstart=0, tstop=0.1, test='trf-one-sample', pmin=None, samples=4, xhemi=True)
+    text = str(doc)
+    assert 'Test of predictive power' in text
+    assert 'Test of lateralization' not in text
+    assert source_brain_table.call_count == 0
 
 
 @requires_mne_sample_data
@@ -3197,7 +3754,7 @@ def test_load_trfs_collection(samples_experiment):
         epochs = {**SampleExperiment.epochs, 'avc': EpochCollection(('auditory', 'visual'))}
 
     set_log_level('warning', 'mne')
-    root = samples_experiment(n_subjects=1, n_segments=4)
+    root = samples_experiment(n_subjects=1)
     e = SampleTRFCollection(root)
     e.set(subject='R0000', epoch='avc', epoch_rejection='', raw='1-40', inv='')
 
@@ -3223,14 +3780,202 @@ def test_load_trfs_source(samples_experiment):
     from eelbrain._experiment.tests.sample_experiment import SampleTRF
 
     set_log_level('warning', 'mne')
-    root = samples_experiment(n_subjects=2, n_segments=4, mris=True)
+    root = samples_experiment(mris=True)
     e = SampleTRF(root)
     e.set(epoch='target', epoch_rejection='', raw='1-40', src='ico-2', parc='ac', inv='free-6-MNE')
 
     ds = e.load_trfs('all', 'imp', 0, 0.1, smooth=0.005)
-    assert ds.n_cases == 2
-    assert sorted(ds['subject'].cells) == ['R0000', 'R0001']
+    assert ds.n_cases == 3
+    assert sorted(ds['subject'].cells) == ['R0000', 'R0001', 'R0002']
     # all subjects morphed onto the common brain, so kernels share one source space
     assert ds[0, 'imp'].source.subject == 'fsaverage'
     assert ds[1, 'imp'].source.subject == 'fsaverage'
     assert ds[0, 'imp'].source == ds[1, 'imp'].source
+
+
+def test_trans_file(samples_experiment):
+    "The forward solution depends on the content of the trans-file for the MRI subject"
+    set_log_level('warning', 'mne')
+    from eelbrain._experiment.tests.sample_experiment import SampleExperiment
+
+    root = samples_experiment(mris=True)
+
+    class Experiment(SampleExperiment):
+        mri_subjects = {'swapped': {'R0000': 'R0001', 'R0001': 'R0000'}}
+
+    # the trans-file is specific to the MRI subject
+    e = Experiment(root)
+    e.set(subject='R0000', mri='swapped', src='ico-2')
+    trans_ctx = e._resolve_derivative('trans-input')
+    trans_path = trans_ctx.node.path(trans_ctx)
+    assert trans_path.name == 'sub-R0001_trans.fif'
+    assert not trans_ctx.exists()
+    trans = mne.read_trans(trans_path.with_name('sub-R0000_trans.fif'))
+    trans['trans'][0, 3] += 0.001
+    mne.write_trans(trans_path, trans)
+    fwd = e.load_fwd()
+    assert_allclose(fwd['mri_head_t']['trans'], np.linalg.inv(trans['trans']), atol=1e-6)
+    fwd_ctx = e._resolve_derivative('fwd')
+
+    def touch_trans_file():
+        mtime = trans_path.stat().st_mtime_ns + 1_000_000_000
+        utime(trans_path, ns=(mtime, mtime))
+
+    # a trans-file that is saved again without changes leaves the forward solution valid
+    touch_trans_file()
+    assert fwd_ctx.is_valid()
+    manifest = json.loads(fwd_ctx.manifest_path.read_text())
+    entry = manifest['dependencies']['trans-input']
+    assert entry['fingerprint'] == {'from': 4, 'to': 5, 'trans': mne.read_trans(trans_path)['trans'].tolist()}
+    # a manifest from 0.43 development, when the fingerprint was the file fingerprint, is updated as long as the file is unchanged
+    manifest['dependencies']['trans-input'] = {'name': 'trans-input', 'fingerprint': entry['quick_fingerprint'], 'dependencies': {}}
+    fwd_ctx.manifest_path.write_text(json.dumps(manifest))
+    assert fwd_ctx.is_valid()
+    assert json.loads(fwd_ctx.manifest_path.read_text())['dependencies']['trans-input'] == entry
+    touch_trans_file()
+    assert fwd_ctx.is_valid()
+    # a different coregistration invalidates the forward solution
+    trans['trans'][0, 3] += 0.001
+    mne.write_trans(trans_path, trans, overwrite=True)
+    assert not fwd_ctx.is_valid()
+
+
+def test_mri_subjects(samples_experiment):
+    "Subject → MRI-subject mappings (Pipeline.mri_subjects and the mri state)"
+    from eelbrain._exceptions import ConfigurationError
+    from eelbrain._experiment.data import DataSpec
+    from eelbrain._experiment.tests.sample_experiment import SampleExperiment
+    from eelbrain import keydefaultdict
+
+    root = samples_experiment(mris=True)
+
+    class Experiment(SampleExperiment):
+        mri_subjects = {  # the identity mapping '' is always available
+            'fsaverage': keydefaultdict(lambda s: 'fsaverage'),
+            'scaled': keydefaultdict(lambda s: f'{s}-scaled'),
+            'prefixed': {'R0000': 'sub-R0000', 'R0001': 'sub-R0001', 'R0002': 'sub-R0002'},
+        }
+
+    e = Experiment(root)
+    assert e.get_field_values('mri') == ['', 'fsaverage', 'prefixed', 'scaled']
+    assert e.get('mri') == ''
+    # the sub- prefix is added unless the entry is a template (see mri_templates) or already has it
+    assert e.get('mrisubject', subject='R0001') == 'sub-R0001'
+    assert e.get_field_values('mrisubject') == ['fsaverage', 'sub-R0000', 'sub-R0001', 'sub-R0002']
+    assert e.get('mrisubject', mri='fsaverage') == 'fsaverage'
+    assert e.get_field_values('mrisubject') == ['fsaverage']
+    assert e.get_field_values('mrisubject', exclude='fsaverage') == []
+    assert e.get('mrisubject', mri='scaled') == 'sub-R0001-scaled'
+    assert e.get_field_values('mrisubject') == ['fsaverage', 'sub-R0000-scaled', 'sub-R0001-scaled', 'sub-R0002-scaled']
+    assert e.get('mrisubject', mri='prefixed') == 'sub-R0001'
+    assert e.get_field_values('mrisubject') == ['fsaverage', 'sub-R0000', 'sub-R0001', 'sub-R0002']
+    # show_subjects() can select a mapping
+    ds = e.show_subjects(mri='scaled', mrisubject=True, asds=True)
+    assert list(ds['mrisubject']) == ['sub-R0000-scaled', 'sub-R0001-scaled', 'sub-R0002-scaled']
+    assert e.get('mri') == 'scaled'
+
+    # the trans-file is stored with the subject's recordings, but named after the MRI subject it coregisters them with
+    from eelbrain._experiment.pathing import trans_file_path
+    trans_paths = {}
+    with e._temporary_state:
+        for mri in ('', 'prefixed', 'scaled', 'fsaverage'):
+            e.set(mri=mri, subject='R0001')
+            ctx = e._resolve_derivative('trans-input')
+            assert ctx.node.key_fields == ('subject', 'session', 'mrisubject')
+            trans_paths[mri] = ctx.node.path(ctx).relative_to(root).as_posix()
+    assert trans_paths[''] == 'derivatives/mne/sub-R0001/meg/sub-R0001_trans.fif'
+    assert trans_paths['prefixed'] == trans_paths['']
+    assert trans_paths['scaled'] == 'derivatives/mne/sub-R0001/meg/sub-R0001-scaled_trans.fif'
+    assert trans_paths['fsaverage'] == 'derivatives/mne/sub-R0001/meg/fsaverage_trans.fif'
+    assert trans_file_path({'subject': 'R0001', 'session': '1', 'mrisubject': 'fsaverage'}, datatype='meg').as_posix() == 'derivatives/mne/sub-R0001/ses-1/meg/fsaverage_ses-1_trans.fif'
+    with pytest.raises(ValueError, match="mrisubject"):
+        trans_file_path({'subject': 'R0001', 'session': '', 'mrisubject': ''}, datatype='meg')
+
+    # a group-level artifact is keyed on the mapping, not on the MRI subject of the subject that happens to be current
+    e.set(raw='1-40', epoch='target', inv='free-3-dSPM')
+    options = {'data': DataSpec('source'), 'samples': 0, 'test': 'left=right', 'tstart': None, 'tstop': None, 'pmin': None, 'disconnect_labels': True, 'baseline': True, 'src_baseline': None, 'smooth': None, 'samplingrate': None}
+    paths = {}
+    for mri in ('', 'fsaverage'):
+        for subject in e.iter(mri=mri):
+            ctx = e._resolve_derivative('test-result', options=options)
+            assert 'mrisubject' not in ctx.key()
+            paths[mri, subject] = ctx.artifact_path
+    assert len({path for (mri, _), path in paths.items() if mri == ''}) == 1
+    assert len({path for (mri, _), path in paths.items() if mri == 'fsaverage'}) == 1
+    assert paths['', 'R0000'] != paths['fsaverage', 'R0000']
+    # a subject-level artifact is keyed on the MRI subject, not on the mapping that selects it
+    options = {**options, 'test': 'twostage', 'samples': 8, 'disconnect_labels': False}
+    level_1_paths = {}
+    for mri in ('', 'prefixed'):
+        e.set(mri=mri, subject='R0000')
+        ctx = e._resolve_derivative('two-stage-level-2', options=options)
+        for dep, level_1 in ctx._dependency_handles():  # the group pins each subject's MRI on the edge
+            assert 'mri' not in level_1.key()
+            assert level_1.key()['mrisubject'] == f'sub-{dep.label}'
+            level_1_paths[mri, dep.label] = level_1.artifact_path
+    assert level_1_paths['', 'R0001'] == level_1_paths['prefixed', 'R0001']
+    # the mappings hold FreeSurfer directory names, so the group→subject edge only needs the mri state
+    from eelbrain._experiment.source.nodes import _subject_state
+    assert _subject_state({'mri': 'fsaverage'}, 'R0001', e._mri_subjects) == {'subject': 'R0001', 'mrisubject': 'fsaverage'}
+    assert _subject_state({'mri': 'scaled'}, 'R0001', e._mri_subjects) == {'subject': 'R0001', 'mrisubject': 'sub-R0001-scaled'}
+
+    # templates other than fsaverage are stored without the sub- prefix
+    class Templates(SampleExperiment):
+        mri_templates = ('template',)  # fsaverage and fsaverage_sym are always templates
+        mri_subjects = {'template': keydefaultdict(lambda s: 'template'), 'other': keydefaultdict(lambda s: 'other'), 'fsaverage': keydefaultdict(lambda s: 'fsaverage'), 'fsaverage_sym': keydefaultdict(lambda s: 'fsaverage_sym')}
+
+    e = Templates(root)
+    assert e.get('mrisubject', mri='template') == 'template'
+    assert e.get('mrisubject', mri='fsaverage') == 'fsaverage'
+    assert e.get('mrisubject', mri='fsaverage_sym') == 'fsaverage_sym'
+    assert e.get('mrisubject', mri='other') == 'sub-other'
+    assert e.get('mrisubject', mri='') == 'sub-R0000'
+
+    # a plain dict only needs entries for the subjects whose MRI is needed (here, the identity mapping is overridden)
+    class Incomplete(SampleExperiment):
+        mri_subjects = {'': {'R0000': 'R0000'}}
+
+    e = Incomplete(root)
+    assert e.get('mrisubject', subject='R0000') == 'sub-R0000'
+    assert e.get('mrisubject', subject='R0001') == ''  # a subject the mapping omits has no MRI subject
+    assert list(e.iter()) == ['R0000', 'R0001', 'R0002']  # but can be iterated over, e.g. for sensor-space analyses
+    assert e.get_field_values('mrisubject') == ['fsaverage', 'sub-R0000']  # and contributes no MRI subject
+    e.load_evoked(subject='R0001', epoch='target', raw='1-40')
+    with pytest.raises(ConfigurationError, match="R0001"):  # anything that needs the MRI raises
+        e.load_src()
+    with pytest.raises(ConfigurationError, match="R0001"):  # also when only the dependency tree is displayed
+        e.load_src(show_dependencies=True)
+    with pytest.raises(ConfigurationError, match="R0001"):
+        e.plot_brain()
+    ds = e.show_subjects(mri=True, mrisubject=True, asds=True)
+    assert list(ds['mrisubject']) == ['sub-R0000', '', '']
+    assert list(ds['mri'][1:]) == ['*not mapped', '*not mapped']
+
+    class NotAMapping(SampleExperiment):
+        mri_subjects = {'': 'fsaverage'}
+
+    with pytest.raises(TypeError, match="mri_subjects"):
+        NotAMapping(root)
+
+    class NotAName(SampleExperiment):
+        mri_subjects = {'': keydefaultdict(lambda s: None)}
+
+    with pytest.raises(TypeError, match=r"mri_subjects\[''\]\['R0000'\]=None"):
+        NotAName(root)
+
+    # only a missing entry resolves to an empty mrisubject; other errors from a mapping are raised
+    def lookup(subject):
+        raise ConfigurationError("the subject table has no MRI column")
+
+    class Failing(SampleExperiment):
+        mri_subjects = {'': keydefaultdict(lookup)}
+
+    with pytest.raises(ConfigurationError, match="no MRI column"):
+        Failing(root)
+
+    # a KeyError from inside a keydefaultdict factory is not a missing entry either
+    class FailingLookup(SampleExperiment):
+        mri_subjects = {'': keydefaultdict(lambda s: {'R0000': 'R0000'}[f'{s}-typo'])}
+
+    with pytest.raises(KeyError, match="R0000-typo"):
+        FailingLookup(root)

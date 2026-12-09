@@ -21,7 +21,6 @@ from scipy.spatial import ConvexHull
 from .._colorspaces import UNAMBIGUOUS_COLORS
 from .._data_obj import NDVar, NDVarArg, CategorialArg, IndexArg, Dataset, Sensor
 from .._text import ms
-from .._utils import deprecate_ds_arg
 from ._base import (
     CMapArg, ColorArg,
     PlotType, EelFigure, PlotData, AxisData, DataLayer,
@@ -119,7 +118,7 @@ class Topomap(SensorMapMixin, ColorMapMixin, TopoMapKey, EelFigure):
      - ``T``: open a larger ``Topomap`` plot with visible sensor names for the
        map under the mouse pointer.
     """
-    @deprecate_ds_arg
+
     def __init__(
             self,
             y: NDVarArg | Sequence[NDVarArg],
@@ -269,7 +268,7 @@ class TopomapBins(SensorMapMixin, ColorMapMixin, TopoMapKey, EelFigure):
      - ``T``: open a larger ``Topomap`` plot with visible sensor names for the
        map under the mouse pointer.
     """
-    @deprecate_ds_arg
+
     def __init__(
             self,
             y: NDVarArg | Sequence[NDVarArg],
@@ -449,8 +448,8 @@ class TopoButterfly(ColorMapMixin, TimeSlicerEF, TopoMapKey, YLimMixin, XAxisMix
     -----
     Topomap control:
      - LMB click in a butterfly plot fixates the topomap time
-     - RMB click in a butterfly plot removes the time point, the topomaps
-       follow the mouse pointer
+     - RMB click in a butterfly plot or ``esc`` removes the time point, the
+       topomaps follow the mouse pointer
      - ``.``: Increment the current topomap time (got right)
      - ``,``: Decrement the current topomap time (go left)
      - ``t``: open a ``Topomap`` plot for the time point under the mouse
@@ -472,7 +471,6 @@ class TopoButterfly(ColorMapMixin, TimeSlicerEF, TopoMapKey, YLimMixin, XAxisMix
     """
     _default_xlabel_ax = -2
 
-    @deprecate_ds_arg
     def __init__(
             self,
             y: NDVarArg | Sequence[NDVarArg] | Sequence[Sequence[NDVarArg]],
@@ -553,10 +551,7 @@ class TopoButterfly(ColorMapMixin, TimeSlicerEF, TopoMapKey, YLimMixin, XAxisMix
         self._n_cols = n_cols
         self.bfly_axes = self.axes[0::n_cols]
         self.topo_axes = [ax for i, ax in enumerate(self.axes) if i % n_cols != 0]
-        # Hide topo axes immediately so the background captured by _show() is already clean
-        # (lazy AxTopomap creation via _init_controller would otherwise leave format_axes
-        # ticks visible in the blitted background, showing through the topomap clip region)
-        for ax in self.topo_axes:
+        for ax in self.topo_axes:  # the topomaps are created in _init_controller(); until then the axes should be empty
             ax.set_axis_off()
         self.bfly_plots = []
         self.topo_plots = []
@@ -652,8 +647,8 @@ class TopoButterfly(ColorMapMixin, TimeSlicerEF, TopoMapKey, YLimMixin, XAxisMix
             self._t_label.remove()
             self._t_label = None
             self.canvas.draw()  # otherwise time label does not get redrawn
-        elif hasattr(self.canvas, 'redraw'):
-            self.canvas.redraw(self.topo_axes)
+        else:
+            self._redraw(self.topo_axes)
 
 
 class PltTopomap(PltIm):
@@ -1024,7 +1019,6 @@ class TopoArray(ColorMapMixin, TopoMapKey, XAxisMixin, EelFigure):
     """
     _make_axes = False
 
-    @deprecate_ds_arg
     def __init__(
             self,
             y: NDVarArg | Sequence[NDVarArg],

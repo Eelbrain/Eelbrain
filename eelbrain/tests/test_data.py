@@ -835,6 +835,27 @@ def test_factor():
     assert_array_equal(f.matches('b*'), [0, 0, 1, 1])
 
 
+def test_factor_nan():
+    "NaN in numeric input is a value like any other (e.g., n/a in a BIDS events file)"
+    x = Var([1., np.nan, 2., np.nan])
+    assert_array_equal(Factor(x), ['1.0', 'nan', '2.0', 'nan'])
+    assert_array_equal(Factor(x, labels={1: 'a'}), ['a', 'nan', '2.0', 'nan'])
+    assert_array_equal(Factor(x, labels={1: 'a'}, default=''), ['a', '', '', ''])
+    assert_array_equal(Factor(Var([1, np.nan])), ['1.0', 'nan'])
+    # a NaN key matches NaN values, regardless of which NaN object it is
+    for nan in [np.nan, float('nan'), np.float64('nan'), np.float32('nan')]:
+        assert_array_equal(Factor(x, labels={nan: 'n/a', 1: 'a'}), ['a', 'n/a', '2.0', 'n/a'])
+        assert_array_equal(Factor(['a', float('nan'), 'b'], labels={nan: 'n/a'}), ['a', 'n/a', 'b'])
+        assert_array_equal(Var.from_dict(x, {nan: 5, 1: 1}, default=0), [1, 5, 0, 5])
+    # the NaN key keeps its position in the cell order
+    assert Factor(x, labels={np.nan: 'n/a', 2: 'b', 1: 'a'}).cells == ('n/a', 'b', 'a')
+    # different NaN objects are distinct dict keys, but duplicates as labels
+    with pytest.raises(ValueError):
+        Factor(x, labels={np.nan: 'n/a', float('nan'): 'n/a'})
+    with pytest.raises(ValueError):
+        Var.from_dict(x, {np.nan: 1, float('nan'): 1})
+
+
 def test_factor_relabel():
     "Test Factor.relabel() method"
     f = Factor('aaabbbccc')
@@ -1762,7 +1783,7 @@ def test_sensor():
     assert s1.intersect(s2) == sensor[[1]]
     assert sensor._dim_index(np.array([0, 1, 1], bool)) == ['2', '3']
     # from MNE montage
-    m = mne.channels.make_standard_montage('standard_1020')
+    m = mne.channels.make_standard_montage('colin27_1020')
     s = Sensor.from_montage(m)
     assert s.names[0] == 'Fp1'
     # equality

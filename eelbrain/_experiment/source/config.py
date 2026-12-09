@@ -40,6 +40,8 @@ class InverseSolution(Configuration):
     def _coerce(cls, inv: str | InverseSolution) -> InverseSolution:
         if isinstance(inv, InverseSolution):
             return inv
+        if inv == '':
+            raise ValueError("inv='': source estimates require an inverse solution (see Pipeline.set_inv)")
         if isinstance(inv, str):
             return MinimumNormInverseSolution._from_string(inv)
         raise TypeError(f"{inv=}: invalid inverse solution specification")
@@ -86,7 +88,7 @@ class InverseSolution(Configuration):
 class MinimumNormInverseSolution(InverseSolution):
     """Normalized minimum-norm inverse configuration."""
 
-    DICT_ATTRS = ('kind', 'ori', 'snr', 'method', 'depth', 'pick_normal')
+    CACHE_ATTRS = ('kind', 'ori', 'snr', 'method', 'depth', 'pick_normal')
 
     def __init__(
             self,
@@ -150,8 +152,7 @@ class MinimumNormInverseSolution(InverseSolution):
         if self.snr > 0:
             items.append(f'{self.snr:g}')
         items.append(self.method)
-        if self.depth != 0.8:
-            items.append(f'{self.depth:g}')
+        items.append(f'{self.depth:g}')  # always included: an omitted depth is parsed as 0, and the canonical name has to stay stable for cache paths
         if self.pick_normal:
             items.append('pick_normal')
         return '-'.join(items)

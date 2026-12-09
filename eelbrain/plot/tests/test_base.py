@@ -1,4 +1,5 @@
 from itertools import chain
+from matplotlib.backend_bases import FigureCanvasBase
 import pytest
 
 from eelbrain import datasets, plot
@@ -118,6 +119,20 @@ def test_time_slicer():
     p2._set_time(.2)
     assert p1._current_time == .2
     assert p1._time_fixed is False
+
+
+@hide_plots
+def test_movie_frame_without_canvas():
+    "Movie frames for a figure whose canvas can not render (matplotlib 3.11 leaves a closed figure with a base canvas)"
+    ds = datasets.get_uts(True)
+    p = plot.Butterfly(ds['utsnd'])
+    shape = p._im_array().shape
+    FigureCanvasBase(p.figure)
+    p.set_time(.1)
+    assert p._im_array().shape == shape
+    p.set_time(.2)
+    assert p._im_array().shape == shape
+    p.close()
 
 
 def test_vlims():

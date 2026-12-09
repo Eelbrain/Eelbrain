@@ -26,7 +26,7 @@ from ..._exceptions import ConfigurationError, DataError
 from ..._io.fiff import KIT_NEIGHBORS
 from ..._io.txt import read_adjacency
 from ..._ndvar import filter_data
-from ..._text import enumeration
+from ..._text import enumeration, n_of
 from ..derivative_cache import Request
 from ..configuration import Configuration, ConfigurationDict, sequence_arg, typed_arg
 from ..exceptions import ICAMissingError
@@ -34,11 +34,13 @@ from ..pathing import ica_file_path
 
 MNE_VERBOSITY = 'WARNING'
 LOG = logging.getLogger(__name__)
+# MNE 1.13 renamed the built-in head-model montages (and MNE 1.14 removes the old names)
+LEGACY_MONTAGE_NAMES = {f'standard_{suffix}': f'colin27_{suffix}' for suffix in ('1005', '1020', 'alphabetic', 'postfixed', 'prefixed', 'primed')}
 
 
 class RawPipe(Configuration):
     """Base class for raw-pipeline configurations."""
-    DICT_ATTRS = ()
+    CACHE_ATTRS = ()
 
     def _can_resolve(self, pipes: Mapping[str, RawPipe]) -> bool:
         """Determine whether this pipe's dependencies are available in ``pipes``."""
@@ -123,7 +125,7 @@ class RawSource(RawPipe):
         in the data (edges with unknown channel names are silently dropped).
     ...
     """
-    DICT_ATTRS = ('sysname', 'rename_channels', 'montage', 'adjacency', 'kwargs')
+    CACHE_ATTRS = ('sysname', 'rename_channels', 'montage', 'adjacency', 'kwargs')
 
     def __init__(
             self,
@@ -134,6 +136,8 @@ class RawSource(RawPipe):
             **kwargs,
     ):
         RawPipe.__init__(self)
+        if isinstance(montage, str) and montage in LEGACY_MONTAGE_NAMES:
+            raise ConfigurationError(f"RawSource: {montage=} was renamed to {LEGACY_MONTAGE_NAMES[montage]!r} in MNE 1.13; update the configuration to the new name (cached data remains valid)")
         if isinstance(adjacency, str):
             if adjacency not in ('auto', 'grid', 'none') and adjacency not in mne.channels.get_builtin_ch_adjacencies():
                 adjacency = Path(adjacency)
@@ -175,8 +179,8 @@ class RawSource(RawPipe):
         picks = mne.pick_types(raw.info, meg=True, eeg=True, ref_meg=False, exclude=())
         return normalize_sensor_names(bad_chs, [raw.ch_names[i] for i in picks])
 
-    def _as_dict(self) -> dict:
-        out = RawPipe._as_dict(self)
+    def _cache_form_(self) -> dict:
+        out = RawPipe._cache_form_(self)
         if isinstance(self.montage, mne.channels.DigMontage):
             out['montage'] = Sensor.from_montage(self.montage)
         return out
@@ -207,7 +211,7 @@ class RawSource(RawPipe):
 
 class CachedRawPipe(RawPipe):
     _bad_chs_affect_cache: bool = False
-    DICT_ATTRS = ('source',)
+    CACHE_ATTRS = ('source',)
 
     def __init__(self, source: str, cache: bool = True):
         RawPipe.__init__(self)
@@ -269,11 +273,7 @@ class RawNotchFilter(CachedRawPipe):
         :meth:`mne.io.Raw.notch_filter`.
     """
 
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + (
-        'freqs',
-        'n_jobs',
-        'kwargs',
-    )
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('freqs', 'n_jobs', 'kwargs')
 
     def __init__(
             self,
@@ -338,7 +338,7 @@ class RawFilter(CachedRawPipe):
     --------
     Pipeline.raw
     """
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('l_freq', 'h_freq', 'n_jobs', 'kwargs')
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('l_freq', 'h_freq', 'n_jobs', 'kwargs')
 
     def __init__(
             self,
@@ -399,7 +399,7 @@ class RawFilter(CachedRawPipe):
 
 
 class RawFilterElliptic(CachedRawPipe):
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('low_stop', 'low_pass', 'high_pass', 'high_stop', 'gpass', 'gstop')
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('low_stop', 'low_pass', 'high_pass', 'high_stop', 'gpass', 'gstop')
 
     def __init__(self, source, low_stop, low_pass, high_pass, high_stop, gpass, gstop):
         CachedRawPipe.__init__(self, source)
@@ -501,9 +501,9 @@ class RawICA(CachedRawPipe):
         Name of the raw pipe to use for input data.
     task
         Task(s) to use for estimating ICA components. Can be omitted (``None``)
-        when the experiment has exactly one task, or when the ICA step occurs
+        when the experiment has exactly one task, when the ICA step occurs
         after a :class:`RawMaxwell` step (in which case all tasks are used, see
-        Notes).
+        Notes), or with ``per_task=True`` (which requires ``task=None``).
     method
         Method for ICA decomposition (default: ``'extended-infomax'``; see
         :class:`mne.preprocessing.ICA`).
@@ -517,6 +517,10 @@ class RawICA(CachedRawPipe):
         a different value for ``reject`` is specified here.
     cache
         Cache the resulting raw files (default ``False``).
+    per_task
+        Estimate a separate ICA decomposition for each task (default ``False``:
+        one decomposition per subject, estimated from the data specified in
+        ``task``). Requires ``task=None``; see Notes.
     ...
         Additional parameters for :class:`mne.preprocessing.ICA`.
 
@@ -548,6 +552,13 @@ class RawICA(CachedRawPipe):
 
     This step merges bad channels from all tasks.
 
+    With ``per_task=True``, each task gets its own ICA decomposition, estimated
+    from that task's data only and applied to that task only (e.g., when tasks
+    were recorded at different head positions without Maxwell filtering). The
+    ICA file is then keyed by task, and :meth:`Pipeline.make_ica` and
+    :meth:`Pipeline.make_ica_selection` operate on the current
+    :ref:`state-task`. Run concatenation follows the same rule as above.
+
     Examples
     --------
     Some ICA examples::
@@ -567,7 +578,8 @@ class RawICA(CachedRawPipe):
             }
 
     """
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('task', 'kwargs', 'fit_kwargs')
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('task', 'kwargs', 'fit_kwargs')
+    CACHE_DEFAULTS = {'per_task': False}
 
     run: str | Sequence[str] = None
     # Whether to concatenate all runs per subject/session/acquisition for the ICA fit.
@@ -582,17 +594,43 @@ class RawICA(CachedRawPipe):
             random_state: int = 0,
             fit_kwargs: dict[str, Any] = None,
             cache: bool = False,
+            per_task: bool = False,
             **kwargs,
     ):
         CachedRawPipe.__init__(self, source, cache)
         self.task = sequence_arg('task', task, allow_none=True)
+        if per_task and self.task is not None:
+            raise ConfigurationError(f"RawICA: {per_task=} requires task=None (got {task=}); each task is decomposed separately")
+        self.per_task = per_task
         self.method = method
         self.random_state = random_state
         self.kwargs = {'method': method, 'random_state': random_state, **kwargs}
         self.fit_kwargs = dict(fit_kwargs) if fit_kwargs else {}
 
+    def ica_key_fields(self) -> tuple[str, ...]:
+        """State fields that identify one ICA decomposition (also the entities in the ICA file name)"""
+        fields = ['subject', 'session']
+        if self.per_task:
+            fields.append('task')
+        fields.append('acquisition')
+        if not self._concatenate_runs:
+            fields.append('run')
+        return tuple(fields)
+
+    def fit_tasks(self, ctx: Request) -> tuple[str, ...]:
+        """Tasks whose data the ICA for ``ctx`` is estimated from
+
+        Parameters
+        ----------
+        ctx
+            Request whose state identifies the ICA (with ``per_task``, its task).
+        """
+        if self.per_task:
+            return (ctx.state['task'],)
+        return self.task
+
     def path(self, ctx: Request) -> Path:
-        return ctx.root / ica_file_path(ctx.state, self.name, self._concatenate_runs, datatype=ctx.datatype)
+        return ctx.root / ica_file_path(ctx.state, self.name, self.ica_key_fields(), datatype=ctx.datatype)
 
     def _load_ica(
             self,
@@ -643,7 +681,7 @@ class RawICA(CachedRawPipe):
         fit_kwargs
             Fitting arguments, with the default artifact-rejection thresholds.
         """
-        # Copy: self.kwargs is in DICT_ATTRS and thus fingerprinted, so resolving in
+        # Copy: self.kwargs is in CACHE_ATTRS and thus fingerprinted, so resolving in
         # place would invalidate every existing ICA manifest.
         kwargs = self.kwargs.copy()
         kwargs.setdefault('max_iter', 256)
@@ -696,7 +734,7 @@ class RawICA(CachedRawPipe):
         # Task that has not been used for ICA fit
         if noise:
             bads.update(ctx.load(raw_node_name(self.source), options={'noise': True}, view='bads'))
-        elif ctx.state['task'] not in self.task:
+        elif ctx.state['task'] not in self.fit_tasks(ctx):
             bads.update(ctx.load(raw_node_name(self.source), view='bads'))
         return sorted(bads)
 
@@ -736,7 +774,7 @@ class RawApplyICA(CachedRawPipe):
             }
 
     """
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('ica_source',)
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('ica_source',)
 
     def __init__(
             self,
@@ -821,6 +859,52 @@ def find_chpi(
     return None
 
 
+class _MNELogFilter(logging.Filter):
+    """Forward selected MNE log messages to the pipeline log
+
+    Currently only used for Maxwell filtering, with a purpose-built mechanism for tracking the time interval being processed.
+    """
+    MESSAGES = ('Automatic origin fit', 'Using origin', 'Bad MEG channels being reconstructed', 'No bad MEG channels', 'Static bad channels', 'Static flat channels')
+
+    def __init__(self, logger: logging.Logger, raw_name: str):
+        super().__init__()
+        self.logger = logger
+        self.raw_name = raw_name
+        self.messages = []
+        self.interval = None
+        self.excluded = []
+        self.flat = None
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno >= logging.WARNING:
+            return True
+        message = record.getMessage().strip()
+        if message.startswith('Scanning for bad channels'):
+            # Bad channel detection only scans good stretches of at least `duration`; frequent BAD_ annotations can leave none
+            if message.startswith('Scanning for bad channels in 0 '):
+                self.logger.warning("Raw %s: %s (no stretch without BAD_ annotations is long enough for bad channel detection)", self.raw_name, message)
+            else:
+                self.logger.info("Raw %s: %s", self.raw_name, message)
+        elif message.startswith(self.MESSAGES):
+            # Messages about the origin and bad channels are relevant for diagnosing an ill-conditioned basis, so keep them for the error message; the detector and the filter proper repeat some of them
+            if message not in self.messages:
+                self.messages.append(message)
+                self.logger.info("Raw %s: %s", self.raw_name, message)
+        elif message.startswith('Interval'):  # "Interval   3:   10.000 -   14.999"
+            self.interval = ' '.join(message.split())
+            self.excluded = []
+        elif message.startswith('Bad:'):  # "Bad:       MEG 046 12.3"
+            # An exception here would propagate out of MNE's logging call, so keep the text as is if the format is unexpected
+            excluded = message[4:].strip()
+            name, _, z = excluded.rpartition(' ')
+            if name:
+                excluded = f"{name} (z={z})"
+            self.excluded.append(excluded)
+        elif message.startswith('Flat ('):  # "Flat ( 2): MEG 046 MEG 086"
+            self.flat = ' '.join(message.split()).replace('( ', '(')
+        return False
+
+
 class RawMaxwell(CachedRawPipe):
     """Maxwell filter raw pipe.
 
@@ -831,6 +915,9 @@ class RawMaxwell(CachedRawPipe):
     bad_condition
         How to deal with ill-conditioned SSS matrices; by default, an error is
         raised, which might prevent the process to complete for some subjects.
+        An ill-conditioned basis usually points to a problem with the recording
+        (an inaccurate head digitization or device-to-head transform, which
+        misplace the automatically fitted origin, or too many bad channels).
         Set to ``'warning'`` to proceed anyway.
     cache
         Cache the resulting raw files (default ``True``).
@@ -850,6 +937,13 @@ class RawMaxwell(CachedRawPipe):
         room data. With ``st_only=True``, the head positions only enter the temporal
         projection basis (see :func:`mne.preprocessing.maxwell_filter`) and
         the output is not compensated; a warning is issued.
+    flat_duration
+        Segments in which an MEG channel is flat (constant, e.g. due to
+        amplifier saturation) for at least this duration (in s) are marked with
+        a ``BAD_flat`` annotation (see :func:`mne.preprocessing.annotate_amplitude`)
+        and skipped by bad channel detection and Maxwell filtering (default
+        0.03). Channels that are flat for at least 5% of the recording are
+        marked as bad instead. Set to ``None`` to disable.
     filter_chpi
         Remove cHPI signals and line noise with :func:`mne.chpi.filter_chpi`
         before Maxwell filtering (default: same as ``head_pos``). This only
@@ -896,14 +990,17 @@ class RawMaxwell(CachedRawPipe):
     -----
     Empty room recordings are prepared with :func:`mne.preprocessing.maxwell_filter_prepare_emptyroom` before filtering: the device-to-head transform, digitization and bad channels of the task recording are injected, so that the empty room is filtered in the same coordinate frame, with the same origin and destination, and retains the same SSS components as the task recording (the ``'in'`` regularization selects components from the sensor geometry alone). The noise covariance therefore spans the same subspace as the data. Bad channels are the union of the task recording's and the empty room's own.
     Flat channels are automatically marked as bad by :func:`mne.preprocessing.find_bad_channels_maxwell`.
+    Segments in which channels are temporarily flat are annotated and skipped (see ``flat_duration``),
+    and the ``BAD_flat`` annotations are stored with the filtered data.
     :meth:`Pipeline.show_head_position_overview` marks recordings with continuous HPI with ``†``; those are the recordings that benefit from ``head_pos=True``.
     When a subject has several recordings at different head positions, the SSS reconstruction moves them all to a common position (the duration-weighted average) so that they share one forward solution. With ``st_only=True``, only the temporal projection is applied and the data keep their original head position; source estimates then require all recordings of a subject to share one head position.
     """
 
     _bad_chs_affect_cache = True
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('bad_condition', 'h_freq', 'head_pos', 'filter_chpi', 'rotation_velocity_limit', 'translation_velocity_limit', 'mean_distance_limit', 'kwargs')
-    DICT_DEFAULTS = {
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('bad_condition', 'h_freq', 'flat_duration', 'head_pos', 'filter_chpi', 'rotation_velocity_limit', 'translation_velocity_limit', 'mean_distance_limit', 'kwargs')
+    CACHE_DEFAULTS = {
         'h_freq': 40.,
+        'flat_duration': 0.03,
         'head_pos': False,
         'filter_chpi': False,
         'rotation_velocity_limit': None,
@@ -919,6 +1016,10 @@ class RawMaxwell(CachedRawPipe):
         'st_duration', 'st_correlation', 'st_fixed', 'st_only', 'st_overlap',
     ))
     _valid_kwargs = _shared_kwargs | _detector_only_kwargs | _maxwell_filter_only_kwargs
+    # Limits for the difference between consecutive samples in flat segments. The values are borrowed from find_bad_channels_maxwell, which however applies them to the SD over 30 ms windows, so the two criteria are not equivalent
+    _flat_limits = {'mag': 0.01e-15, 'grad': 0.01e-13}
+    # Channels that are flat for at least this percentage of the recording are marked as bad instead of annotated
+    _flat_bad_percent = 5
 
     def __init__(
         self,
@@ -926,6 +1027,7 @@ class RawMaxwell(CachedRawPipe):
         bad_condition: str = 'error',
         cache: bool = True,
         h_freq: float | None = 40.,
+        flat_duration: float | None = 0.03,
         head_pos: bool = False,
         filter_chpi: bool | None = None,
         rotation_velocity_limit: float | None = None,
@@ -952,6 +1054,7 @@ class RawMaxwell(CachedRawPipe):
         if h_freq is None and (head_pos or filter_chpi):
             raise ConfigurationError("RawMaxwell(h_freq=None): bad channels are detected before the cHPI signals are removed, so the low-pass filter is required with head_pos=True or filter_chpi=True")
         self.h_freq = h_freq
+        self.flat_duration = flat_duration
         self.head_pos = head_pos
         self.filter_chpi = filter_chpi
         self.rotation_velocity_limit = rotation_velocity_limit
@@ -990,23 +1093,87 @@ class RawMaxwell(CachedRawPipe):
 
         shared_kwargs = {key: value for key, value in self.kwargs.items() if key in self._shared_kwargs}
         shared_kwargs.update(calibration=calibration, cross_talk=cross_talk, bad_condition=self.bad_condition, coord_frame='head', head_pos=head_pos)
-        # find bad channels
-        detector_kwargs = {key: value for key, value in self.kwargs.items() if key in self._detector_only_kwargs}
-        noisy_chs, flat_chs = mne.preprocessing.find_bad_channels_maxwell(raw, h_freq=self.h_freq, verbose=MNE_VERBOSITY, **shared_kwargs, **detector_kwargs)
-        raw.info['bads'] = sorted(raw.info['bads'] + noisy_chs + flat_chs)
-        if filter_chpi:
-            logger.info("Raw %s: removing %s", raw_name, 'line noise' if noise else 'cHPI signals and line noise')
-            mne.chpi.filter_chpi(raw, allow_line_only=noise, verbose=MNE_VERBOSITY)
-        # Maxwell filter
-        kwargs = {key: value for key, value in self.kwargs.items() if key in self._maxwell_filter_only_kwargs}
-        kwargs.update(shared_kwargs)
-        st_duration = kwargs.get('st_duration')
-        if st_duration is not None and kwargs.get('st_overlap', True):
-            # MNE's overlapping tSSS uses a Hann window of round(st_duration * sfreq) samples with 50% overlap, which only satisfies the constant-overlap-add constraint for an even sample count; nudge st_duration up by one sample when it would be odd
-            n_samples = int(round(st_duration * raw.info['sfreq']))
-            if n_samples % 2:
-                kwargs = {**kwargs, 'st_duration': (n_samples + 1) / raw.info['sfreq']}
-        raw_sss = mne.preprocessing.maxwell_filter(raw, destination=destination, verbose=MNE_VERBOSITY, **kwargs)
+        # Preprocess by annotating saturated channels
+        if self.flat_duration is not None:
+            annotations, flat_bads = mne.preprocessing.annotate_amplitude(raw, flat=self._flat_limits, bad_percent=self._flat_bad_percent, min_duration=self.flat_duration, picks='meg', verbose=False)
+            if flat_bads:
+                logger.info("Raw %s: marking channels that are flat for at least %s%% of the recording as bad: %s", raw_name, self._flat_bad_percent, ', '.join(flat_bads))
+                raw.info['bads'] = sorted(raw.info['bads'] + flat_bads)
+            if len(annotations):
+                logger.info("Raw %s: annotating %s as BAD_flat (%.1f s)", raw_name, n_of(len(annotations), 'segment'), annotations.duration.sum())
+                raw.set_annotations(raw.annotations + annotations)
+            skip_by_annotation = shared_kwargs.get('skip_by_annotation', ('edge', 'bad_acq_skip'))
+            if isinstance(skip_by_annotation, str):
+                skip_by_annotation = (skip_by_annotation,)
+            shared_kwargs['skip_by_annotation'] = (*skip_by_annotation, 'bad_flat')
+        # The conditioning of the SSS basis depends on the origin and on which channels are available; MNE reports both, so forward those messages to the pipeline log
+        mne_log = _MNELogFilter(logger, raw_name)
+        logging.getLogger('mne').addFilter(mne_log)
+        phase = 'detection'
+        try:
+            # find bad channels
+            detector_kwargs = {key: value for key, value in self.kwargs.items() if key in self._detector_only_kwargs}
+            noisy_chs, flat_chs = mne.preprocessing.find_bad_channels_maxwell(raw, h_freq=self.h_freq, verbose='DEBUG', **shared_kwargs, **detector_kwargs)
+            raw.info['bads'] = sorted(raw.info['bads'] + noisy_chs + flat_chs)
+            phase = 'filter'
+            if filter_chpi:
+                logger.info("Raw %s: removing %s", raw_name, 'line noise' if noise else 'cHPI signals and line noise')
+                mne.chpi.filter_chpi(raw, allow_line_only=noise, verbose=MNE_VERBOSITY)
+            # Maxwell filter
+            kwargs = {key: value for key, value in self.kwargs.items() if key in self._maxwell_filter_only_kwargs}
+            kwargs.update(shared_kwargs)
+            st_duration = kwargs.get('st_duration')
+            if st_duration is not None and kwargs.get('st_overlap', True):
+                # MNE's overlapping tSSS uses a Hann window of round(st_duration * sfreq) samples with 50% overlap, which only satisfies the constant-overlap-add constraint for an even sample count; nudge st_duration up by one sample when it would be odd
+                n_samples = int(round(st_duration * raw.info['sfreq']))
+                if n_samples % 2:
+                    kwargs = {**kwargs, 'st_duration': (n_samples + 1) / raw.info['sfreq']}
+            raw_sss = mne.preprocessing.maxwell_filter(raw, destination=destination, verbose='INFO', **kwargs)
+        except RuntimeError as error:
+            if 'badly conditioned' not in str(error):
+                raise
+            # Diagnostic information for badly conditioned basis
+            if mne_log.flat:
+                flat_context = f"; {mne_log.flat}"
+            else:
+                flat_context = ''
+            if phase == 'filter':
+                context = "The error occurred in the Maxwell filter, after bad channel detection."
+            elif mne_log.excluded:
+                # The detection excludes the noisiest channel from the interval and repeats until none exceeds the limit; an artifact affecting many channels at once (e.g., clipping) shrinks the basis until it is ill-conditioned
+                context = f"The error occurred during bad channel detection in {mne_log.interval}, after excluding {n_of(len(mne_log.excluded), 'noisy channel')} from this interval ({', '.join(mne_log.excluded)}){flat_context}."
+            elif mne_log.interval:
+                context = f"The error occurred during bad channel detection in {mne_log.interval}, with the initial sensor geometry{flat_context}."
+            else:
+                context = f"The error occurred during bad channel detection, while preparing the SSS basis for the whole recording with the initial sensor geometry, before any interval was processed{flat_context}."
+            # A sensor with a wrong location close to the origin dominates the internal basis; MNE does not check sensor positions, so list the MEG sensors inside the head sphere
+            try:
+                radius, origin = mne.bem.fit_sphere_to_headshape(raw.info, units='m', verbose=False)[:2]
+            except (RuntimeError, ValueError) as fit_error:
+                # No or too few digitization points; MNE only needs them itself for origin='auto', so the filter can get this far without them
+                misplaced = []
+                sensor_check = f" MEG sensor positions could not be checked against the head sphere: {fit_error}"
+            else:
+                if not isinstance(shared_kwargs.get('origin', 'auto'), str):
+                    origin = numpy.asarray(shared_kwargs['origin'], float)
+                picks = mne.pick_types(raw.info, meg=True, ref_meg=False, exclude='bads')
+                sensor_locs = mne.transforms.apply_trans(raw.info['dev_head_t'], numpy.array([raw.info['chs'][i]['loc'][:3] for i in picks]))
+                misplaced = [raw.ch_names[i] for i, distance in zip(picks, numpy.linalg.norm(sensor_locs - origin, axis=1)) if distance < radius]
+                sensor_check = ''
+            generic_hint = "an inaccurate head digitization or device-to-head transform, which misplace the automatically fitted origin, or too many bad channels. Check the recording's digitization and head position; alternatively, set the origin explicitly, lower int_order, or use RawMaxwell(bad_condition='warning') to proceed anyway."
+            if misplaced:
+                hint = f"{n_of(len(misplaced), 'MEG sensor')} located inside the head sphere (radius {radius * 1000:.0f} mm), indicating wrong channel positions: {', '.join(misplaced)}. Mark these channels as bad or fix their positions."
+            elif phase == 'detection' and mne_log.excluded:
+                if self.flat_duration is None:
+                    flat_hint = "Set flat_duration to annotate and skip segments in which channels are flat"
+                else:
+                    flat_hint = "Segments in which channels are flat are annotated and skipped automatically (see flat_duration)"
+                hint = f"Excluding many channels from one interval indicates an artifact affecting many channels in that segment (e.g., clipping) rather than a problem with the sensor geometry. {flat_hint}; mark other artifacts with BAD_ annotations and list them in skip_by_annotation. Otherwise, this usually indicates {generic_hint}{sensor_check}"
+            else:
+                hint = f"This usually indicates {generic_hint}{sensor_check}"
+            raise DataError(f"{fpath}: the SSS basis is ill-conditioned ({'; '.join([str(error), *mne_log.messages])}). {context} {hint}") from error
+        finally:
+            logging.getLogger('mne').removeFilter(mne_log)
         if head_pos is not None:
             # drop 'chpi' channels appended by maxwell_filter
             drop_picks = mne.pick_types(raw_sss.info, meg=False, chpi=True)
@@ -1033,7 +1200,7 @@ class RawMaxwell(CachedRawPipe):
 
 class RawOversampledTemporalProjection(CachedRawPipe):
     """Oversampled temporal projection: see :func:`mne.preprocessing.oversampled_temporal_projection`"""
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('duration',)
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('duration',)
 
     def __init__(
             self,
@@ -1080,7 +1247,7 @@ class Reference(Configuration):
     --------
     Pipeline.references
     """
-    DICT_ATTRS = ('reference', 'add', 'drop')
+    CACHE_ATTRS = ('reference', 'add', 'drop')
 
     def __init__(
             self,
@@ -1173,7 +1340,7 @@ class RawReReference(Reference, CachedRawPipe):
     --------
     Pipeline.raw
     """
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + Reference.DICT_ATTRS
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + Reference.CACHE_ATTRS
 
     def __init__(
             self,
@@ -1302,7 +1469,7 @@ def assemble_raw_pipes(
                     after_maxwell = any(isinstance(resolved[name], RawMaxwell) for name in lineages[pipe.source])
                     pipe._concatenate_runs = after_maxwell
                     if pipe.task is None:
-                        if len(tasks) == 1 or after_maxwell:
+                        if len(tasks) == 1 or after_maxwell or pipe.per_task:
                             pipe.task = tasks
                         else:
                             raise ConfigurationError(f"RawICA {key!r} has task=None but the experiment has {len(tasks)} tasks. Specify task explicitly, or place the ICA step after a RawMaxwell step to use all tasks. Available tasks: {', '.join(tasks)}.")

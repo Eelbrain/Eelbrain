@@ -223,6 +223,8 @@ class RecordingEpochsDerivative(Derivative[Any]):
         tmin, tmax, tstop, decim, variable_tmax = epoch._extraction_parameters(ds, ctx.options)
         # Baseline correction is deferred to a view operation and must not enter the cache,
         # except for post_baseline_trigger_shift epochs where it has to precede the shift.
+        # A Factor-valued 'value' (e.g. from label_events) is converted to a
+        # stable numeric trigger + matching event_id automatically.
         if variable_tmax:
             epochs_list = load.mne.variable_length_mne_epochs(ds, tmin, tmax, None, allow_truncation=True, decim=decim, reject_by_annotation=False, i_start='sample', trigger='value')
             epoch_value = Datalist(epochs_list, 'epochs')
@@ -403,11 +405,14 @@ class EpochsDerivative(UncachedDerivative[Dataset]):
         out = {'sample': ds['sample']}
         for attr in epoch._eval_attrs():
             out[attr] = getattr(epoch, attr)
-        if ds.info.get(INTERPOLATE_CHANNELS, False) and INTERPOLATE_CHANNELS in ds:
-            out[INTERPOLATE_CHANNELS] = ds[INTERPOLATE_CHANNELS]
-        if ds.info.get(INTERPOLATE_WINDOWS, False) and INTERPOLATE_WINDOWS in ds:
-            out[INTERPOLATE_WINDOWS] = ds[INTERPOLATE_WINDOWS]
         return out
+
+    def normalize_stored_dependencies(self, dependencies: dict[str, Any]) -> None:
+        # <= 0.43.0b6: the interpolation columns were also recorded for 'epoch-events'
+        fingerprint = dependencies.get('epoch-events', {}).get('fingerprint')
+        if isinstance(fingerprint, dict):
+            fingerprint.pop(INTERPOLATE_CHANNELS, None)
+            fingerprint.pop(INTERPOLATE_WINDOWS, None)
 
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
         return {

@@ -9,6 +9,7 @@ try:
 except ImportError:
     from scipy.stats import SpearmanRConstantInputWarning as ConstantInputWarning  # < 1.9
 
+from .. import _info
 from ._boosting_opt import error_for_indexes
 from .shared import DeconvolutionData
 
@@ -24,11 +25,11 @@ class Evaluator:
             data: DeconvolutionData,
             segments: list[np.ndarray] = None,  # evaluations for different test-segments
     ):
-        n = len(data.y)
+        n = data.y.n_rows
         if self.vector:
-            if not data.vector_dim:
+            if not data.y.vector_dim:
                 raise ValueError(f"{self.__class__.__name__}: Vector evaluator for non-vector data")
-            n //= len(data.vector_dim)
+            n //= len(data.y.vector_dim)
         self.data = data
         self.segments = segments
         self.xs = [np.empty(n, np.float64) for _ in segments]
@@ -57,7 +58,8 @@ class Evaluator:
 
     def get(self, i: int = 0):
         "Fit metric for the ``i``-th entry of ``segments``"
-        return self.data.package_value(self.xs[i], self.name, meas=self.meas)
+        info = _info.for_stat_map(self.meas) if self.meas else None
+        return self.data.y.package_values(self.xs[i], self.name, info)[0]
 
 
 class L1(Evaluator):
@@ -168,10 +170,9 @@ class VectorL1(Evaluator):
             y: np.ndarray,  # actual data
             y_pred: np.ndarray,  # data predicted by model
     ):
-        err = norm(y - y_pred, axis=0)
         for x, segments in zip(self.xs, self.segments):
-            err_i = self._crop_y(segments, err)
-            x[i] = err_i.sum(-1)
+            y_i, y_pred_i = self._crop_y(segments, y, y_pred)  # y_pred is only defined in the predicted segments
+            x[i] = norm(y_i - y_pred_i, axis=0).sum()
 
 
 class VectorL2(Evaluator):
@@ -185,12 +186,9 @@ class VectorL2(Evaluator):
             y: np.ndarray,  # actual data
             y_pred: np.ndarray,  # data predicted by model
     ):
-        err = y - y_pred
-        err **= 2
-        err = err.sum(0)
         for x, segments in zip(self.xs, self.segments):
-            err_i = self._crop_y(segments, err)
-            x[i] = err_i.sum()
+            y_i, y_pred_i = self._crop_y(segments, y, y_pred)  # y_pred is only defined in the predicted segments
+            x[i] = ((y_i - y_pred_i) ** 2).sum()
 
 
 class VectorL1Total(Evaluator):
@@ -238,8 +236,8 @@ class VectorCorrelation(Evaluator):
             y_pred: np.ndarray,  # data predicted by model
     ):
         for x, segments in zip(self.xs, self.segments):
-            y, y_pred = self._crop_y(segments, y, y_pred)
-            x[i] = self._r(y, y_pred)
+            y_i, y_pred_i = self._crop_y(segments, y, y_pred)
+            x[i] = self._r(y_i, y_pred_i)
 
     def _r(self, y, y_pred):
         # shape (space, time)
@@ -254,7 +252,7 @@ class VectorCorrelation(Evaluator):
         y_scale = (y_norm ** 2).mean() ** 0.5
         if y_scale == 0:
             return 0
-        elif self.data.scale_data == 'l2':
+        elif self.data.y.scale_norm == 'l2':
             y_l2 = y
         else:
             y_l2 = y / y_scale
@@ -281,7 +279,7 @@ class VectorCorrelationL1(VectorCorrelation):
         y_scale = y_norm.mean()
         if y_scale == 0:
             return 0
-        elif self.data.scale_data == 'l1':
+        elif self.data.y.scale_norm == 'l1':
             y_l1 = y
         else:
             y_l1 = y / y_scale

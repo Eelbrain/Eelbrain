@@ -37,7 +37,7 @@ from .base import CACHE_DISAMBIGUATION_SUFFIX, MANIFEST_SCHEMA_VERSION, MANIFEST
 class GCCategory(str, Enum):
     """Classification of one cache path during garbage collection (see :meth:`DerivativeRegistry.scan_cache`)."""
 
-    DEAD_NODE_DIR = 'dead_node_dir'                # top-level cache dir with no registered node
+    DEAD_NODE_DIR = 'dead_node_dir'                # top-level cache dir with no registered node, or whose node is no longer cached
     SCHEMA = 'schema'                              # manifest schema_version is outdated
     DERIVATIVE_VERSION = 'derivative_version'      # manifest derivative_version differs from the registered node
     ORPHAN_MANIFEST = 'orphan_manifest'            # in-cache artifact is missing
@@ -84,7 +84,51 @@ class GCReport:
 
     def collect(self) -> None:
         """Delete the cache files flagged by this scan."""
-        _collect(self)
+        registry = self.registry
+        touched_dirs: set[Path] = set()
+        n_removed = 0
+        counts: dict[str, int] = {}
+        for entry in sorted(self.deletable(), key=lambda entry: _GC_DELETE_PHASE.get(entry.category, 1)):
+            if entry.category is GCCategory.STALE_DISAMBIGUATION:
+                continue  # sidecars are pruned against post-deletion reality below
+            paths = [entry.path]
+            if entry.manifest_path is not None and entry.manifest_path != entry.path:
+                paths.append(entry.manifest_path)
+            for path in paths:
+                if _gc_remove_path(registry, path):
+                    n_removed += 1
+                    touched_dirs.add(path.parent)
+                    counts[entry.category.value] = counts.get(entry.category.value, 0) + 1
+                    detail = f"; {entry.reason}" if entry.reason else ''
+                    registry.log.debug("Cache GC: removed %s (%s%s)", registry.describe_artifact_path(path), entry.category.value, detail)
+        for sidecar_path in self.disambiguation_sidecars:
+            if not sidecar_path.exists():
+                continue
+            base_path = sidecar_path.with_name(sidecar_path.name[:-len(CACHE_DISAMBIGUATION_SUFFIX)])
+            mapping = registry._read_cache_disambiguation(base_path)
+            keep = {digest: suffix for digest, suffix in mapping.items() if _disambiguation_target_exists(base_path, suffix)}
+            if keep == mapping and mapping:
+                continue
+            if keep:
+                registry._write_cache_disambiguation(base_path, keep)
+                registry.log.debug("Cache GC: pruned %i entries from %s", len(mapping) - len(keep), registry.describe_artifact_path(sidecar_path))
+            elif _gc_remove_path(registry, sidecar_path):
+                n_removed += 1
+                touched_dirs.add(sidecar_path.parent)
+                counts[GCCategory.STALE_DISAMBIGUATION.value] = counts.get(GCCategory.STALE_DISAMBIGUATION.value, 0) + 1
+                registry.log.debug("Cache GC: removed %s (%s)", registry.describe_artifact_path(sidecar_path), GCCategory.STALE_DISAMBIGUATION.value)
+        for directory in sorted(touched_dirs, key=lambda path: len(path.parts), reverse=True):
+            while directory != registry.cache_dir and directory.is_relative_to(registry.cache_dir):
+                try:
+                    directory.rmdir()  # only succeeds when empty
+                except OSError:
+                    break
+                directory = directory.parent
+        if n_removed:
+            summary = ', '.join(f"{name}: {count}" for name, count in sorted(counts.items()))
+            registry.log.info("Cache GC: removed %i files (%s): %s", n_removed, _format_size(self.total_size()), summary)
+        else:
+            registry.log.info("Cache GC: nothing to remove")
 
     def deletable(self) -> list[GCEntry]:
         """The entries that :meth:`collect` will delete."""
@@ -148,6 +192,7 @@ class _ScannedManifest:
     artifact_path: Path | None  # adjacent in-cache artifact; None for lone (mirror/orphan) manifests
     node: str
     entry: GCEntry | None  # classification; None while the pair counts as valid
+    migrated_manifest: str | None = None  # manifest of the current request (relative to the cache dir), for a manifest superseded at a different path with an unchanged key (after dropping the node's removed_key_fields), which leaves dependents valid
 
 
 def _path_size(path: Path) -> int:
@@ -210,10 +255,13 @@ def scan_cache(registry: DerivativeRegistry, revalidate: bool = True) -> GCRepor
                 report.entries.append(GCEntry(child, GCCategory.TMP, size=_path_size(child)))
             elif not child.is_dir():
                 report.entries.append(GCEntry(child, GCCategory.UNKNOWN, size=_path_size(child)))
-            elif child.name in registry._nodes:
-                _scan_node_dir(registry, registry._nodes[child.name], child, report, scanned, revalidate)
-            else:
+            elif child.name not in registry._nodes:
                 report.entries.append(GCEntry(child, GCCategory.DEAD_NODE_DIR, size=_path_size(child), reason='no registered node with this name'))
+            elif isinstance(node := registry._nodes[child.name], Derivative) and node.cache_policy is CachePolicy.NEVER:
+                # Never walked, so its manifests are not scanned and dependents are not marked stale: they validated through the dependency's fingerprint, which still describes the uncached node
+                report.entries.append(GCEntry(child, GCCategory.DEAD_NODE_DIR, node=node.name, size=_path_size(child), reason='node is no longer cached'))
+            else:
+                _scan_node_dir(registry, node, child, report, scanned, revalidate)
         _propagate_stale_dependencies(registry, report, scanned)
     return report
 
@@ -338,12 +386,21 @@ def _classify_manifest(
             return None, f"cannot reconstruct request ({error})"
         if ctx is None:
             return None, 'manifest predates offline revalidation'
-        if isinstance(ctx.node, Derivative) and ctx.node.cache_policy is CachePolicy.NEVER:
-            return None, 'node is no longer a cached derivative'
         return ctx, None
 
-    entry = None
+    def validate_input(owner: Input, ctx: Request[Any]) -> GCEntry | None:
+        try:
+            valid = owner.is_valid(ctx)
+        except Exception as error:
+            report.errors.append((manifest_path, repr(error)))
+            return classify(GCCategory.UNVERIFIABLE, f"cannot validate ({error})")
+        if valid:
+            return None
+        return classify(GCCategory.PROTECTED_STALE, 'input no longer matches its recorded provenance')
+
     owner = registry._nodes.get(manifest.derivative)
+    entry = None
+    migrated_manifest = None
     if owner is None:
         entry = classify(GCCategory.UNVERIFIABLE, f"manifest names unregistered derivative {manifest.derivative!r}")
     elif artifact_exists:
@@ -363,18 +420,15 @@ def _classify_manifest(
                 if not _same_path(expected_manifest, manifest_path):
                     entry = classify(GCCategory.PROTECTED_STALE, f"current request resolves to {registry.describe_artifact_path(owner.path(ctx))}")
                 elif revalidate:
-                    try:
-                        valid = owner.is_valid(ctx)
-                    except Exception as error:
-                        report.errors.append((manifest_path, repr(error)))
-                        entry = classify(GCCategory.UNVERIFIABLE, f"cannot validate ({error})")
-                    else:
-                        if not valid:
-                            entry = classify(GCCategory.PROTECTED_STALE, 'input no longer matches its recorded provenance')
+                    entry = validate_input(owner, ctx)
             elif not registry.is_cache_artifact(ctx.artifact_path):
                 entry = classify(GCCategory.UNVERIFIABLE, 'unexpected file next to an external-artifact mirror manifest')
             elif not _same_path(ctx.artifact_path, artifact_path):
                 entry = classify(GCCategory.SUPERSEDED_KEY, f"current request resolves to {registry.describe_artifact_path(ctx.artifact_path)}")
+                migrated_key = dict(manifest.key)
+                ctx._migrate_stored_key(migrated_key)
+                if migrated_key == ctx.key():
+                    migrated_manifest = ctx.manifest_path.relative_to(registry.cache_dir).as_posix()
             elif revalidate:
                 try:
                     invalidation = ctx._check_valid(manifest)
@@ -397,14 +451,7 @@ def _classify_manifest(
             elif not owner.path(ctx).exists():
                 entry = classify(GCCategory.ORPHAN_MIRROR, f"input {registry.describe_artifact_path(owner.path(ctx))} is missing")
             elif revalidate:
-                try:
-                    valid = owner.is_valid(ctx)
-                except Exception as error:
-                    report.errors.append((manifest_path, repr(error)))
-                    entry = classify(GCCategory.UNVERIFIABLE, f"cannot validate ({error})")
-                else:
-                    if not valid:
-                        entry = classify(GCCategory.PROTECTED_STALE, 'input no longer matches its recorded provenance')
+                entry = validate_input(owner, ctx)
         elif registry.is_cache_artifact(ctx.artifact_path):
             entry = classify(GCCategory.ORPHAN_MANIFEST, 'artifact is missing')
         elif not _same_path(ctx.manifest_path, manifest_path):
@@ -413,7 +460,7 @@ def _classify_manifest(
             entry = classify(GCCategory.ORPHAN_MIRROR, f"external artifact {registry.describe_artifact_path(ctx.artifact_path)} is missing")
         # else: live mirror of an existing external artifact — keep silently
     rel = manifest_path.relative_to(registry.cache_dir).as_posix()
-    scanned[rel] = _ScannedManifest(manifest, manifest_path, artifact_path if artifact_exists else None, node.name, entry)
+    scanned[rel] = _ScannedManifest(manifest, manifest_path, artifact_path if artifact_exists else None, node.name, entry, migrated_manifest)
 
 
 def _find_stale_dependency(
@@ -427,10 +474,14 @@ def _find_stale_dependency(
     A dependency is stale when its recorded manifest is itself classified
     for deletion (it will rebuild with a new fingerprint, transitively
     invalidating this parent), or when it was already rebuilt and its
-    current manifest no longer matches the recorded key/fingerprint. The
-    fingerprint comparison only applies to plain edges whose node uses the
-    default :meth:`DependencyNode.dependency_fingerprint` (identical to
-    the fingerprint its own manifest stores); view edges and edges with a
+    current manifest no longer matches the recorded key/fingerprint. A
+    manifest that is superseded only because its node removed fields from its
+    key (:attr:`~DependencyNode.removed_key_fields`) does not make its
+    dependents stale; in its place, the manifest under the current key is
+    checked if that artifact was rebuilt. The fingerprint comparison only
+    applies to plain edges whose node uses the default
+    :meth:`DependencyNode.dependency_fingerprint` (identical to the
+    fingerprint its own manifest stores); view edges and edges with a
     parent-side fingerprint override rely on the recorded-classification
     rule alone.
 
@@ -453,14 +504,19 @@ def _find_stale_dependency(
         stale = None
         # only cached derivatives record a manifest (relative to the cache dir — the same key scanned/deletable use)
         if manifest_path := entry.get('manifest'):
+            item = scanned.get(manifest_path)
+            key_migrated = item is not None and item.migrated_manifest is not None
+            if key_migrated:  # the node declares that its artifact never depended on the fields removed from its key (see DependencyNode.removed_key_fields), so the dependency is the artifact under the current key, if it was rebuilt
+                manifest_path = item.migrated_manifest
+                item = scanned.get(manifest_path)
             if manifest_path in deletable:
                 stale = name
-            else:
-                item = scanned.get(manifest_path)
-                if item is not None and entry.get('view') is None and isinstance(entry.get('dependencies'), dict):
-                    if child_node is not None and type(child_node).dependency_fingerprint is DependencyNode.dependency_fingerprint:
-                        if entry.get('key') != item.manifest.key or entry.get('fingerprint') != item.manifest.fingerprint:
-                            stale = name
+            elif item is not None and entry.get('view') is None and isinstance(entry.get('dependencies'), dict):
+                if child_node is not None and type(child_node).dependency_fingerprint is DependencyNode.dependency_fingerprint:
+                    if entry.get('fingerprint') != item.manifest.fingerprint:
+                        stale = name
+                    elif entry.get('key') != item.manifest.key and not key_migrated:  # a migrated key equals the current key
+                        stale = name
         definite = True
         if stale is None:
             nested = entry.get('dependencies')
@@ -521,52 +577,3 @@ def _gc_remove_path(registry: DerivativeRegistry, path: Path) -> bool:
     except OSError as error:
         registry.log.warning("Cache GC: could not remove %s (%s)", path, error)
         return False
-
-
-def _collect(report: GCReport) -> None:
-    """Delete the cache files flagged in a garbage-collection report."""
-    registry = report.registry
-    touched_dirs: set[Path] = set()
-    n_removed = 0
-    counts: dict[str, int] = {}
-    for entry in sorted(report.deletable(), key=lambda entry: _GC_DELETE_PHASE.get(entry.category, 1)):
-        if entry.category is GCCategory.STALE_DISAMBIGUATION:
-            continue  # sidecars are pruned against post-deletion reality below
-        paths = [entry.path]
-        if entry.manifest_path is not None and entry.manifest_path != entry.path:
-            paths.append(entry.manifest_path)
-        for path in paths:
-            if _gc_remove_path(registry, path):
-                n_removed += 1
-                touched_dirs.add(path.parent)
-                counts[entry.category.value] = counts.get(entry.category.value, 0) + 1
-                detail = f"; {entry.reason}" if entry.reason else ''
-                registry.log.debug("Cache GC: removed %s (%s%s)", registry.describe_artifact_path(path), entry.category.value, detail)
-    for sidecar_path in report.disambiguation_sidecars:
-        if not sidecar_path.exists():
-            continue
-        base_path = sidecar_path.with_name(sidecar_path.name[:-len(CACHE_DISAMBIGUATION_SUFFIX)])
-        mapping = registry._read_cache_disambiguation(base_path)
-        keep = {digest: suffix for digest, suffix in mapping.items() if _disambiguation_target_exists(base_path, suffix)}
-        if keep == mapping and mapping:
-            continue
-        if keep:
-            registry._write_cache_disambiguation(base_path, keep)
-            registry.log.debug("Cache GC: pruned %i entries from %s", len(mapping) - len(keep), registry.describe_artifact_path(sidecar_path))
-        elif _gc_remove_path(registry, sidecar_path):
-            n_removed += 1
-            touched_dirs.add(sidecar_path.parent)
-            counts[GCCategory.STALE_DISAMBIGUATION.value] = counts.get(GCCategory.STALE_DISAMBIGUATION.value, 0) + 1
-            registry.log.debug("Cache GC: removed %s (%s)", registry.describe_artifact_path(sidecar_path), GCCategory.STALE_DISAMBIGUATION.value)
-    for directory in sorted(touched_dirs, key=lambda path: len(path.parts), reverse=True):
-        while directory != registry.cache_dir and directory.is_relative_to(registry.cache_dir):
-            try:
-                directory.rmdir()  # only succeeds when empty
-            except OSError:
-                break
-            directory = directory.parent
-    if n_removed:
-        summary = ', '.join(f"{name}: {count}" for name, count in sorted(counts.items()))
-        registry.log.info("Cache GC: removed %i files (%s): %s", n_removed, _format_size(report.total_size()), summary)
-    else:
-        registry.log.info("Cache GC: nothing to remove")

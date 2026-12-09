@@ -13,6 +13,7 @@ The main entry points are:
 - :meth:`Pipeline.load_trf`: compute or load a single subject's TRF
 - :meth:`Pipeline.load_trfs`: assemble TRFs and fit metrics for a group of subjects
 - :meth:`Pipeline.load_model_test`: statistically compare the predictive power of two models
+- :meth:`Pipeline.show_model_test`: report section with tables and plots for model tests
 - :meth:`Pipeline.load_predictor`: load a predictor by itself, e.g. for inspection
 - :meth:`Pipeline.show_model_terms`: display the terms in a model or comparison
 
@@ -169,6 +170,7 @@ To inspect a predictor as it would enter the analysis, load it with :meth:`Pipel
     >>> x = e.load_predictor('story~gammatone-8', tstep=0.01)
 
 The ``filter_x`` parameter of the TRF methods controls whether predictors are filtered with the same filters as the M/EEG data (the :class:`RawFilter` steps of the current ``raw`` pipeline): ``True`` filters all predictors, ``'continuous'`` filters only time-continuous predictors (see the ``sampling`` parameter of :class:`UTSPredictor`).
+For filtering, predictors are zero-padded by default; this can be changed with the predictor's ``filter_pad`` parameter.
 
 
 .. _pipeline-models:
@@ -355,9 +357,16 @@ These definitions can then be invoked like::
 
     trfs = e.load_trfs(..., estimator='forward')
 
+Both estimators use cross-validation, and share the parameters that determine how the data is partitioned for it (``partitions``, ``split``, ``scheme``, ``validate`` and ``min_section``; see :func:`eelbrain.split_data`).
+:meth:`Pipeline.show_partitions` plots the partitions that an estimator uses for the current epoch and subject, or the partitions that would result from different parameters::
+
+    e.show_partitions('forward', epoch='story')
+    e.show_partitions(partitions=10, split='time', epoch='story')
+
 For :class:`Boosting`, the analysis *space* is determined by the :ref:`state-inv` state, as for evoked analysis:
 with ``inv=''`` the TRF is fit to sensor data, with a non-empty inverse solution it is fit to source-localized data (in source space, the :ref:`state-parc` state masks the source space: sources labeled ``"unknown"`` are excluded).
-The :class:`NCRF` estimator fits source currents directly from sensor data and requires ``inv=''``.
+Specifying sensor data explicitly (e.g., ``data='eeg'``) always fits sensor data, regardless of ``inv``.
+The :class:`NCRF` estimator fits source currents directly from sensor data, and also ignores ``inv``.
 
 .. py:attribute:: Pipeline.default_data
    :type: str
@@ -381,7 +390,7 @@ The ``metric`` parameter selects the fit metric to test (by default ``'ev'``, th
 Subjects are selected through the :ref:`state-group` state.
 
 Model tests should be based on cross-validated fit metrics, which :class:`Boosting` computes by default.
-With ``Boosting(cv=False)``, fit metrics are not available, because they would be computed from the same data that were used to estimate the TRFs, and overestimate predictive power.
+With ``Boosting(test=0)``, fit metrics are not available, because they would be computed from the same data that were used to estimate the TRFs, and overestimate predictive power.
 
 
 Batch estimation and distributed fitting

@@ -51,16 +51,38 @@ jobs:
           fetch-depth: 0
 
       - name: Build wheel(s)
-        uses: pypa/cibuildwheel@v4.2.0
+        uses: pypa/cibuildwheel@v4.3.1
         env:
           CIBW_BUILD: "cp311-${{ matrix.buildplat[1] }} "
+
+      # cibuildwheel only tests on 3.11; check that the abi3 wheel's compiled modules also load on a newer Python
+      - uses: actions/setup-python@v7.0.0
+        if: ${{ !startsWith(matrix.buildplat[1], 'musllinux') }}
+        with:
+          python-version: "3.12"
+      - name: Import compiled modules on Python 3.12
+        if: ${{ !startsWith(matrix.buildplat[1], 'musllinux') }}
+        shell: bash
+        run: |
+          python -m pip install wheelhouse/*.whl
+          cd "$RUNNER_TEMP"
+          python -c "
+          import importlib, pathlib, eelbrain
+          root = pathlib.Path(eelbrain.__file__).parent
+          for path in [*root.rglob('*.so'), *root.rglob('*.pyd')]:
+              module = '.'.join(['eelbrain', *path.relative_to(root).parent.parts, path.name.split('.')[0]])
+              importlib.import_module(module)
+              print(f'{module}: {path.name}')
+          "
 
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.buildplat[1] }}-dist
           path: ./wheelhouse/*.whl
 
+      # Linux wheels are tested inside a container, so there is no coverage.xml on the runner; keep after_n_builds in .github/codecov.yml in sync with the number of uploads
       - name: Upload coverage to Codecov
+        if: runner.os != 'Linux'
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
@@ -84,7 +106,7 @@ jobs:
       - name: Install pytest
         run: pip install pytest pingouin
       - name: Run tests
-        run: pytest -m "not (slow or framework_build or file_test)" -rsx -v --pyargs eelbrain
+        run: pytest -m "not (slow or gui or file_test)" -rsx -v --pyargs eelbrain
 
   pre-publish:
     runs-on: ubuntu-latest

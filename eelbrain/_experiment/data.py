@@ -14,10 +14,10 @@ if TYPE_CHECKING:
 class DataSpec:
     """Internal description of the data going into an analysis
 
-    Combines the data *space* (sensor vs source, determined by the ``inv``
-    state) with the data *kind* (sensor type and/or aggregation). Instances are
-    composed at the :class:`Pipeline` boundary from the user-facing ``data``
-    argument and the ``inv`` state; see ``Pipeline._resolve_data``.
+    Combines the data *space* (sensor vs source) with the data *kind* (sensor
+    type and/or aggregation). Instances are composed at the :class:`Pipeline`
+    boundary from the user-facing ``data`` argument and the ``inv`` state; see
+    ``Pipeline._resolve_data``.
 
     Parameters
     ----------

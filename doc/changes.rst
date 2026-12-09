@@ -15,6 +15,7 @@ Check for open issues, or report new ones on `GitHub <https://github.com/Eelbrai
 Issues on prior versions
 ------------------------
 
+* Fixed in **0.43** (`#247 <https://github.com/Eelbrain/Eelbrain/issues/247>`_): :attr:`BoostingResult.proportion_explained` was inflated after morphing source-space results that were restricted to a mask (e.g., :meth:`Pipeline.load_trf` with ``morph=True``). Near the edge of the mask, morphing scaled down the residual while the total variability remained constant; at target sources that received no weight from any source inside the mask, the result was exactly 1. Correlation values (``r``) were not affected. Results loaded with previous versions should be reloaded with 0.43 or later (the stored model fits themselves are not affected).
 * Fixed in **0.38.3**, Windows only (`#52 <https://github.com/Eelbrain/Eelbrain/issues/52>`_): due to unexpected data loss in :class:`multiprocessing.sharedctypes.RawArray` for large arrays, permutation tests on large datasets using multiprocessing could return spurious results in which *p*-values for *all* clusters were reported as exactly 0.
 
 
@@ -26,13 +27,15 @@ New in 0.43
 
 * Experiment :class:`Pipeline`:
 
-  - New :func:`load_pipeline` helper and ``eelbrain-gui`` command for loading
+  - ``MneExperiment`` has been renamed to :class:`Pipeline`.
+  - The pipeline now expects `BIDS <https://bids.neuroimaging.org>`_ datasets.
+  - Event variables use the column names of BIDS ``events.tsv`` files:
+    ``i_start`` is now ``sample``, ``trigger`` is now ``value``, and event
+    times in seconds are in ``onset``.
+  - New :func:`load_pipeline` helper and ``$ eelbrain`` command for loading
     a project from a ``pipeline.py`` file and managing data preparation in one
-    place.
-  - Pipeline-managed derivative files now follow a BIDS-style layout under
-    ``derivatives/mne``. The ``eelbrain-gui --migrate`` command can move
-    legacy ICA, coregistration, bad-channel, and epoch-rejection files to the
-    new layout.
+    place. The IPython launcher previously installed as ``$ eelbrain`` has been
+    removed, since GUIs no longer require a framework build of Python on macOS.
   - BIDS datasets with multiple runs are supported throughout epoching:
     :class:`pipeline.PrimaryEpoch` combines all available runs by default, or
     can be restricted to a specific run.
@@ -51,7 +54,10 @@ New in 0.43
     The built-in ``cov`` options are now ``'emptyroom'`` (the default) and
     ``'ad_hoc'``; for epoch-based options see :attr:`pipeline.Pipeline.noise_covariance`.
   - Temporal response function analyses: :meth:`pipeline.Pipeline.load_trf`,
-    :meth:`pipeline.Pipeline.load_trfs`, :meth:`pipeline.Pipeline.load_model_test`
+    :meth:`pipeline.Pipeline.load_trfs`, :meth:`pipeline.Pipeline.load_model_test`,
+    :meth:`pipeline.Pipeline.show_model_test`,
+    and :meth:`pipeline.Pipeline.show_partitions` to show how the data of an
+    epoch is partitioned for cross-validation.
   - New :meth:`pipeline.Pipeline.clean_cache` reviews and deletes invalid or
     stale cache files, including artifacts whose configuration changed since
     they were built and everything downstream of them.
@@ -62,8 +68,16 @@ New in 0.43
     documented with :attr:`pipeline.Pipeline.variables`.
   - :class:`pipeline.RawSource`: the ``rename_channels`` parameter now renames
     channels in the montage/adjacency instead of renaming channels in the data.
+  - :class:`pipeline.RawICA`: new ``per_task`` parameter to estimate a
+    separate ICA decomposition for each task.
   - :class:`pipeline.RawMaxwell` can compensate for head movement in recordings
     with continuous HPI through the ``head_pos`` parameter.
+  - :class:`pipeline.RawMaxwell`: segments in which MEG channels are flat
+    (e.g., saturated) are annotated as ``BAD_flat`` and skipped by bad channel
+    detection and Maxwell filtering (``flat_duration`` parameter). The error for
+    an ill-conditioned SSS basis now reports whether it occurred during bad
+    channel detection (and which channels had been excluded from the interval)
+    or in the filter proper.
   - New :attr:`pipeline.Pipeline.event_factors` attribute to read numeric
     ``events.tsv`` columns as categorial (:class:`Factor`).
   - The ``load_...`` methods accept ``show_dependencies=True`` to return the
@@ -79,40 +93,55 @@ New in 0.43
 
 * Boosting:
 
-  - API change: :func:`boosting` now performs cross-validation by default
-    (``test=1``), so that fit metrics reflect predictive power for held-out
-    data. The default number of partitions is now 5 (instead of 10).
-    ``test=0`` and ``partitions=10`` restores the previous TRF estimation, but
-    fit metrics are no longer computed because they would overestimate predictive power.
+  - API change: new defaults for cross-validation in :func:`boosting`
+    (``test=1, partitions=5, split='time'``; see :ref:`exa-data_split`).
+    To restore the previous TRF estimation, use ``test=0, partitions=10``
+    for continuous data, and ``test=0, partitions=None, split=None`` for
+    data with several cases. With ``test=0``, fit metrics are no longer
+    computed, because they would overestimate predictive power.
   - API change: the proportion of explained variance is now called ``ev``
     instead of ``det``, in the :class:`Dataset` returned by
     :meth:`BoostingResult.partition_result_data`
+  - Fix: :attr:`BoostingResult.proportion_explained` is now preserved when
+    morphing source-space results, including results that were fitted with
+    previous versions (see *Issues on prior versions*, above).
   - Fix: :attr:`BoostingResult.proportion_explained` inside
     :attr:`BoostingResult.partition_results` is now computed relative
     to the variability in the evaluated data segments. Previously, it was
     computed relative to the variability in all data, which strongly
     overestimated it.
+  - More options for data partitioning (see :ref:`exa-data_split`).
+  - The ``basis`` is now applied to each case separately, so that it no longer
+    smooths across case boundaries.
 
-* ICA-GUI (:func:`gui.select_components`): The *Find Bad Channels* tool now also
-  detects defective channels through gaps in the component maps — channels whose
-  weight is ~0 in multiple components with a realistic field pattern, while the
-  surrounding channels share the same polarity.
+* ICA-GUI (:func:`gui.select_components`):
 
+  - The *Find Bad Channels* tool now also detects defective channels through gaps
+    in the component maps — channels whose weight is ~0 in multiple components with an
+    otherwise realistic field pattern.
+  - New *Use as Cardiac Reference* context menu item for components with a clearly
+    recognizable heartbeat. It detects the heartbeats in that component and lists other
+    components that exhibit time-locked activity to the heart beat.
 
-New in 0.42
------------
+* Permutation tests:
 
-  * Experiment :class:`Pipeline`:
-    - ``MneExperiment`` has been renamed to :class:`Pipeline`.
-    - The pipeline now expects `BIDS <https://bids.neuroimaging.org>`_ datasets.
-    - In event variables, the reserved column ``T`` has been renamed to ``time``.
+  - :class:`testnd.Vector` now supports 2D vector fields (e.g., complex valued
+    phase amplitude data) in addition to 3D vector fields (e.g., 3D source
+    space data). The test automatically determines the appropriate
+    randomization scheme based on the dimensionality of the input data.
+  - Fix: the Hotelling T² statistic for vector tests was computed with an
+    incorrect scaling. :attr:`testnd.Vector.t2` now has the correct scale, and
+    results of tests that use a cluster threshold or TFCE may differ slightly.
+    The statistical validity of previous results is not compromised:
+    permutation tests are valid for any test statistic, and because the
+    error was a monotonic rescaling, *p*-values of tests without cluster
+    threshold or TFCE are unaffected.
 
-  * Permutation tests:
-    - Now ``testnd.Vector()`` supports 2D vector fields (e.g., complex valued phase amplitude data) in addition to 3D vector fields (e.g., 3D source space data). The test will automatically determine the appropriate randomization scheme based on the dimensionality of the input data.
-    - Due to a bug fix in stats computation, the permutation distribution for vector-based tests may be slightly different.
-
-  * Source space:
-    - :func:`morph_source_space` now supports volume source spaces (:class:`VolumeSourceSpace`).
+* Source space: :func:`morph_source_space` now supports volume source spaces
+  (:class:`VolumeSourceSpace`).
+* Plotting: new ``interactive`` parameter to make figures interactive in
+  `marimo <https://marimo.io>`_ notebooks (see
+  :ref:`general-layout-parameters`; set the default with :func:`configure`).
 
 
 New in 0.41

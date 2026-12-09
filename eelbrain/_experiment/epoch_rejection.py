@@ -34,7 +34,7 @@ class EpochRejection(Configuration):
     interpolation
         Enable by-epoch channel interpolation from the rejection file.
     """
-    DICT_ATTRS = ('interpolation',)
+    CACHE_ATTRS = ('interpolation',)
 
     def __init__(self, interpolation: bool = True):
         self.interpolation = interpolation
@@ -102,7 +102,7 @@ class ChannelModelRejection(EpochRejection):
     --------
     Pipeline.epoch_rejection
     """
-    DICT_ATTRS = ('interpolation', 'fit_threshold', 'score_threshold', 'max_interpolate', 'raw', 'continuous', 'window', 'hop', 'min_duration', 'merge_gap', 'model', 'alpha', 'epsilon')
+    CACHE_ATTRS = ('interpolation', 'fit_threshold', 'score_threshold', 'max_interpolate', 'raw', 'continuous', 'window', 'hop', 'min_duration', 'merge_gap', 'model', 'alpha', 'epsilon')
 
     def __init__(
             self,

@@ -8,17 +8,19 @@ import warnings
 import mne
 import numpy as np
 
-from ... import load, save
+from ... import _info, load, save
 from ..._data_obj import Dataset, Datalist, Factor, NDVar, Var, combine, isuv
 from ..._io.pickle import update_subjects_dir
-from ..._mne import morph_source_space
+from ..._mne import morph_source_space, xhemi
 from ..._ndvar import set_tmin
 from ..._ndvar.uts import pad
+from ..._stats.testnd import MultiEffectNDTest, NDDifferenceTest
 from ..._utils.mne_utils import is_fake_mri
 from ..configuration import Configuration
 from ..data import DataSpec
 from ..derivative_cache import Dependency, Derivative, OptionSpec, Request, UncachedDerivative, VersionedInput, file_fingerprint
 from ..epochs.config import EpochBase
+from ..exceptions import FileMissingError, NoSignificantSourceError
 from ..pathing import BIDS_ENTITY_KEYS, MRI_SDIR, mri_dir
 from ..preprocessing import RawFilter, RawPipe, RawSource
 from ..source.nodes import _drop_unknown_labels, _source_parc, _subject_state
@@ -27,7 +29,7 @@ from ..variable_def import Variables
 from .estimator import Estimator
 from .job import TRFJob
 from .model import Comparison, Model, Term, TRFModelError
-from .predictor import EventPredictor, NUTSPredictor, SubjectUTSPredictor, UTSPredictor
+from .predictor import EventPredictor, NUTSPredictor, Predictor, SubjectUTSPredictor, UTSPredictor
 
 
 @dataclass(frozen=True)
@@ -70,36 +72,42 @@ def filter_pipes(raw: dict[str, RawPipe], raw_name: str) -> list[RawFilter]:
     return pipes
 
 
-def filter_predictor(x: NDVar, raw: dict[str, RawPipe], raw_name: str, filter_x: bool | str) -> NDVar:
-    "Filter a predictor with the current ``raw`` pipeline's :class:`RawFilter` pipes when requested"
-    if isinstance(filter_x, str):
-        if filter_x == 'continuous':
-            filter_x = x.info['sampling'] == 'continuous'
-        else:
-            raise ValueError(f"{filter_x=}")
-    if filter_x:
+def filter_predictor(
+        x: NDVar,
+        predictor: Predictor,
+        term: Term,
+        raw: dict[str, RawPipe],
+        raw_name: str,
+        filter_x: bool | str,
+) -> NDVar:
+    "Filter the predictor ``x`` for ``term`` with the current ``raw`` pipeline's :class:`RawFilter` pipes when ``filter_x`` requests it"
+    if predictor._is_filtered(term, filter_x):
         with warnings.catch_warnings():
             warnings.filterwarnings('ignore', 'filter_length ', RuntimeWarning)
             for pipe in filter_pipes(raw, raw_name):
-                x = pipe._filter_ndvar(x, pad='edge')
+                x = pipe._filter_ndvar(x, pad=predictor.filter_pad)
     return x
 
 
 def _is_source_space(ctx: Request, est: Estimator) -> bool:
-    "Whether the TRFs are in source space: fit to source-localized data (``inv``), or by an estimator that localizes internally"
-    return bool(ctx.state['inv']) or est.requires_sensor_space
+    "Whether the TRFs are in source space: fit to source estimates, or by an estimator that localizes internally"
+    return ctx.options['data'].source or est.requires_sensor_space
 
 
 def _trf_dataset_key_fields(ctx: Request, estimators: dict[str, Estimator], *case_fields: str) -> tuple[str, ...]:
     "Key fields shared by the TRF dataset nodes: ``case_fields`` identify the cases (subject or group), the rest the TRFs"
     est = estimators[ctx.options['estimator']]
-    fields = [*case_fields, 'session', 'acquisition', 'epoch', 'epoch_rejection', 'raw', 'inv']
+    fields = [*case_fields, 'session', 'acquisition', 'epoch', 'epoch_rejection', 'raw']
+    if ctx.options['data'].source:  # only source estimates use the inverse solution
+        fields.append('inv')
     if _is_source_space(ctx, est):
-        fields += ['cov', 'src', 'parc', 'adjacency', 'mrisubject', 'common_brain']
+        fields += ['cov', 'src', 'parc', 'adjacency', 'common_brain', 'mrisubject']
     else:
         fields.append('reference')  # source modeling pins reference='' (see TRFDerivative)
     fields += est.extra_input_fields
-    return tuple(fields)
+    if 'subject' not in case_fields:  # a group pins each subject's mrisubject on the dependency edge based on the mri mapping (see _subject_state)
+        fields = ['mri' if field == 'mrisubject' else field for field in fields]
+    return tuple(dict.fromkeys(fields))
 
 
 def _post_process_trfs(
@@ -272,13 +280,13 @@ class TRFDerivative(Derivative[object]):
         return predictor, stim_var
 
     def override_key_fields(self, ctx: Request) -> tuple[str, ...]:
-        # source vs sensor space changes which fields identify the artifact.
+        # source vs sensor data changes which fields identify the artifact.
         # This is also the read-enforcement set, so it must cover every state
-        # field the build may read: 'inv' is always read (to pick the space).
-        fields = ('subject', 'session', 'acquisition', 'raw', 'epoch', 'epoch_rejection', 'inv')
+        # field the build may read.
+        fields = ('subject', 'session', 'acquisition', 'raw', 'epoch', 'epoch_rejection')
         est = self.estimators[ctx.options['estimator']]
-        if ctx.state['inv']:  # non-empty inverse → source space ('epochs-stc' pins reference='')
-            fields += ('cov', 'mrisubject', 'src')
+        if ctx.options['data'].source:  # source estimates ('epochs-stc' pins reference='')
+            fields += ('inv', 'cov', 'mrisubject', 'src')
         elif not est.requires_sensor_space:  # sensor-space 'epochs' are keyed on the EEG reference; an estimator that localizes internally pins reference='' (see dependencies)
             fields += ('reference',)
         if _is_source_space(ctx, est):
@@ -287,22 +295,46 @@ class TRFDerivative(Derivative[object]):
         return tuple(fields)
 
     def fingerprint(self, ctx: Request) -> dict[str, object]:
-        return {'estimator': self.estimators[ctx.options['estimator']]}
+        out = {'estimator': self.estimators[ctx.options['estimator']]}
+        if ctx.options['filter_x']:
+            # filter_pad is not part of the predictors' own fingerprints (it only matters for predictors that are filtered); 'edge' is omitted because it was always used before filter_pad existed
+            filter_pad = {}
+            for term in ctx.options['x'].terms:
+                predictor = self.predictors[term.predictor_key]
+                if predictor._is_filtered(term, ctx.options['filter_x']) and predictor.filter_pad != 'edge':
+                    filter_pad[term.predictor_key] = predictor.filter_pad
+            if filter_pad:
+                out['filter_pad'] = filter_pad
+        return out
 
     def normalize_stored_fingerprint(self, fingerprint: dict[str, Any]) -> None:
         est = fingerprint.get('estimator')
-        if isinstance(est, dict) and est.get('scale_data') == 'inplace':  # < 0.43.0a3
+        if not isinstance(est, dict):
+            return
+        if est.get('scale_data') == 'inplace':  # < 0.43.0a3
             est['scale_data'] = True
+        # <= 0.43.0b4: before the cross-validation parameters of split_data; add the values that reproduce the cross-validation of those results
+        if 'cv' in est:  # Boosting
+            est['test'] = int(est.pop('cv'))
+            est.update(split=None, scheme='k-fold', validate=None, min_section=None)
+        elif 'n_splits' in est:  # NCRF: the last n_splits windows of every case were held out one at a time
+            est['partitions'] = est.pop('n_splits') + 1
+            est.update(split='within-case', scheme='walk-forward', validate=None, min_section=None)
 
     def validate_options(self, ctx: Request) -> None:
         _normalize_trf_options(ctx.options)
+        # filter_x='continuous' is equivalent to a boolean when it filters all or none of the predictors; normalize so that those share one cache key
+        if ctx.options['filter_x'] == 'continuous' and ctx.options['x'] is not None:
+            filtered = {self.predictors[term.predictor_key]._is_filtered(term, 'continuous') for term in ctx.options['x'].terms}
+            if len(filtered) == 1:
+                ctx.options['filter_x'] = filtered.pop()
 
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
         est = self.estimators[ctx.options['estimator']]
 
-        # M/EEG response: sensor (inv='') vs source space
+        # M/EEG response: sensor data vs source estimates
         state = None
-        if ctx.state['inv']:  # source space
+        if ctx.options['data'].source:
             node = 'epochs-stc'
             option_kwargs = {}
         else:
@@ -320,6 +352,8 @@ class TRFDerivative(Derivative[object]):
             deps.append(Dependency(extra))
         if est.requires_sensor_space and _source_parc(ctx.state):
             deps.append(Dependency('annot'))  # parcellation for the forward operator's source space
+        if any(isinstance(self.predictors[term.predictor_key], EventPredictor) for term in ctx.options['x'].terms):
+            deps.append(Dependency('epoch-events', label='events', options=ctx.options_for('epoch-events', 'samplingrate', 'decim')))  # the impulses are generated from the events (see dependency_fingerprint_override)
 
         # One predictor-file edge per input. Stimulus predictors, including
         # per-event SubjectUTSPredictors, are shared across recordings;
@@ -329,7 +363,7 @@ class TRFDerivative(Derivative[object]):
         for term in ctx.options['x'].terms:
             predictor, stim_var = self._term_predictor(term)
             if isinstance(predictor, EventPredictor):
-                continue  # EventPredictor generates from the events, no file edge
+                continue  # generates from the events, no file edge
             elif not isinstance(predictor, (UTSPredictor, NUTSPredictor)):
                 raise RuntimeError(f"{predictor=}")
             # Lazy load events
@@ -355,6 +389,28 @@ class TRFDerivative(Derivative[object]):
                 edges[label] = Dependency('predictor', label=label, options={'term': term.with_stimulus(stim)})
         deps.extend(edges.values())
         return tuple(deps)
+
+    def dependency_fingerprint_override(
+            self,
+            ctx: Request,
+            dep: Dependency,
+            dep_ctx: Request,
+    ) -> dict[str, Any] | None:
+        """Depend on the impulses the :class:`EventPredictor` terms generate from the events, rather than on the predictor definitions and the complete events"""
+        if dep.name != 'epoch-events':  # not the label: a predictor file's label can be any string
+            return None
+        events = ctx.load(dep.label)
+        nested = events.info.get('nested_events')
+        out = {}
+        for term in ctx.options['x'].terms:
+            predictor = self.predictors[term.predictor_key]
+            if not isinstance(predictor, EventPredictor) or term.predictor_key in out:
+                continue
+            if nested:
+                out[term.predictor_key] = [predictor._impulses(segment_events, 'epoch_time') for segment_events in events[nested]]
+            else:
+                out[term.predictor_key] = predictor._impulses(events)
+        return out
 
     def build(self, ctx: Request) -> object:
         return self.make_job(ctx)()
@@ -415,13 +471,14 @@ class TRFDerivative(Derivative[object]):
         filter_x = ctx.options['filter_x']
 
         if isinstance(predictor, EventPredictor):
-            if filter_x:
-                raise ValueError(f"filter_x: not available for {type(predictor).__name__}")
+            raw = ctx.state['raw']
             if is_nested:
-                return Datalist([predictor._generate_continuous(yi.time, ds[i, is_nested], term) for i, yi in enumerate(y)])
+                xs = [predictor._generate_continuous(yi.time, ds[i, is_nested], term) for i, yi in enumerate(y)]
+                return Datalist([filter_predictor(x, predictor, term, self.raw, raw, filter_x) for x in xs])
             if is_variable_time:
                 raise NotImplementedError(f"{type(predictor).__name__} for variable-length epochs")
-            return predictor._generate(y.time, ds, term)
+            x = predictor._generate(y.time, ds, term)
+            return filter_predictor(x, predictor, term, self.raw, raw, filter_x)
         elif not isinstance(predictor, (UTSPredictor, NUTSPredictor)):
             raise NotImplementedError(f"{term.string}: loading {type(predictor).__name__} is not supported")
 
@@ -452,7 +509,7 @@ class TRFDerivative(Derivative[object]):
         xs = []
         for i, yi in enumerate(y):
             x = predictor._generate_continuous(yi.time, ds[i, nested], stim_var, term, cache)
-            xs.append(filter_predictor(x, self.raw, ctx.state['raw'], filter_x))
+            xs.append(filter_predictor(x, predictor, term, self.raw, ctx.state['raw'], filter_x))
         return Datalist(xs)
 
     def _load_subject_predictor(self, ctx: Request, predictor: SubjectUTSPredictor, term: Term, ds, y, filter_x: bool | str, is_nested: bool) -> NDVar | Datalist:
@@ -463,7 +520,7 @@ class TRFDerivative(Derivative[object]):
         for recording in set(recordings):
             label = recording.dependency_label(term)
             x_full = predictor._prepare_sequence(ctx.load(label), times[0].tstep, term)
-            x_fulls[recording] = filter_predictor(x_full, self.raw, ctx.state['raw'], filter_x)
+            x_fulls[recording] = filter_predictor(x_full, predictor, term, self.raw, ctx.state['raw'], filter_x)
 
         if is_nested:
             offsets = [0.] * ds.n_cases
@@ -490,7 +547,7 @@ class TRFDerivative(Derivative[object]):
         "Build one stimulus' predictor from its file data and align it to ``time``"
         subset = ctx.load(term.file_label(stim))
         x = predictor._generate(subset, None, time.tstep, None, term)
-        x = filter_predictor(x, self.raw, ctx.state['raw'], filter_x)
+        x = filter_predictor(x, predictor, term, self.raw, ctx.state['raw'], filter_x)
         return pad(x, time.tmin, nsamples=time.nsamples, set_tmin=True)
 
     def save(self, ctx: Request, path: Path, value: object) -> None:
@@ -507,7 +564,7 @@ _TRF_DATASET_OPTIONS = {
     'tstart': 0.0,
     'tstop': 0.5,
     'estimator': 'boosting',
-    'data': OptionSpec(None, DataSpec),
+    'data': OptionSpec(DataSpec('sensor'), DataSpec),
     'samplingrate': None,
     'decim': None,
     'filter_x': False,
@@ -654,7 +711,7 @@ class TRFGroupDatasetDerivative(UncachedDerivative[Dataset]):
         self.groups = groups
 
     def override_key_fields(self, ctx: Request) -> tuple[str, ...]:
-        return _trf_dataset_key_fields(ctx, self.estimators, 'group', 'mri')
+        return _trf_dataset_key_fields(ctx, self.estimators, 'group')
 
     def fingerprint(self, ctx: Request) -> dict[str, object]:
         return {'subjects': self.groups[ctx.state['group']]}
@@ -669,10 +726,16 @@ class TRFGroupDatasetDerivative(UncachedDerivative[Dataset]):
         if (smooth := ctx.options['smooth']) and not _is_source_space(ctx, self.estimators[ctx.options['estimator']]):
             raise ValueError(f"{smooth=}: smoothing is only available for source-space data")
 
+    def _dependency_state(self, ctx: Request, subject: str) -> dict[str, Any]:
+        "Dependency state for one subject: in source space, pins the subject's MRI (see source.nodes._subject_state)"
+        if _is_source_space(ctx, self.estimators[ctx.options['estimator']]):
+            return _subject_state(ctx.state, subject, self.mri_subjects)
+        return {'subject': subject}
+
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
         options = self._subject_options(ctx)
         return tuple(
-            Dependency('trf-dataset', label=subject, state=_subject_state(ctx.state, subject, self.mri_subjects), options=options)
+            Dependency('trf-dataset', label=subject, state=self._dependency_state(ctx, subject), options=options)
             for subject in self.groups[ctx.state['group']]
         )
 
@@ -699,7 +762,7 @@ class TRFGroupDatasetDerivative(UncachedDerivative[Dataset]):
         if view != 'shell':
             return super().load_view(ctx, view)
         options = self._subject_options(ctx)
-        dss = [ctx.load('trf-dataset', state=_subject_state(ctx.state, subject, self.mri_subjects), options=options, view='shell') for subject in self.groups[ctx.state['group']]]
+        dss = [ctx.load('trf-dataset', state=self._dependency_state(ctx, subject), options=options, view='shell') for subject in self.groups[ctx.state['group']]]
         return self.apply_view_options(ctx, combine(dss))
 
 
@@ -710,6 +773,13 @@ class TRFModelTestDerivative(Derivative[Any]):
     unless the comparison is against zero, baseline model. The cached artifact
     contains only the statistical result; ``return_data`` is a view option that
     reconstructs the uncached input dataset on demand.
+
+    With ``xhemi``, the metric (difference) maps of both hemispheres are
+    projected onto the left hemisphere of ``fsaverage_sym`` (see
+    :func:`eelbrain.xhemi`) and the hemispheres are compared. With
+    ``xhemi_mask``, the comparison is restricted to sources that are significant
+    in at least one hemisphere in the corresponding non-lateralized test, which
+    is a further dependency.
 
     Parameters
     ----------
@@ -728,7 +798,7 @@ class TRFModelTestDerivative(Derivative[Any]):
         'tstart': 0.0,
         'tstop': 0.5,
         'estimator': 'boosting',
-        'data': OptionSpec(None, DataSpec),
+        'data': OptionSpec(DataSpec('sensor'), DataSpec),
         'samplingrate': None,
         'filter_x': False,
         'metric': 'ev',
@@ -736,6 +806,8 @@ class TRFModelTestDerivative(Derivative[Any]):
         'test': None,
         'pmin': 'tfce',
         'samples': 10000,
+        'xhemi': OptionSpec(False, bool),
+        'xhemi_mask': OptionSpec(True, bool),
     }
     view_options = {
         'return_data': OptionSpec(False, bool),
@@ -752,7 +824,7 @@ class TRFModelTestDerivative(Derivative[Any]):
         self.groups = groups
 
     def override_key_fields(self, ctx: Request) -> tuple[str, ...]:
-        return _trf_dataset_key_fields(ctx, self.estimators, 'group', 'mri')
+        return _trf_dataset_key_fields(ctx, self.estimators, 'group')
 
     def validate_options(self, ctx: Request) -> None:
         _normalize_trf_options(ctx.options)
@@ -761,6 +833,17 @@ class TRFModelTestDerivative(Derivative[Any]):
         # A reducer always leaves one value per case; that an unreduced metric is already univariate only the data shows (checked in _test_data)
         if reducer and (pmin is not None or samples):
             raise ValueError(f"{metric=} leaves one value per case, which is tested parametrically; {pmin=} and {samples=} do not apply (use pmin=None, samples=0)")
+        if ctx.options['xhemi']:
+            if reducer or ctx.options['data'].aggregate:
+                raise ValueError(f"{metric=}, data={ctx.options['data'].string!r} with xhemi=True: the lateralization test needs the full source map")
+            if not ctx.options['data'].source:
+                raise ValueError(f"xhemi=True requires source-space data (data={ctx.options['data'].string!r})")
+            if ctx.state['src'].startswith('vol'):
+                raise ValueError(f"xhemi=True requires a surface source space (src={ctx.state['src']!r})")
+            if not (ctx.root / MRI_SDIR / 'fsaverage_sym').exists():
+                raise FileMissingError(f"xhemi=True needs the fsaverage_sym brain, which is missing from {ctx.root / MRI_SDIR}")
+        elif not ctx.options['xhemi_mask']:
+            raise ValueError("xhemi_mask=False only applies to xhemi=True")
 
     def _test_obj(self, ctx: Request) -> Test | None:
         "The named test, or ``None`` for the default incremental model test"
@@ -774,7 +857,7 @@ class TRFModelTestDerivative(Derivative[Any]):
 
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
         if test_obj := self._test_obj(ctx):
-            return {'test': test_obj._as_dict_without_vars()}
+            return {'test': test_obj._cache_form_without_vars()}
         return {}
 
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
@@ -789,6 +872,11 @@ class TRFModelTestDerivative(Derivative[Any]):
         if test_obj and test_obj._test_vars:
             # The same dataset's shell to fingerprint the columns used by the test's variables
             deps.append(Dependency('trf-group-dataset', label='events', view='shell', options=x1_options))
+        if ctx.options['xhemi']:
+            deps.append(Dependency('annot', label='xhemi-annot', state={'mrisubject': 'fsaverage_sym', 'parc': self._xhemi_parc(ctx)}))
+            deps.append(Dependency('src', label='xhemi-src', state={'mrisubject': 'fsaverage_sym'}))
+            if ctx.options['xhemi_mask']:
+                deps.append(Dependency('trf-model-test', label='base', options=ctx.options_for('trf-model-test', *self.key_options, xhemi=False, xhemi_mask=True)))
         return tuple(deps)
 
     def dependency_fingerprint_override(self, ctx: Request, dep: Dependency, dep_ctx: Request) -> dict[str, Any] | None:
@@ -801,6 +889,12 @@ class TRFModelTestDerivative(Derivative[Any]):
         if dep.label != 'events':
             return None
         return self._test_obj(ctx)._resolve_vars(ctx.load(dep.label), self.groups)
+
+    @staticmethod
+    def _xhemi_parc(ctx: Request) -> str:
+        "Parcellation for the fsaverage_sym target: 'lobes' exists only for fsaverage, so it is replaced by the cortex mask"
+        parc = ctx.state['parc']
+        return 'cortex' if parc == 'lobes' else parc
 
     @staticmethod
     def _metric_parts(metric: str) -> tuple[str, str | None]:
@@ -829,6 +923,7 @@ class TRFModelTestDerivative(Derivative[Any]):
     ) -> tuple[Dataset, Var | NDVar, Test]:
         comparison = ctx.options['x']
         metric, reducer = self._metric_parts(ctx.options['metric'])
+        xhemi_test = ctx.options['xhemi']
         test_obj = self._test_obj(ctx)
         ds1 = ctx.load('x1')
         if metric not in ds1:
@@ -840,7 +935,7 @@ class TRFModelTestDerivative(Derivative[Any]):
             self._assert_aligned(ds1, ds0)
             # Only variables that are identical between the datasets should matter for tests
             keep = tuple([key for key in ds1 if key in ds0 and isuv(ds1[key]) and isuv(ds0[key]) and np.all(ds1[key] == ds0[key])])
-            if test_obj is None:
+            if test_obj is None and not xhemi_test:
                 keep += (metric,)
                 ds = combine((ds1[keep], ds0[keep]))
                 ds['model'] = Factor(('test', 'baseline'), repeat=ds1.n_cases)
@@ -853,9 +948,11 @@ class TRFModelTestDerivative(Derivative[Any]):
                     ds[metric] = ds1[metric] - ds0[metric]
         else:
             ds = ds1
-            if test_obj is None:
+            if test_obj is None and not xhemi_test:
                 test_obj = TTestOneSample(comparison.tail)
 
+        if xhemi_test:
+            ds, test_obj = self._xhemi_data(ctx, ds, metric, test_obj)
         test_obj._resolve_vars(ds, self.groups)
         y = ds[metric]
         if reducer is None:
@@ -871,6 +968,48 @@ class TRFModelTestDerivative(Derivative[Any]):
             y = getattr(y, reducer)(dim)
         return ds, y, test_obj
 
+    def _xhemi_data(
+            self,
+            ctx: Request,
+            ds: Dataset,
+            metric: str,
+            test_obj: Test | None,
+    ) -> tuple[Dataset, Test]:
+        """Project both hemispheres onto the left hemisphere of fsaverage_sym
+
+        Without a named test, the dataset gets one case per hemisphere and a
+        ``hemi`` factor for a related-measures test; a named test is applied
+        to the ``lh - rh`` difference.
+        """
+        y = ds[metric]
+        if isinstance(y, Datalist):
+            raise ValueError(f"{metric=} has inconsistent spatial dimensions across cases; xhemi needs a common source space")
+        parc = self._xhemi_parc(ctx)
+        ctx.ensure('xhemi-annot')
+        ctx.ensure('xhemi-src')
+        lh, rh = xhemi(y, parc=parc)
+        if ctx.options['xhemi_mask']:
+            base_res = ctx.load('base')
+            if isinstance(base_res, MultiEffectNDTest):
+                raise NotImplementedError("xhemi_mask for multi-effect tests")
+            elif base_res.p is None:
+                raise ValueError("xhemi_mask=True needs p-values from the non-lateralized test (samples > 0)")
+            mask_lh, mask_rh = xhemi(base_res.p <= 0.05, parc=parc)
+            mask = (mask_lh > 0.5) | (mask_rh > 0.5)
+            if not mask.x.any():
+                raise NoSignificantSourceError("xhemi_mask=True: no source is significant in the non-lateralized test (use xhemi_mask=False to test the whole hemisphere)")
+            lh = lh * mask
+            rh = rh * mask
+        ds = ds[[key for key in ds if isuv(ds[key])]]
+        if test_obj is None:
+            ds = combine((ds, ds))
+            ds['hemi'] = Factor(('lh', 'rh'), repeat=lh.shape[0])
+            ds[metric] = combine((lh, rh))
+            test_obj = TTestRelated('hemi', 'lh', 'rh')
+        else:
+            ds[metric] = lh - rh
+        return ds, test_obj
+
     def build(self, ctx: Request) -> Any:
         ds, y, test_obj = self._test_data(ctx)
         test_spec = ResolvedTestNDSpec.from_request(ctx, time=False)
@@ -884,8 +1023,11 @@ class TRFModelTestDerivative(Derivative[Any]):
 
     def load(self, ctx: Request, path: Path) -> Any:
         value = load.unpickle(path)
-        if ctx.options['data'].source:
+        if _is_source_space(ctx, self.estimators[ctx.options['estimator']]):
             update_subjects_dir(value, ctx.root / MRI_SDIR, 2)
+        # Tests cached before the metric carried its display unit
+        if ctx.options['metric'] == 'ev' and isinstance(value, NDDifferenceTest) and 'unit' not in value.difference.info:
+            value.difference.info.update(_info.for_proportion_explained())
         return value
 
     def save(self, ctx: Request, path: Path, value: Any) -> None:

@@ -31,6 +31,6 @@ def test_seeded_parc_uses_stored_name():
     parc._store_name('seeded')
 
     assert parc.name == 'seeded'
-    assert 'name' not in parc._as_dict()
+    assert 'name' not in parc._cache_form_()
     with pytest.raises(ConfigurationError, match="Parcellation seeded not defined for subject R0002"):
         parc._seeds_for_subject('R0002')

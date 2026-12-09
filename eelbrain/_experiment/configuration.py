@@ -2,7 +2,7 @@
 import inspect
 import logging
 from typing import Any
-from collections.abc import Sequence
+from collections.abc import Sequence, Set
 
 from .._exceptions import ConfigurationError, ConfigurationKeyError
 from .._text import enumeration, plural
@@ -10,19 +10,18 @@ from .._utils.parse import find_variables
 
 
 class Configuration:
-    DICT_ATTRS = None
-    # DICT_ATTRS entries with defaults that are omitted in _as_dict(), so that adding a field does not invalidate caches built before it existed
-    DICT_DEFAULTS = {}
+    CACHE_ATTRS = None
+    # CACHE_ATTRS entries with defaults that are omitted in _cache_form_(), so that adding a field does not invalidate caches built before it existed
+    CACHE_DEFAULTS = {}
     name = None
 
-    def _as_dict(self) -> dict[str, Any]:
+    def _cache_form_(self) -> dict[str, Any]:
         """Return the serialized semantic definition of this configuration.
 
         This method is the base ``Configuration`` contract for turning a
         configuration object into plain Python data. In the experiment graph,
         the returned mapping is used as the stable definition for:
 
-        - configuration equality (:meth:`Configuration.__eq__`)
         - cache fingerprints and manifests via
           :meth:`eelbrain._experiment.derivative_cache.DerivativeRegistry.canonicalize`
         - explicit derivative ``definitions`` payloads, i.e. serialized
@@ -30,12 +29,12 @@ class Configuration:
           and inverse-solution fingerprints
 
         New subclasses should usually implement this by declaring
-        :attr:`DICT_ATTRS`, a tuple of attribute names that fully describes the
+        :attr:`CACHE_ATTRS`, a tuple of attribute names that fully describes the
         configuration's semantic definition. The base implementation then
-        returns ``{name: getattr(self, name) for name in self.DICT_ATTRS}``.
+        returns ``{name: getattr(self, name) for name in self.CACHE_ATTRS}``.
 
-        Include in :attr:`DICT_ATTRS` only deterministic definition fields that
-        should affect equality and cache identity. Do not include runtime or
+        Include in :attr:`CACHE_ATTRS` only deterministic definition fields that
+        should affect cache identity. Do not include runtime or
         graph-dependent fields that are cached later, such as bound names or
         other dependent parameters populated by configuration-family-specific
         resolution hooks.
@@ -46,12 +45,12 @@ class Configuration:
             Plain Python mapping describing the configuration's semantic
             definition.
         """
-        if self.DICT_ATTRS is None:
-            raise NotImplementedError(f"{self.__class__.__name__}.DICT_ATTRS")
-        keys = set(self.DICT_ATTRS).union(self.DICT_DEFAULTS)
+        if self.CACHE_ATTRS is None:
+            raise NotImplementedError(f"{self.__class__.__name__}.CACHE_ATTRS")
+        keys = set(self.CACHE_ATTRS).union(self.CACHE_DEFAULTS)
         out = {key: getattr(self, key) for key in keys}
         out['type'] = self.__class__.__name__
-        for key, value in self.DICT_DEFAULTS.items():
+        for key, value in self.CACHE_DEFAULTS.items():
             if out[key] == value:
                 del out[key]
         return out
@@ -59,14 +58,6 @@ class Configuration:
     def _store_name(self, name: str) -> None:
         """Store the bound name for diagnostics and runtime convenience."""
         self.name = name
-
-    def __eq__(self, other):
-        if isinstance(other, dict):
-            return self._as_dict() == other
-        elif self.__class__ is other.__class__:
-            return self._as_dict() == other._as_dict()
-        else:
-            return False
 
     def _repr_args(self):
         args = []
@@ -292,7 +283,7 @@ def typed_arg(
 
 def sequence_arg(
         name: str,  # for error message
-        arg: Sequence | None,
+        arg: Sequence | Set | None,
         item_type: type = str,
         allow_none: bool = True,
         sequence_type: type = tuple,
@@ -302,8 +293,8 @@ def sequence_arg(
             return None
     elif isinstance(arg, item_type):
         return sequence_type((arg,))
-    elif isinstance(arg, Sequence):
-        out = sequence_type(arg)
-        if all(isinstance(item, item_type) for item in out):
-            return out
-    raise TypeError(f"{name}={arg!r}: expected sequence of {item_type.__name__}")
+    elif isinstance(arg, (Sequence, Set)) and all(isinstance(item, item_type) for item in arg):
+        if isinstance(arg, Set):
+            return sequence_type(sorted(arg))  # a stable order
+        return sequence_type(arg)
+    raise TypeError(f"{name}={arg!r}: expected sequence or set of {item_type.__name__}")

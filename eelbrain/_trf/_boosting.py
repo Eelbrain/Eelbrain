@@ -17,10 +17,10 @@ x2 = ds['x2']
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
-from functools import cached_property, reduce
+from datetime import datetime
+from functools import cache, cached_property, reduce
 import inspect
 from itertools import chain, repeat
-from math import ceil
 from operator import mul
 import platform
 import sys
@@ -32,15 +32,19 @@ import mne
 import numpy as np
 from numpy import newaxis
 
+from .. import _info
 from .._config import CONFIG
 from .._data_obj import Case, Dataset, Dimension, SourceSpaceBase, NDVar, CategorialArg, NDVarArg, UTS, dataobj_repr
 from .._exceptions import OldVersionError
 from .._ndvar.ndvar import _concatenate_values, set_adjacency, set_parc
 from .._ndvar._convolve import convolve_1d, convolve_2d
-from .._utils import PickleableDataClass, deprecate_ds_arg, user_activity
-from .shared import PredictorData, DeconvolutionData, Split, Splits, merge_segments
+from .._utils import PickleableDataClass, user_activity
+from .shared import DeconvolutionData, Split, Splits, lag_window, merge_segments, split_data
 from ._fit_metrics import get_evaluators
 from . import _boosting_opt as opt
+
+
+BOOSTING_VERSION: int = 6
 
 
 def to_array(ndvar: NDVar | tuple[NDVar, ...] | float) -> np.ndarray:
@@ -117,8 +121,6 @@ class BoostingResult(PickleableDataClass):
         consider using ``proportion_explained``.
     r_rank : float | NDVar
         As ``r``, the Spearman rank correlation.
-    t_run
-        Time it took to run the boosting algorithm (in seconds).
     error
         The error evaluation method used.
     residual : float | NDVar
@@ -171,14 +173,14 @@ class BoostingResult(PickleableDataClass):
         :class:`Dataset`.
     i_test
         Index of the test partition whose data the fit metrics describe (see
-        :attr:`Split.i_test`): set for results in
+        :attr:`Split.i_reserved`): set for results in
         :attr:`BoostingResult.partition_results` of models estimated with
         ``test=1``, and for results from :meth:`Boosting.evaluate_fit` with
         ``i_test``. ``None`` when fit metrics pool all test partitions.
     i_validate
         For results in :attr:`BoostingResult.partition_results` of models
         estimated with ``test=0``: index of the validation partition (see
-        :attr:`Split.i_validate`).
+        :attr:`Split.i_reserved`).
     train_r, train_r_rank, train_r_l1, train_residual, train_proportion_explained
         Fit to the training data (only for results in
         :attr:`BoostingResult.partition_results` of models estimated with
@@ -191,9 +193,13 @@ class BoostingResult(PickleableDataClass):
           - 1: Numba implementation
           - 2: Cython multiprocessing implementation (Eelbrain 0.38)
           - 3: Cython based convolution (Eelbrain 0.40)
+          - 5: Delta-halving steps compare against the current training error; kernel time axis on the sample grid (Eelbrain 0.43; version 4 was only used during development)
+          - 6: ``basis`` applied to each case separately (Eelbrain 0.43)
 
     execution_context
-        Information on the context in which the model was estimated.
+        Information on the context in which the model was estimated (see
+        :class:`ExecutionContext`). For results combined from several
+        separately estimated parts, a tuple with one entry per distinct context.
 
 
     Examples
@@ -227,7 +233,6 @@ class BoostingResult(PickleableDataClass):
     # results
     _h: NDVar | tuple[NDVar, ...]
     _isnan: np.ndarray
-    t_run: float
     # advanced parameters
     basis: float
     basis_window: str
@@ -257,9 +262,9 @@ class BoostingResult(PickleableDataClass):
     train_r_l1: NDVar = None
     partition_results: list[BoostingResult] = None
     # store the version of the boosting algorithm with which model was fit
-    version: int = 16  # file format (updates when re-saving)
+    version: int = 18  # file format (updates when re-saving)
     algorithm_version: int = -1  # do not change when re-saving
-    execution_context: dict[str, str | tuple[str, ...]] = None  # do not change when re-saving
+    execution_context: ExecutionContext | tuple[ExecutionContext, ...] = None  # do not change when re-saving
     # debug parameters
     y_pred: NDVar = None
     fit: Boosting = None
@@ -302,6 +307,18 @@ class BoostingResult(PickleableDataClass):
             if version < 16 and state.get('i_test') is not None:
                 # n_samples reflects all data, which is wrong for a single test partition
                 state['n_samples'] = None
+            if version < 17:
+                # dict -> ExecutionContext (the dict's low-information 'architecture' and 'processor' entries are dropped), and t_run moved into the context as duration; concatenated results stored a list of distinct dicts (None for parts without context) and the sum of t_run over parts, which is dropped
+                context = state.get('execution_context')
+                duration = state.pop('t_run')
+                if context is None:
+                    state['execution_context'] = ExecutionContext(duration=duration)
+                elif isinstance(context, dict):
+                    state['execution_context'] = ExecutionContext._from_legacy(context, duration)
+                else:
+                    contexts = tuple(dict.fromkeys(ExecutionContext._from_legacy(c) for c in context if c is not None))
+                    state['execution_context'] = contexts[0] if len(contexts) == 1 else contexts
+            # version 18: nested splits (flat splits are converted in Splits.__setstate__)
         PickleableDataClass.__setstate__(self, state)
 
     def __repr__(self):
@@ -322,14 +339,22 @@ class BoostingResult(PickleableDataClass):
                 continue
             elif name == 'partition_results':
                 value = bool(self.partition_results)
-            elif name == 'partitions':
-                value = None if self.splits is None else self.splits.partitions_arg
+            elif name in ('partitions', 'split'):
+                # None is not the default, but the data-dependent rule (see split_data)
+                if self.splits is None or getattr(self.splits, f'{name}_arg') == param.default:
+                    continue
+                items.append(f"{name}={getattr(self.splits, f'{name}_arg')!r}")
+                continue
+            elif name in ('validate', 'min_section'):
+                value = None if self.splits is None else getattr(self.splits, f'{name}_arg')
+            elif name == 'scheme':
+                if self.splits is None or self.splits.scheme == param.default:
+                    continue
+                value = repr(self.splits.scheme)
             elif name == 'model':
                 if self.splits is None or self.splits.model is None:
                     continue
                 value = dataobj_repr(self.splits.model)
-            elif name == 'validate':
-                value = None if self.splits is None else self.splits.n_validate
             elif name == 'test':
                 value = None if self.splits is None else self.splits.n_test
             else:
@@ -394,7 +419,10 @@ class BoostingResult(PickleableDataClass):
     def train_proportion_explained(self) -> float | NDVar | None:
         if self.train_residual is None:
             return None
-        return 1 - (self.train_residual / getattr(self, f'train_{self.error}_total'))
+        proportion_explained = 1 - (self.train_residual / getattr(self, f'train_{self.error}_total'))
+        if isinstance(proportion_explained, NDVar):
+            proportion_explained.info = _info.for_proportion_explained()
+        return proportion_explained
 
     @cached_property
     def _variability(self):
@@ -411,7 +439,6 @@ class BoostingResult(PickleableDataClass):
             # Due to the normalization:
             return self.n_samples
 
-    @deprecate_ds_arg
     def cross_predict(
             self,
             x: NDVarArg | Sequence[NDVarArg] = None,
@@ -466,7 +493,7 @@ class BoostingResult(PickleableDataClass):
             raise ValueError("Cross-prediction requires a model fit with cross-validation (test=1)")
         # predictors
         x_ = self.x if x is None else x
-        x_data = PredictorData(x_, data, copy=True)
+        x_data = DeconvolutionData(x_, data=data)
         # check predictors match h
         if x_data.x_name == self.x:
             x_use = None
@@ -486,46 +513,36 @@ class BoostingResult(PickleableDataClass):
                 raise NotImplementedError("x in different order than original fit")
             # index for subset of self.x
             x_use_index = np.ones(self._x_mean_array.shape[0], bool)
-            for index, name in zip(to_index(self.x_mean), self.x):
-                x_use_index[index] = name in x_use
+            for index, x_name in zip(to_index(self.x_mean), self.x):
+                x_use_index[index] = x_name in x_use
         # prepare output array
         if self._y_dims is None:  # only possible in results from dev version
             y_dims = self.y_mean.dims
         else:
             y_dims = self._y_dims
         y_dimnames = [dim.name for dim in y_dims]
-        n_y = sum(len(dim) for dim in y_dims) or 1
+        n_y = reduce(mul, map(len, y_dims), 1)
         y_pred = np.empty((1, n_y, x_data.n_times_flat))
         # prepare x:  (n_x_only, n_shared, n_x_times)
-        x_array = x_data.data
+        x_data.flatten()
         if self.scale_data:
-            x_mean = self._x_mean_array[x_use_index]
-            x_scale = self._x_scale_array[x_use_index]
-            x_array -= x_mean[:, newaxis]
-            x_pads = -(x_mean / x_scale)[newaxis]
-            x_array /= x_scale[:, newaxis]
-        else:
-            x_pads = np.zeros((1, len(x_array)))
-        x_array = x_array[newaxis, :, :]
+            x_data.x.normalize(self._x_mean_array[x_use_index], self._x_scale_array[x_use_index])
+        x_array = x_data.x.flat[newaxis]
+        x_pads = x_data.x.pads[newaxis]
         # prepare h
         h_i_start = int(round(self.h_time.tmin / self.h_time.tstep))
-        # iterate through partitions
+        # iterate through partitions (each partition result corresponds to a top-level test split)
+        test_splits = {split.i_reserved: split for split in self.splits.splits}
         for result in self.partition_results:
-            # find segments
-            for split in self.splits.splits:
-                if split.i_test == result.i_test:
-                    segments = split.test
-                    break
-            else:
-                raise RuntimeError(f"Split missing for test segment {result.i_test}")
+            segments = test_splits[result.i_test].reserved
             # h to flat array: (n_h_only == in y, n_shared == in x, n_h_times)
             hs = [result.h] if isinstance(result.h, NDVar) else result.h
             if x_use:
                 hs = {h.name: h for h in hs}
                 hs = [hs[x] for x in x_use]
             h_array = []
-            for h, (_, xdims, _) in zip(hs, x_data.x_meta):
-                dimnames = [*y_dimnames, *[dim.name for dim in xdims], 'time']
+            for h, block in zip(hs, x_data.x.blocks):
+                dimnames = [*y_dimnames, *[dim.name for dim in block.dims], 'time']
                 h_data = h.get_data(dimnames)
                 h_data = h_data.reshape((n_y, -1, h_data.shape[-1]))
                 h_array.append(h_data)
@@ -537,10 +554,9 @@ class BoostingResult(PickleableDataClass):
             name = self.y
 
         if x_data.is_ragged:
-            split_points = [0, *np.cumsum(x_data.n_times)]
-            shape = [*[len(dim) for dim in y_dims], split_points[-1]]
+            shape = [*[len(dim) for dim in y_dims], x_data.n_times_flat]
             y_pred = y_pred.reshape(shape)
-            y_pred = [y_pred[..., i0: i1] for i0, i1 in zip(split_points[:-1], split_points[1:])]
+            y_pred = [y_pred[..., start:stop] for start, stop in x_data.segments]
             y_pred = [NDVar(y_, [*y_dims, uts], name, self._y_info) for y_, uts in zip(y_pred, x_data.time_dim)]
             if scale == 'original' and self.scale_data:
                 for y_ in y_pred:
@@ -592,7 +608,10 @@ class BoostingResult(PickleableDataClass):
     def proportion_explained(self) -> float | NDVar | None:
         if self.residual is None:
             return None
-        return 1 - (self.residual / self._variability)
+        proportion_explained = 1 - (self.residual / self._variability)
+        if isinstance(proportion_explained, NDVar):
+            proportion_explained.info = _info.for_proportion_explained()
+        return proportion_explained
 
     def _apply_ndvar_transform(self, func: Callable):
         "Apply func to all NDVars in-place (only for source space transformation)"
@@ -602,6 +621,13 @@ class BoostingResult(PickleableDataClass):
             elif isinstance(obj, tuple):
                 return tuple(sub_func(obj_) for obj_ in obj)
             return func(obj)
+
+        # Results from older versions did not store the total variability (which was implied by the normalization); store it explicitly so that transformations which rescale the residual (e.g., morphing a masked source space) preserve proportion_explained
+        if self.y_scale is not None and self.n_samples is not None:
+            for error in ('l1', 'l2'):
+                residual = getattr(self, f'{error}_residual')
+                if isinstance(residual, NDVar) and getattr(self, f'{error}_total') is None:
+                    setattr(self, f'{error}_total', NDVar(np.full(residual.shape, self.n_samples, float), residual.dims, residual.name, residual.info))
 
         # NDVars
         for attr in ('_h', 'r', 'r_rank', 'r_l1', 'l1_residual', 'l2_residual', 'l1_total', 'l2_total', 'train_r', 'train_r_rank', 'train_r_l1', 'train_l1_residual', 'train_l2_residual', 'train_l1_total', 'train_l2_total', 'y_mean', 'y_scale'):
@@ -661,9 +687,6 @@ class BoostingResult(PickleableDataClass):
                 out['_isnan'] = None
                 continue
             values = [getattr(result, field_i.name) for result in results]
-            if field_i.name == 't_run':
-                out['t_run'] = None if any(v is None for v in values) else sum(values)
-                continue
             if field_i.name == 'partition_results' and any(v is not None for v in values):
                 if not all(v is not None for v in values):
                     raise ValueError('partition_results available for some but not all part-results')
@@ -675,14 +698,19 @@ class BoostingResult(PickleableDataClass):
                 else:
                     new_value = tuple(sorted(values))
             elif field_i.name == 'execution_context':
-                new_values = values[:1]
-                for value in values[1:]:
-                    if value not in new_values:
-                        new_values.append(value)
-                if len(new_values) == 1:
-                    new_value = new_values[0]
+                contexts = []
+                for value in values:
+                    if isinstance(value, tuple):
+                        contexts.extend(value)
+                    elif value is not None:
+                        contexts.append(value)
+                contexts = tuple(dict.fromkeys(contexts))
+                if len(contexts) == 0:
+                    new_value = None
+                elif len(contexts) == 1:
+                    new_value = contexts[0]
                 else:
-                    new_value = values
+                    new_value = contexts
             elif any(v is None for v in values):
                 new_value = None
             else:
@@ -691,12 +719,128 @@ class BoostingResult(PickleableDataClass):
         return cls(**out)
 
 
-class SplitResult:
-    __slots__ = ('split', 'h', 'h_failed')
+@dataclass(frozen=True)
+class ExecutionContext(PickleableDataClass):
+    """Context in which a model was estimated
 
-    def __init__(self, split: Split, h: np.ndarray, h_failed: np.ndarray):
-        self.split = split
-        self.h = h  # (n_y, n_x, n_times_h)
+    Stored as :attr:`BoostingResult.execution_context`. Estimators create it
+    with :meth:`collect`; a subclass (declared with ``@dataclass(frozen=True)``)
+    can add fields for estimator-specific information (e.g., the version of a
+    package that is not Eelbrain).
+
+    Attributes
+    ----------
+    timestamp
+        Local time at which the fit started (ISO 8601 with UTC offset, e.g.
+        ``'2026-10-31T11:29:38-04:00'``).
+    duration
+        Time it took to run the fit (in seconds).
+    eelbrain_version
+        Eelbrain version used for the fit.
+    python_version
+        Python version used for the fit.
+    numpy_version
+        NumPy version used for the fit.
+    platform
+        Operating system (:data:`sys.platform`, e.g. ``'darwin'``, ``'linux'``, ``'win32'``).
+    os_version
+        Operating system release (e.g. ``'macOS-15.1'``).
+    machine
+        Processor architecture (e.g. ``'arm64'``, ``'x86_64'``).
+    compiler
+        Compiler with which the compiled extension used for the fit was built
+        (e.g. ``'Apple LLVM 21.0.0 (clang-2100.4.1.1)'``; ``None`` for
+        estimators without a compiled extension).
+    compile_flags
+        Compiler flags with which the compiled extension used for the fit was
+        built (``None`` for estimators without a compiled extension). Together
+        with the compiler, these can affect floating point results.
+    n_workers
+        Number of parallel workers configured for the fit (what this counts
+        depends on the estimator, e.g. OpenMP threads for :func:`boosting`).
+
+    Notes
+    -----
+    Results estimated with Eelbrain versions before 0.43 only stored some of
+    these; the missing attributes are ``None``.
+    """
+    timestamp: str = None
+    duration: float = None
+    eelbrain_version: str = None
+    python_version: str = None
+    numpy_version: str = None
+    platform: str = None
+    os_version: str = None
+    machine: str = None
+    compiler: str = None
+    compile_flags: tuple[str, ...] = None
+    n_workers: int = None
+
+    @classmethod
+    def collect(
+            cls,
+            t_start: float,
+            t_done: float,
+            n_workers: int = None,
+            compile_flags: tuple[str, ...] = None,
+            compiler: str = None,
+            **fields,
+    ) -> ExecutionContext:
+        """Describe a fit that was run in the current process
+
+        Parameters
+        ----------
+        t_start
+            Time at which the fit started (from :func:`time.time`).
+        t_done
+            Time at which the fit finished.
+        n_workers
+            Number of parallel workers configured for the fit.
+        compile_flags
+            Compiler flags of the compiled extension used for the fit.
+        compiler
+            Compiler with which the compiled extension was built.
+        **fields
+            Values for additional fields of a subclass.
+        """
+        timestamp = datetime.fromtimestamp(t_start).astimezone().isoformat(timespec='seconds')
+        return cls(timestamp, t_done - t_start, n_workers=n_workers, compiler=compiler, compile_flags=compile_flags, **_environment(), **fields)
+
+    @classmethod
+    def _from_legacy(cls, state: dict, duration: float = None) -> ExecutionContext:
+        "From the dict stored by BoostingResult versions 14-16"
+        return cls(duration=duration, eelbrain_version=state.get('eelbrain_version'), platform=state.get('platform'), os_version=state.get('platform_version'), machine=state.get('machine'))
+
+
+@cache
+def _environment() -> dict:
+    "ExecutionContext fields that describe the running process"
+    from .. import __version__
+
+    return {
+        'eelbrain_version': __version__,
+        'python_version': platform.python_version(),
+        'numpy_version': np.__version__,
+        'platform': sys.platform,
+        'os_version': platform.platform(terse=True),
+        'machine': platform.machine(),
+    }
+
+
+class SplitResult:
+    "Result of one boosting run"
+    __slots__ = ('i_split', 'split', 'top_split', 'h_failed')
+
+    def __init__(
+            self,
+            i_split: int,
+            split: Split,
+            top_split: Split,
+            h_failed: np.ndarray,
+    ):
+        self.i_split = i_split  # index into Boosting.hs
+        self.split = split  # leaf split
+        self.top_split = top_split  # top-level split containing the leaf (or the leaf itself)
         self.h_failed = h_failed  # (n_y,)
 
 
@@ -708,11 +852,11 @@ class Boosting:
     Standard usage of the object-oriented API for a model with
     cross-validation, comparable to the :func:`boosting` function::
 
-        data = DeconvolutionData(y, x, ds)
-        data.apply_basis(0.05, 'hamming'')
+        data = DeconvolutionData(x, y, ds)
+        data.apply_basis(0.05, 'hamming')
         data.normalize('l1')
-        data.initialize_cross_validation(5)
-        model = Boosting(data)
+        splits = split_data(data.segments, tstep=data.time.tstep, partitions=5)
+        model = Boosting(data, splits)
         model.fit(0, 0.500, selective_stopping=1, error='l1')
         result = model.evaluate_fit()
     """
@@ -727,8 +871,10 @@ class Boosting:
     # timing
     t_fit_start = None
     t_fit_done = None
+    n_workers = None
     # fit result
     _i_start = None
+    hs = None  # (n_splits, n_y, n_x, n_times_h)
     split_results = None
     # eval result
     y_pred = None
@@ -736,8 +882,19 @@ class Boosting:
     def __init__(
             self,
             data: DeconvolutionData,
+            splits: Splits,
     ):
+        if data.y is None:
+            raise ValueError("data without y: boosting requires a dependent variable")
+        elif not np.array_equal(splits.segments, data.segments):
+            raise ValueError(f"{splits=}: not for the segments of the data")
+        data.flatten()
         self.data = data
+        self.splits = splits
+
+    def __setstate__(self, state: dict):
+        self.__dict__.update(state)
+        self.data.flatten()  # pickling drops the concatenated arrays
 
     def fit(
             self,
@@ -748,81 +905,75 @@ class Boosting:
             delta: float = 0.005,  # coordinate search step
             mindelta: float = None,  # narrow search by reducing delta until reaching mindelta
     ):
-        self.data._check_data()
-        assert error in ('l1', 'l2')
+        self.data.check_data()
+        if (self.data.x.mean is None) != (self.data.y.mean is None):
+            raise ValueError("data with only x or only y normalized: boosting requires both or neither (see DeconvolutionData.normalize())")
+        if error not in ('l1', 'l2'):
+            raise ValueError(f"{error=}")
         error_id = int(error[1])
-        mindelta_ = delta if mindelta is None else mindelta
+        if delta <= 0:
+            raise ValueError(f"{delta=}: needs to be positive")
+        if mindelta is None:
+            mindelta_ = delta
+        elif not 0 < mindelta <= delta:
+            raise ValueError(f"{mindelta=}: needs to be positive and not larger than {delta=}")
+        else:
+            mindelta_ = mindelta
         self.selective_stopping = selective_stopping
         self.error = error
         self.delta = delta
         self.mindelta = mindelta
-        n_x = len(self.data.x)
-        # find TRF start/stop for each x
-        if isinstance(tstart, (tuple, list, np.ndarray)):
-            if len(tstart) != len(self.data.x_name):
-                raise ValueError(f'{tstart=}: {len(tstart)=} is different from len(x)={len(self.data.x_name)}')
-            elif len(tstart) != len(tstop):
-                raise ValueError(f'{tstop=}: {len(tstop)=} does not match {len(tstart)=}')
-            self.tstart = tuple(tstart)
-            self.tstart_h = min(self.tstart)
-            self.tstop = tuple(tstop)
-            if any(start >= stop for start, stop in zip(self.tstart, self.tstop)):
-                raise ValueError(f"Some tstart > tstop: {tstart=} and {tstop=}")
-            n_xs = [reduce(mul, map(len, xdims), 1) for _, xdims, _ in self.data._x_meta]
-            tstart_by_x = [t for t, n in zip(tstart, n_xs) for _ in range(n)]
-            tstop_by_x = [t for t, n in zip(tstop, n_xs) for _ in range(n)]
-        else:
-            if tstart >= tstop:
-                raise ValueError(f"{tstart=} > {tstop=}")
-            self.tstart = self.tstart_h = tstart
-            self.tstop = tstop
-            tstart_by_x = [tstart] * n_x
-            tstop_by_x = [tstop] * n_x
-
-        # TRF extent in indices
+        # TRF extent in indices, per predictor and per row of x
+        n_xs = [block.n_rows for block in self.data.x.blocks]
         tstep = self.data.time.tstep
-        i_start_by_x = np.asarray([int(round(t / tstep)) for t in tstart_by_x], np.int64)
-        i_stop_by_x = np.asarray([int(ceil(t / tstep)) for t in tstop_by_x], np.int64)
+        tstarts, tstops, i_start_by_predictor, i_stop_by_predictor = lag_window(tstart, tstop, tstep, len(n_xs))
+        if len(set(tstarts)) == 1 and len(set(tstops)) == 1:
+            # a window shared by all predictors is stored as scalars
+            self.tstart, self.tstop = tstarts[0], tstops[0]
+        else:
+            self.tstart, self.tstop = tuple(tstarts), tuple(tstops)
+        i_start_by_x = np.repeat(i_start_by_predictor, n_xs).astype(np.int64)
+        i_stop_by_x = np.repeat(i_stop_by_predictor, n_xs).astype(np.int64)
         self._i_start = i_start = np.min(i_start_by_x)
+        self.tstart_h = i_start * tstep
         i_stop = np.max(i_stop_by_x)
-        h_n_times = i_stop - i_start
-        # Data segments need to be at least as long as the TRF
-        h_n_times_max = np.max(h_n_times)
-        if h_n_times_max > self.data.shortest_segment_n_times:
-            raise ValueError(f"{tstart=}, {tstop=}: the kernel is longer than shortest data segment")
-        shortest_cv_segment_n_times = np.min(np.diff(self.data.splits.split_segments, axis=1))
-        if h_n_times_max > shortest_cv_segment_n_times:
-            raise ValueError(f"{tstart=}, {tstop=}: the kernel is longer than shortest cross-validation data segment")
+        # The boosting kernel shifts x by each lag within each segment, so no lag can exceed the segment length (i_stop is exclusive)
+        max_lag_n_times = max(i_stop - 1, -i_start)
+        shortest_segment_n_times = min(self.data.segment_n_times)
+        if max_lag_n_times > shortest_segment_n_times:
+            raise ValueError(f"{tstart=}, {tstop=}: the kernel extends beyond the shortest data segment ({shortest_segment_n_times} samples)")
+        if not self.splits.n_validate:
+            raise NotImplementedError("Boosting without validation set (validate=0): early stopping requires a validation set")
+        shortest_cv_segment_n_times = np.min(np.diff(self.splits.split_segments, axis=1))
+        if max_lag_n_times > shortest_cv_segment_n_times:
+            raise ValueError(f"{tstart=}, {tstop=}: the kernel extends beyond the shortest cross-validation data segment ({shortest_cv_segment_n_times} samples)")
 
         self.t_fit_start = time.time()
 
-        # boosting
-        num_threads = CONFIG['n_workers']
-        split_train = package_splits([split.train for split in self.data.splits.splits])
-        split_validate = package_splits([split.validate for split in self.data.splits.splits])
-        split_train_and_validate = package_splits([split.train_and_validate for split in self.data.splits.splits])
-        hs, hs_failed = opt.boosting_runs(self.data.y, self.data.x, self.data.x_pads, split_train, split_validate, split_train_and_validate, i_start_by_x, i_stop_by_x, delta, mindelta_, error_id, selective_stopping, num_threads)
-        self.split_results = [SplitResult(split, h, h_failed) for split, h, h_failed in zip(self.data.splits.splits, hs, hs_failed)]
+        # boosting: one run per leaf split
+        runs = self.splits.leaves
+        train = package_splits([split.train for _, split in runs])
+        validate = package_splits([split.reserved for _, split in runs])
+        train_and_validate = package_splits([split.train_and_reserved for _, split in runs])
+        self.n_workers = num_threads = CONFIG['n_workers']
+        self.hs, hs_failed = opt.boosting_runs(self.data.y.flat, self.data.x.flat, self.data.x.pads, train, validate, train_and_validate, i_start_by_x, i_stop_by_x, delta, mindelta_, error_id, selective_stopping, num_threads)
+        self.split_results = [SplitResult(i, split, top_split, h_failed) for i, ((top_split, split), h_failed) in enumerate(zip(runs, hs_failed))]
 
         self.t_fit_done = time.time()
 
-    def _get_i_tests(self):
-        assert self.data.splits.n_test
-        return sorted({split.split.i_test for split in self.split_results})
-
-    @staticmethod
-    def _get_h(split_results: list[SplitResult]) -> np.ndarray:
-        "Average kernel, skipping failed kernels (channels that failed in all splits are 0)"
-        hs = np.array([split.h for split in split_results])  # (n_splits, n_y, n_x, n_times_h)
-        ok = ~np.array([split.h_failed for split in split_results])  # (n_splits, n_y)
-        h = np.einsum('sy,syxt->yxt', ok.astype(hs.dtype), hs)
-        h /= np.maximum(ok.sum(0), 1)[:, newaxis, newaxis]
+    def _get_h(self, split_results: list[SplitResult]) -> np.ndarray:
+        "Average kernel over the given splits, skipping failed kernels (channels that failed in all splits are 0)"
+        weights = ~np.array([split.h_failed for split in split_results])  # (n_splits, n_y)
+        weights = weights / np.maximum(weights.sum(0), 1)
+        h = np.zeros(self.hs.shape[1:])  # (n_y, n_x, n_times_h)
+        for split, split_weights in zip(split_results, weights):
+            h += split_weights[:, newaxis, newaxis] * self.hs[split.i_split]
         return h
 
     def _get_h_failed(self, split_results: list[SplitResult]) -> np.ndarray:
         out = np.all([split.h_failed for split in split_results], 0)
-        if self.data.vector_dim:
-            out = np.all(out.reshape((len(self.data.vector_dim), -1)), 0)
+        if self.data.y.vector_dim:
+            out = np.all(out.reshape((-1, len(self.data.y.vector_dim))), 1)  # the components of a vector are adjacent rows
         return out
 
     def _evaluate(
@@ -834,41 +985,44 @@ class Boosting:
     ) -> list:
         "Predict y and compute fit metrics (see :meth:`Evaluator.get`)"
         # y dimensions
-        n_y = len(self.data.y)
-        if self.data.vector_dim:
-            n_vec = len(self.data.vector_dim)
+        y = self.data.y.flat
+        n_y = len(y)
+        if self.data.y.vector_dim:
+            n_vec = len(self.data.y.vector_dim)
             n_vecs = n_y // n_vec
         else:
             n_vec = n_vecs = 0
 
         # predicted y
         if debug:
-            self.y_pred = y_pred_iter = y_pred = np.full(self.data.y.shape, np.nan)  # NaN for samples that are not predicted
+            self.y_pred = y_pred_iter = y_pred = np.full(y.shape, np.nan)  # NaN for samples that are not predicted
         elif n_vecs:
-            y_pred = np.empty((n_vec, *self.data.y.shape[1:]))
+            y_pred = np.empty((n_vec, *y.shape[1:]))
             y_pred_iter = chain.from_iterable(repeat(tuple(y_pred), n_vecs))
         else:
-            y_pred = np.empty(self.data.y.shape[1:])
+            y_pred = np.empty(y.shape[1:])
             y_pred_iter = repeat(y_pred, n_y)
 
         all_evaluators, evaluators_s, evaluators_v = get_evaluators(metrics, self.data, eval_segments)
+        x = self.data.x.flat
+        x_pads = self.data.x.pads
 
         # fit and evaluate each y
         for i_y, y_pred_i in enumerate(y_pred_iter):
             # for cross-validation, different segments are predicted by different h:
             for h, segments in hs:
-                convolve_1d(h[i_y], self.data.x, self.data.x_pads, self._i_start, segments, y_pred_i)
+                convolve_1d(h[i_y], x, x_pads, self._i_start, segments, y_pred_i)
 
             if evaluators_s:
                 for e in evaluators_s:
-                    e.add_y(i_y, self.data.y[i_y], y_pred_i)
+                    e.add_y(i_y, y[i_y], y_pred_i)
 
             if evaluators_v and i_y % n_vec == n_vec - 1:
                 i_vec = i_y // n_vec
                 i_y_vec = slice(i_y - n_vec + 1, i_y + 1)
                 y_pred_i_vec = y_pred[i_y_vec] if debug else y_pred
                 for e in evaluators_v:
-                    e.add_y(i_vec, self.data.y[i_y_vec], y_pred_i_vec)
+                    e.add_y(i_vec, y[i_y_vec], y_pred_i_vec)
         return all_evaluators
 
     def evaluate_fit(
@@ -904,47 +1058,45 @@ class Boosting:
         debug
             Add additional attributes to the returned result.
         """
-        from .. import __version__ as eelbrain_version
-
         if cross_fit is None:
-            cross_fit = bool(self.data.splits.n_test)
-        elif cross_fit and not self.data.splits.n_test:
+            cross_fit = bool(self.splits.n_test)
+        elif cross_fit and not self.splits.n_test:
             raise ValueError(f"{cross_fit=} for model without cross-validation")
-        if partition_results and not cross_fit and self.data.splits.n_test:
+        if partition_results and not cross_fit and self.splits.n_test:
             raise ValueError(f"{partition_results=} with {cross_fit=} for model with test set")
 
         # fit evaluation
         if metrics is None:
-            if self.data.vector_dim:
+            if self.data.y.vector_dim:
                 metrics = [f'vec-{self.error}', f'vec-{self.error}-total', 'vec-corr']
                 if self.error == 'l1':
                     metrics.append('vec-corr-l1')
             else:
                 metrics = ['l1_residual', 'l2_residual', 'r', 'r_rank', 'l1_total', 'l2_total']
 
-        # partitions: [[SplitResult, ...], ...]
+        # top-level splits to evaluate (test splits with cross_fit, validation splits otherwise)
         if cross_fit:
-            i_tests = self._get_i_tests()
+            top_splits = self.splits.splits
             if i_test is not None:
-                if i_test not in i_tests:
-                    raise ValueError(f"{i_test=}: test partitions are {i_tests}")
-                i_tests = [i_test]
-            partitions = [[split for split in self.split_results if split.split.i_test == i] for i in i_tests]
+                top_splits = [split for split in top_splits if split.i_reserved == i_test]
+                if not top_splits:
+                    raise ValueError(f"{i_test=}: test partitions are {[split.i_reserved for split in self.splits.splits]}")
         elif i_test is not None:
             raise ValueError(f"{i_test=} without cross_fit")
         elif partition_results:
-            # without test set, each split has a different validation partition
-            partitions = [[split] for split in self.split_results]
+            top_splits = self.splits.splits
         else:
-            partitions = []
+            top_splits = []
+        # kernel for each top-level split: average of its runs
+        partitions = [[result for result in self.split_results if result.top_split is split] for split in top_splits]
         hs = [self._get_h(partition) for partition in partitions]
-        n_samples = self.data.y.shape[1]
+        n_samples = self.data.n_times_flat
 
         evaluations = {}
         partition_evaluations = [{} for _ in partitions]
         if cross_fit:
             # each test partition is predicted by the h estimated without it
-            test_segments = [partition[0].split.test for partition in partitions]
+            test_segments = [split.reserved for split in top_splits]
             hs_segments = list(zip(hs, test_segments))
             all_segments = np.sort(np.vstack(test_segments), 0)
             n_samples = int(np.sum(all_segments[:, 1] - all_segments[:, 0]))  # all data unless i_test is specified
@@ -961,15 +1113,14 @@ class Boosting:
         elif metrics:
             # Without test set, fit metrics would be computed from the data used to estimate h
             # (overestimating predictive power); only report validation and training fit for each split
-            for h_i, (split_result,), evaluations_i in zip(hs, partitions, partition_evaluations):
-                split = split_result.split
-                evaluators = self._evaluate(metrics, [(h_i, split.train_and_validate)], [split.validate, split.train])
+            for h_i, split, evaluations_i in zip(hs, top_splits, partition_evaluations):
+                evaluators = self._evaluate(metrics, [(h_i, split.train_and_reserved)], [split.reserved, split.train])
                 evaluations_i.update({e.attr: e.get() for e in evaluators})
                 evaluations_i.update({f'train_{e.attr}': e.get(1) for e in evaluators})
 
         # package h
         if cross_fit:
-            h_x = hs[0] if len(hs) == 1 else np.mean(hs, 0)
+            h_x = hs[0] if len(hs) == 1 else sum(hs) / len(hs)
         else:
             h_x = self._get_h(self.split_results)
             if debug:
@@ -978,54 +1129,44 @@ class Boosting:
         h = self.data.package_kernel(h_x, self.tstart_h)
         # package model parameters
         y_mean, y_scale, x_mean, x_scale = self.data.data_scale_ndvars()
+        y_block = self.data.y.blocks[0]
         if debug:
             evaluations['y_pred'] = self.data.package_y_like(self.y_pred, 'y-pred')
             evaluations['fit'] = self
-        t_run = self.t_fit_done - self.t_fit_start
-        execution_context = {
-            'machine': platform.machine(),
-            'architecture': platform.architecture(),
-            'processor': platform.processor(),
-            'platform': sys.platform,
-            'platform_version': platform.version(),
-            'eelbrain_version': eelbrain_version,
-        }
+        execution_context = ExecutionContext.collect(self.t_fit_start, self.t_fit_done, self.n_workers, opt.COMPILE_FLAGS, opt.COMPILER)
         # partition-specific results
         if partition_results:
             partition_results_list = []
-            for partition, h_i, evaluations_i in zip(partitions, hs, partition_evaluations):
-                split = partition[0].split
-                eval_segments = split.test if cross_fit else split.validate
+            for split, partition, h_i, evaluations_i in zip(top_splits, partitions, hs, partition_evaluations):
                 h_i = self.data.package_kernel(h_i, self.tstart_h)
                 result = BoostingResult(
-                    self.data.y_name, self.data.x_name, self.tstart, self.tstop, bool(self.data.scale_data), self.delta, self.mindelta, self.error, self.selective_stopping,
+                    y_block.name, self.data.x_name, self.tstart, self.tstop, self.data.x.mean is not None, self.delta, self.mindelta, self.error, self.selective_stopping,
                     y_mean, y_scale, x_mean, x_scale,
-                    h_i, self._get_h_failed(partition), 0,
+                    h_i, self._get_h_failed(partition),
                     self.data.basis, self.data.basis_window, None,
-                    int(np.sum(eval_segments[:, 1] - eval_segments[:, 0])), self.data.y_info, self.data.ydims,
-                    algorithm_version=3, execution_context=execution_context,
-                    i_test=split.i_test, i_validate=None if cross_fit else split.i_validate, **evaluations_i)
+                    int(np.sum(split.reserved[:, 1] - split.reserved[:, 0])), y_block.info, y_block.dims,
+                    algorithm_version=BOOSTING_VERSION, execution_context=execution_context,
+                    i_test=split.i_reserved if cross_fit else None, i_validate=None if cross_fit else split.i_reserved, **evaluations_i)
                 partition_results_list.append(result)
         else:
             partition_results_list = None
         return BoostingResult(
             # basic parameters
-            self.data.y_name, self.data.x_name, self.tstart, self.tstop, bool(self.data.scale_data), self.delta, self.mindelta, self.error, self.selective_stopping,
+            y_block.name, self.data.x_name, self.tstart, self.tstop, self.data.x.mean is not None, self.delta, self.mindelta, self.error, self.selective_stopping,
             # data properties
             y_mean, y_scale, x_mean, x_scale,
             # results
-            h, self._get_h_failed(self.split_results), t_run,
+            h, self._get_h_failed(self.split_results),
             # advanced parameters
-            self.data.basis, self.data.basis_window, self.data.splits,
+            self.data.basis, self.data.basis_window, self.splits,
             # advanced data properties
-            n_samples, self.data.y_info, self.data.ydims,
+            n_samples, y_block.info, y_block.dims,
             partition_results=partition_results_list,
-            algorithm_version=3, execution_context=execution_context,
+            algorithm_version=BOOSTING_VERSION, execution_context=execution_context,
             i_test=i_test, **evaluations)
 
 
 @user_activity
-@deprecate_ds_arg
 def boosting(
         y: NDVarArg,
         x: NDVarArg | Sequence[NDVarArg],
@@ -1037,10 +1178,14 @@ def boosting(
         error: Literal['l1', 'l2'] = 'l2',
         basis: float = 0,
         basis_window: str = 'hamming',
-        partitions: int = None,  # Number of partitionings for cross-validation
+        *,
+        partitions: int | None = 5,
+        split: Literal['case', 'time', 'within-case'] | None = 'time',
+        scheme: Literal['k-fold', 'walk-forward'] = 'k-fold',
+        validate: float = None,
+        test: int = 1,
         model: CategorialArg = None,
-        validate: int = 1,  # Number of segments in validation set
-        test: int = 1,  # Number of segments in test set
+        min_section: float = None,
         data: Dataset = None,
         selective_stopping: int = 0,
         partition_results: bool = False,
@@ -1070,7 +1215,8 @@ def boosting(
         the standard deviation (when ``error='l2'``) or the mean absolute
         value (when ``error='l1'``). Use ``'inplace'`` to save memory by scaling
         the original objects specified as ``y`` and ``x`` instead of making a
-        copy. The data scale is stored in the :class:`BoostingResult`:
+        copy (data that has to be copied to rearrange it for boosting is left
+        unchanged). The data scale is stored in the :class:`BoostingResult`:
         :attr:`BoostingResult.y_mean`, :attr:`BoostingResult.y_scale`, :attr:`BoostingResult.x_mean`, and :attr:`BoostingResult.x_scale`
         attributes.
     delta
@@ -1096,32 +1242,30 @@ def boosting(
         Basis window (see :func:`scipy.signal.get_window` for options; default
         is ``'hamming'``).
     partitions
-        Divide the data into this many ``partitions`` (*k*) for
-        cross-validation. Each boosting run uses one partition for validation
-        (early stopping), one partition as test set (with ``test=1``), and the
-        remaining partitions for training. With ``test=1``, this requires at
-        least 3 partitions and results in ``k * (k - 1)`` boosting runs
-        (instead of ``k`` runs with ``test=0``).
-        If data is continuous, data are divided into contiguous segments of
-        equal length (default 5).
-        If data has cases, cases are divided with ``[::partitions]`` slices
-        (default ``n_cases``, which is only possible with 3 to 10 cases;
-        if ``model`` is specified, all cells need to have the same number of
-        cases, and ``n_cases`` is the number of cases per cell).
-        See :ref:`exa-data_split` example.
-    model
-        If data has cases, divide cases into different categories (division
-        for crossvalidation is done separately for each cell).
-    data
-        If provided, other parameters can be specified as string for items in
-        ``ds``.
+        Number of partitions (*k*) for cross-validation (default 5).
+        The cross-validation parameters (``partitions``, ``split``,
+        ``scheme``, ``validate``, ``test``, ``model`` and ``min_section``) are described
+        in :func:`split_data`, and illustrated in the :ref:`exa-data_split`
+        example.
+    split
+        How to form partitions: ``'time'`` (contiguous spans of time;
+        default), ``'case'`` (whole cases) or ``'within-case'`` (one piece
+        of every case). See :func:`split_data`.
+    scheme
+        Which partitions are used for training when a partition is held out:
+        ``'k-fold'`` (all the other partitions; default) or
+        ``'walk-forward'`` (only the preceding partitions, so that the
+        training data always precedes the validation data; requires
+        ``test=0``). See :func:`split_data`.
     validate
-        Number of segments in validation dataset (currently has to be 1).
+        Size of the validation set, which is used for early stopping in each
+        boosting run (default 1 partition; see :func:`split_data`).
     test
         By default (``test=1``), the boosting algorithm performs *k*-fold
         cross-validation (with *k* = ``partitions``): Each partition is used as
         test dataset in turn, while the remaining ``k - 1`` partitions are used
-        to estimate the kernel. The fit metrics (e.g.,
+        to estimate the kernel (averaging the boosting runs with different
+        validation partitions). The fit metrics (e.g.,
         :attr:`BoostingResult.r` and :attr:`BoostingResult.proportion_explained`)
         reflect the re-combination of all partitions, each one predicted from
         the corresponding, independent training set. They thus estimate the
@@ -1140,6 +1284,15 @@ def boosting(
         interest, or when the model will be evaluated on independent data
         (e.g., using :func:`convolve`). To inspect the fit of the individual
         boosting runs, use ``partition_results=True``.
+    model
+        With ``split='case'``, sample partitions evenly from the cells of
+        this model (see :func:`split_data`).
+    min_section
+        With ``split='time'``, minimum duration (in seconds) of the pieces
+        left when a case is cut (default 15 s; see :func:`split_data`).
+    data
+        If provided, other parameters can be specified as string for items in
+        ``data``.
     selective_stopping
         By default, the boosting algorithm stops when the validation error
         stops decreasing. With ``selective_stopping=True``, boosting continues but
@@ -1157,6 +1310,7 @@ def boosting(
 
     See Also
     --------
+    split_data : description of the cross-validation parameters
     plot.preview_partitions : preview data partitions for cross-validation
 
     Notes
@@ -1168,7 +1322,7 @@ def boosting(
     >>> data = datasets.get_uts()
     >>> data['a1'] = epoch_impulse_predictor('uts', 'A=="a1"', data=data)
     >>> data['a0'] = epoch_impulse_predictor('uts', 'A=="a0"', data=data)
-    >>> res = boosting('uts', ['a0', 'a1'], 0, 0.5, partitions=10, model='A', data=data)
+    >>> res = boosting('uts', ['a0', 'a1'], 0, 0.5, partitions=10, split='case', model='A', data=data)
     >>> y_pred = convolve(res.h_scaled, ['a0', 'a1'], data=data)
     >>> y = data['uts']
     >>> plot.UTS([y-y.mean('time'), y_pred], '.case')
@@ -1195,18 +1349,20 @@ def boosting(
     if selective_stopping < 0:
         raise ValueError(f"{selective_stopping=}")
 
-    dec_data = DeconvolutionData(y, x, data, scale_in_place)
+    dec_data = DeconvolutionData(x, y, data, scale_in_place)
+    dec_data.flatten()  # before scaling, so that data which has to be copied for boosting is not also scaled in place
     dec_data.apply_basis(basis, basis_window)
     if scale_data:
         dec_data.normalize(error)
-    dec_data.initialize_cross_validation(partitions, model, data, validate, test)
+    splits = split_data(dec_data.segments, tstep=dec_data.time.tstep, partitions=partitions, split=split, scheme=scheme, validate=validate, test=test, model=model, min_section=min_section, data=data)
 
-    fit = Boosting(dec_data)
+    fit = Boosting(dec_data, splits)
     fit.fit(tstart, tstop, selective_stopping, error, delta, mindelta)
     return fit.evaluate_fit(debug=debug, partition_results=partition_results)
 
 
 def package_splits(splits: Sequence[np.ndarray]) -> np.ndarray:
+    "Stack segment arrays into one ``(n_splits, n_max, 2)`` array, padded with -1"
     n = max(len(split) for split in splits)
     out = np.empty((len(splits), n, 2), np.int64)
     out.fill(-1)

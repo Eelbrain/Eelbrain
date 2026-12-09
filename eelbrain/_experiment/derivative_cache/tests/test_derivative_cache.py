@@ -767,6 +767,110 @@ def test_nested_load_reuses_cached_derivative_validation():
     assert registry.resolve('pair').load() == ('beta', 'beta')
 
 
+def test_nested_load_reuses_dependency_descriptions():
+    """A dependency is described once per load, but again once an artifact that it describes was written."""
+    root, registry = make_empty_registry()
+    source_path = Path(root) / 'source.txt'
+    source_path.write_text('alpha')
+
+    class CountingSource(Input[str]):
+        name = 'counting-source'
+        key_fields = ()
+        fingerprint_calls = 0
+
+        def path(self, ctx: Request) -> Path:
+            return source_path
+
+        def fingerprint(self, ctx: Request) -> dict[str, str]:
+            self.fingerprint_calls += 1
+            return {'value': source_path.read_text()}
+
+        def load(self, ctx: Request) -> str:
+            return source_path.read_text()
+
+    class Concatenated(Derivative[str]):
+        "Concatenates its dependencies"
+        key_fields = ()
+        cache_suffix = '.txt'
+
+        def __init__(self, name: str, *dependencies: str):
+            self.name = name
+            self._dependencies = dependencies
+            self.build_calls = 0
+
+        def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
+            return tuple(Dependency(name) for name in self._dependencies)
+
+        def build(self, ctx: Request) -> str:
+            self.build_calls += 1
+            return ''.join(ctx.load(name) for name in self._dependencies)
+
+        def load(self, ctx: Request, path: Path) -> str:
+            return path.read_text()
+
+        def save(self, ctx: Request, path: Path, value: str) -> None:
+            path.write_text(value)
+
+    class UncachedConcatenated(UncachedDerivative[str], Concatenated):
+        pass
+
+    class Scaled(Concatenated):
+        "Appears to its dependents through its artifact, as it currently is on disk"
+        dependency_fingerprint_from_artifact = True
+        factor = 1
+
+        def fingerprint(self, ctx: Request) -> dict[str, int]:
+            return {'factor': self.factor}
+
+        def build(self, ctx: Request) -> str:
+            return super().build(ctx) * self.factor
+
+        def artifact_metadata(self, ctx: Request, value: str) -> dict[str, int]:
+            return {'length': len(value)}
+
+        def dependency_fingerprint(self, ctx: Request, view: str | None = None) -> dict[str, int]:
+            return {'length': ctx.artifact_metadata.get('length')}
+
+    class Ensuring(UncachedConcatenated):
+        "Brings 'scaled' up to date while being described"
+
+        def dependency_fingerprint(self, ctx: Request, view: str | None = None) -> dict:
+            ctx.ensure('scaled')
+            return {}
+
+    source = CountingSource()
+    scaled = Scaled('scaled', 'counting-source')
+    second = Concatenated('second', 'scaled')
+    fourth = Concatenated('fourth', 'group')
+    for node in (
+            source, scaled, second, fourth,
+            Concatenated('first', 'scaled'),
+            UncachedConcatenated('pair', 'first', 'scaled', 'second'),
+            Ensuring('ensuring'),
+            UncachedConcatenated('group', 'scaled', 'ensuring'),
+            Concatenated('third', 'group'),
+            UncachedConcatenated('group-pair', 'third', 'fourth'),
+    ):
+        registry.register(node)
+    registry.resolve('pair').load()  # warm the cache
+
+    # The source is reached from three validated artifacts ('first', 'scaled' and 'second'), but fingerprinted once
+    source.fingerprint_calls = 0
+    registry.resolve('pair').load()
+    assert source.fingerprint_calls == 1
+
+    # 'first' is validated with the stale 'scaled', which the pair then rebuilds; 'second' has to see the rebuilt one
+    scaled.factor = 2
+    registry.resolve('pair').load()
+    assert second.build_calls == 2
+
+    # 'scaled' is rebuilt while 'group' is being described for 'third', after 'group' has already described the stale one; 'fourth' has to see the rebuilt one
+    registry.resolve('group-pair').load()  # warm the cache
+    scaled.factor = 3
+    registry.resolve('group-pair').load()
+    assert fourth.build_calls == 2
+
+
 def test_restricted_state_get_is_checked():
     root, registry, _ = make_source_registry()
 
@@ -1063,7 +1167,7 @@ def test_unique_cache_paths_do_not_create_disambiguation_sidecar():
 def test_dependency_tree_formats_ascii_dependencies():
     _, registry, _, _, _, _, _, _, _root = make_registry()
 
-    tree = registry.dependency_tree('comparison', state=DEFAULT_STATE).text(1000)
+    tree = registry.resolve('comparison', state=DEFAULT_STATE).dependency_tree().text(1000)
 
     assert "comparison [derivative] {subject='s1'}" in tree
     assert "current -> value [derivative] {subject='s1'}" in tree
@@ -1076,7 +1180,7 @@ def test_dependency_tree_formats_ascii_dependencies():
 def test_dependency_tree_respects_max_line_length():
     _, registry, _, _, _, _, _, _, _root = make_registry()
 
-    tree = registry.dependency_tree('comparison', state=DEFAULT_STATE).text(max_line_length=44)
+    tree = registry.resolve('comparison', state=DEFAULT_STATE).dependency_tree().text(max_line_length=44)
     lines = tree.splitlines()
 
     assert len(lines) > 4
@@ -1089,7 +1193,7 @@ def test_dependency_tree_shows_root_view():
     root, registry = make_empty_registry()
     registry.register(OptionDerivative(root))
 
-    tree = registry.dependency_tree('optioned', state=DEFAULT_STATE, view='echo')
+    tree = registry.resolve('optioned', state=DEFAULT_STATE).dependency_tree(view='echo')
 
     assert tree.root.view == 'echo'
     assert " [view: echo]" in tree.text(1000).splitlines()[0]
@@ -1130,7 +1234,7 @@ def test_dependency_tree_dedups_key_equivalent_requests():
     _, registry, _, _, _, _, _, _, _root = make_registry()
     registry.register(ModeAgnosticDerivative())
 
-    tree = registry.dependency_tree('mode-agnostic', state=DEFAULT_STATE)
+    tree = registry.resolve('mode-agnostic', state=DEFAULT_STATE).dependency_tree()
     text = tree.text(1000)
 
     # 'value' does not key on 'mode', so the mode-override edge resolves to the same artifact
@@ -1139,7 +1243,7 @@ def test_dependency_tree_dedups_key_equivalent_requests():
     assert seen_node.seen
     assert not seen_node.children
     # ... while a key-relevant state override stays distinct
-    comparison_text = registry.dependency_tree('comparison', state=DEFAULT_STATE).text(1000)
+    comparison_text = registry.resolve('comparison', state=DEFAULT_STATE).dependency_tree().text(1000)
     assert '[seen]' not in comparison_text
 
 
@@ -1190,7 +1294,7 @@ def test_dependency_tree_dedups_view_option_requests():
     registry.register(ViewedUncachedDerivative())
     registry.register(ViewAgnosticDerivative())
 
-    tree = registry.dependency_tree('view-agnostic', state=DEFAULT_STATE)
+    tree = registry.resolve('view-agnostic', state=DEFAULT_STATE).dependency_tree()
 
     # view options do not enter the identity of an uncached node either
     assert "alt-view -> viewed-uncached [uncached] [options: view] [seen]" in tree.text(1000)
@@ -1212,7 +1316,7 @@ def test_dependency_tree_graph():
     _, registry, _, _, _, _, _, _, _root = make_registry()
     registry.register(ModeAgnosticDerivative())
 
-    tree = registry.dependency_tree('mode-agnostic', state=DEFAULT_STATE)
+    tree = registry.resolve('mode-agnostic', state=DEFAULT_STATE).dependency_tree()
     source = tree.graph().source
 
     # one node per unique request: mode-agnostic + one value (deduplicated) + source
@@ -1249,8 +1353,8 @@ def test_uncached_derivative_rebuilds_every_time():
 
 
 def test_dep_entry_matches_after_caching_node():
-    "A dependency recorded while its node was uncached (no key) stays valid once the node is cached"
-    from eelbrain._experiment.derivative_cache.base import _dep_entry_matches
+    "A dependency recorded while its node was uncached (no key) stays valid once the node is cached, and vice versa"
+    from eelbrain._experiment.derivative_cache.base import _dep_entry_matches, dependency_difference
 
     stored = {'name': 'pos', 'fingerprint': {'a': 1}, 'dependencies': {}}
     current = {**stored, 'key': {'subject': 's1'}, 'manifest': 'pos/pos.json'}
@@ -1259,6 +1363,42 @@ def test_dep_entry_matches_after_caching_node():
     # a recorded key still has to match
     assert not _dep_entry_matches({**stored, 'key': {'subject': 's0'}}, current)
     assert _dep_entry_matches(current, current)
+    # the node's cache was turned off: the recorded key no longer has a counterpart
+    assert _dep_entry_matches(current, stored)
+    assert not _dep_entry_matches(current, {**stored, 'fingerprint': {'a': 2}})
+
+    # the reported difference ignores the same bookkeeping fields
+    assert dependency_difference({'pos': stored}, {'pos': current}) is None
+    assert dependency_difference({'pos': current}, {'pos': stored}) is None
+    changed = {'name': 'other', 'fingerprint': {'b': 1}, 'dependencies': {}}
+    previous = {'pos': current, 'other': changed}
+    now = {'pos': stored, 'other': {**changed, 'fingerprint': {'b': 2}}}
+    assert dependency_difference(previous, now) == (('other', 'fingerprint', 'b'), 1, 2)
+    # nested dependency entries are treated the same way
+    assert dependency_difference({'top': {**stored, 'dependencies': {'pos': current}}}, {'top': {**stored, 'dependencies': {'pos': stored}}}) is None
+
+
+def test_dependency_cache_toggle_keeps_parent_valid():
+    "Turning a dependency's cache off (or back on) does not invalidate the artifacts depending on it"
+    _, registry, _, value, summary, _, _, _, _root = make_registry()
+
+    assert registry.resolve('summary', state=DEFAULT_STATE).load() == 'summary:alpha'
+    assert 'key' in registry.resolve('summary', state=DEFAULT_STATE)._manifest().dependencies['value']
+
+    value.cache_policy = CachePolicy.NEVER
+    assert registry.resolve('summary', state=DEFAULT_STATE).is_valid()
+    assert registry.resolve('summary', state=DEFAULT_STATE).load() == 'summary:alpha'
+    assert summary.build_calls == 1
+    # an artifact built while the dependency is uncached stays valid once it is cached again
+    registry.resolve('summary', state=DEFAULT_STATE).manifest_path.unlink()
+    assert registry.resolve('summary', state=DEFAULT_STATE).load() == 'summary:alpha'
+    assert summary.build_calls == 2
+    assert 'key' not in registry.resolve('summary', state=DEFAULT_STATE)._manifest().dependencies['value']
+
+    value.cache_policy = CachePolicy.REQUIRED
+    assert registry.resolve('summary', state=DEFAULT_STATE).is_valid()
+    assert registry.resolve('summary', state=DEFAULT_STATE).load() == 'summary:alpha'
+    assert summary.build_calls == 2
 
 
 def test_registry_resolve_returns_request_for_input_and_derivative():
@@ -1606,6 +1746,41 @@ def test_quick_fingerprint_skips_full_fingerprint_when_unchanged():
     assert source.full_calls == 1
 
 
+def test_stored_dependency_without_fingerprint_is_refreshed():
+    "A stored entry whose full fingerprint was dropped (see normalize_stored_dependencies) is vouched for by its quick fingerprint"
+    import os
+
+    root, registry = make_empty_registry()
+    source = CountingQuickInput(root)
+    registry.register(source)
+    registry.register(CountingValueDerivative(root))
+    source_path = source.path(registry.resolve('counting', state={'subject': 's1'}))
+    source_path.write_text('hello')
+    handle = registry.resolve('counting-value', state={'subject': 's1'})
+    assert handle.load() == 'hello'
+
+    def drop_stored_fingerprint():
+        manifest = json.loads(handle.manifest_path.read_text())
+        del manifest['dependencies']['counting']['fingerprint']
+        handle.manifest_path.write_text(json.dumps(manifest))
+
+    # the matching quick fingerprint keeps the artifact valid, and the current full fingerprint is stored
+    drop_stored_fingerprint()
+    source.full_calls = 0
+    assert handle.is_valid()
+    assert source.full_calls == 1
+    assert json.loads(handle.manifest_path.read_text())['dependencies']['counting']['fingerprint'] == {'content': 'hello'}
+    source.full_calls = 0
+    assert handle.is_valid()
+    assert source.full_calls == 0
+
+    # with a changed quick fingerprint there is nothing left to compare the input with
+    drop_stored_fingerprint()
+    mtime = source_path.stat().st_mtime_ns + 1_000_000_000
+    os.utime(source_path, ns=(mtime, mtime))
+    assert not handle.is_valid()
+
+
 # ---------------------------------------------------------------------------
 # Input key_fields + edge key-coverage validation
 # ---------------------------------------------------------------------------
@@ -1740,6 +1915,61 @@ def test_edge_key_coverage_dynamic_fields():
     _register_child_parent(registry, root, Parent)
     # override_key_fields makes 'mode' part of the parent's coverage
     assert registry.resolve('parent', state={'subject': 's1', 'mode': 'a'}).load() == 'x'
+
+
+def test_dropped_key_field():
+    "A node that declares a key field as removed declares that its artifact never depended on it, so artifacts depending on it stay valid"
+    root, registry = make_empty_registry()
+
+    class Child(_Leaf):
+        name = 'child'
+        key_fields = ('subject', 'mode')
+
+    class Parent(_Leaf):
+        name = 'parent'
+        key_fields = ('subject', 'mode')
+
+        def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
+            return (Dependency('child'),)
+
+        def build(self, ctx: Request) -> str:
+            return ctx.load('child')
+
+    child = Child(root)
+    registry.register(child)
+    registry.register(Parent(root))
+    state = {'subject': 's1', 'mode': 'a'}
+    registry.resolve('parent', state=state).load()
+    old_child_path = registry.resolve('child', state=state).artifact_path
+    child.key_fields = ('subject',)
+    # a change in the key that is not declared invalidates
+    assert not registry.resolve('parent', state=state).is_valid()
+    assert {entry.category for entry in registry.scan_cache(revalidate=False).entries} == {GCCategory.SUPERSEDED_KEY, GCCategory.STALE_DEPENDENCY}
+    child.removed_key_fields = ('mode',)
+    # garbage collection: the child's artifact under the old key is superseded, but the parent is not stale
+    for revalidate in (True, False):
+        report = registry.scan_cache(revalidate)
+        assert [(entry.category, entry.path) for entry in report.entries] == [(GCCategory.SUPERSEDED_KEY, old_child_path)]
+    # unless the field was dropped because the child now pins it to a different value
+    child.fixed_state = {'mode': 'b'}
+    assert not registry.resolve('parent', state=state).is_valid()
+    assert GCCategory.REVALIDATION_STALE in [entry.category for entry in registry.scan_cache().entries]
+    assert GCCategory.STALE_DEPENDENCY in [entry.category for entry in registry.scan_cache(revalidate=False).entries]
+    child.fixed_state = {'mode': 'a'}
+    assert registry.resolve('parent', state=state).is_valid()
+    # a field added to the key invalidates (the validity check above stored the key without 'mode')
+    child.fixed_state = {}
+    child.key_fields = ('subject', 'mode')
+    assert not registry.resolve('parent', state=state).is_valid()
+    # garbage collection: a child that was rebuilt under the new key with a different fingerprint makes the parent stale
+    registry.resolve('parent', state=state).load()
+    child.key_fields = ('subject',)
+    child.fingerprint = lambda ctx: {'version': 2}
+    registry.resolve('child', state=state).load()
+    assert not registry.resolve('parent', state=state).is_valid()
+    for revalidate in (True, False):
+        report = registry.scan_cache(revalidate)
+        assert {entry.category for entry in report.entries} == {GCCategory.SUPERSEDED_KEY, GCCategory.REVALIDATION_STALE if revalidate else GCCategory.STALE_DEPENDENCY}
 
 
 def test_edge_key_coverage_enforces_uncached_child():
@@ -2030,6 +2260,27 @@ def test_gc_dead_node_dir():
     report.collect()
     assert not ghost_dir.exists()
     assert ctx.artifact_path.exists()
+
+
+def test_gc_uncached_node_dir():
+    "The cache directory of a node whose cache was turned off is dead, while its dependents stay valid"
+    registry, configured, downstream, root = make_gc_registry()
+    registry.resolve('downstream', state=DEFAULT_STATE).load()
+    configured_dir = registry.resolve('configured', state=DEFAULT_STATE).manifest_path.parent
+    assert configured_dir.is_relative_to(registry.cache_dir / 'configured')
+
+    configured.cache_policy = CachePolicy.NEVER
+    report = registry.scan_cache()
+    entry = _single_entry(report, GCCategory.DEAD_NODE_DIR)
+    assert entry.path == registry.cache_dir / 'configured'
+    assert entry.node == 'configured'
+    assert entry.reason == 'node is no longer cached'
+    assert len(report.entries) == 1
+    assert report.scanned_manifests == 1
+    report.collect()
+    assert not (registry.cache_dir / 'configured').exists()
+    assert registry.resolve('downstream', state=DEFAULT_STATE).is_valid()
+    assert registry.scan_cache().entries == []
 
 
 def test_gc_schema_mismatch():

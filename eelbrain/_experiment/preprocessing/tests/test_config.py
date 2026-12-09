@@ -1,4 +1,5 @@
 # Author: Christian Brodbeck <christianbrodbeck@nyu.edu>
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -10,7 +11,9 @@ import pytest
 from eelbrain import NDVar, UTS, filter_data
 from eelbrain._exceptions import ConfigurationError, DataError
 from eelbrain._experiment.preprocessing import RawFilter, RawMaxwell, RawNotchFilter, RawSource
-from eelbrain._experiment.trf import filter_predictor
+from eelbrain._experiment.preprocessing.config import _MNELogFilter
+from eelbrain._experiment.trf import UTSPredictor, filter_predictor
+from eelbrain._experiment.trf.model import parse_term
 from eelbrain.testing import requires_mne_testing_data
 
 
@@ -45,13 +48,16 @@ def test_raw_source_rename_channels():
     # rename_channels values need to be in the montage
     with pytest.raises(ConfigurationError):
         RawSource(montage='biosemi16', rename_channels={'A1': 'NoSuchChannel'})
+    # Montage names from before MNE 1.13 are rejected (stored fingerprints with them are migrated, see RawSourceInput.normalize_stored_fingerprint)
+    with pytest.raises(ConfigurationError, match="'colin27_1020'"):
+        RawSource(montage='standard_1020')
 
 
 def test_maxwell_head_pos_semantic_dict():
     "head_pos is omitted from the fingerprint when unset, so caches predating it stay valid"
     maxwell = RawMaxwell('raw', st_duration=10.)
     assert maxwell.head_pos is False
-    assert maxwell._as_dict() == {
+    assert maxwell._cache_form_() == {
         'type': 'RawMaxwell',
         'source': 'raw',
         'bad_condition': 'error',
@@ -59,20 +65,22 @@ def test_maxwell_head_pos_semantic_dict():
     }
 
     movecomp = RawMaxwell('raw', st_duration=10., head_pos=True)
-    assert movecomp._as_dict()['head_pos'] is True
-    assert movecomp != maxwell
+    assert movecomp._cache_form_()['head_pos'] is True
+    assert movecomp._cache_form_() != maxwell._cache_form_()
     # head_pos configures the pipe, it is never forwarded to MNE
     assert movecomp.kwargs == {'st_duration': 10.}
     with pytest.raises(TypeError):
         RawMaxwell('raw', head_position=True)
     # filter_chpi follows head_pos
     assert movecomp.filter_chpi is True
-    assert RawMaxwell('raw', st_duration=10., filter_chpi=True)._as_dict() == {**maxwell._as_dict(), 'filter_chpi': True}
+    assert RawMaxwell('raw', st_duration=10., filter_chpi=True)._cache_form_() == {**maxwell._cache_form_(), 'filter_chpi': True}
     # h_freq at its default is omitted, too; it configures bad channel detection, not maxwell_filter
     assert maxwell.h_freq == 40.
-    assert RawMaxwell('raw', st_duration=10., h_freq=40)._as_dict() == maxwell._as_dict()
-    assert RawMaxwell('raw', st_duration=10., h_freq=30.)._as_dict() == {**maxwell._as_dict(), 'h_freq': 30.}
-    assert RawMaxwell('raw', st_duration=10., h_freq=None)._as_dict() == {**maxwell._as_dict(), 'h_freq': None}
+    assert RawMaxwell('raw', st_duration=10., h_freq=40)._cache_form_() == maxwell._cache_form_()
+    assert RawMaxwell('raw', st_duration=10., h_freq=30.)._cache_form_() == {**maxwell._cache_form_(), 'h_freq': 30.}
+    assert RawMaxwell('raw', st_duration=10., h_freq=None)._cache_form_() == {**maxwell._cache_form_(), 'h_freq': None}
+    assert RawMaxwell('raw', st_duration=10., flat_duration=0.03)._cache_form_() == maxwell._cache_form_()
+    assert RawMaxwell('raw', st_duration=10., flat_duration=None)._cache_form_() == {**maxwell._cache_form_(), 'flat_duration': None}
     # without the low-pass filter, cHPI signals would enter the bad channel detection
     with pytest.raises(ConfigurationError, match='h_freq=None'):
         RawMaxwell('raw', st_duration=10., h_freq=None, head_pos=True)
@@ -186,28 +194,156 @@ def test_maxwell_movement_annotations():
         annotate_movement.assert_not_called()
 
 
+def test_maxwell_log_filter():
+    "MNE's messages about the bad channel detection are forwarded to the pipeline log; a detection without intervals is a warning"
+    log = MagicMock()
+    mne_log = _MNELogFilter(log, 'raw')
+
+    def filter_message(message, level=logging.INFO):
+        return mne_log.filter(logging.LogRecord('mne', level, '', 0, message, None, None))
+
+    assert not filter_message("    Scanning for bad channels in 3 intervals (5.0 s) ...")
+    log.info.assert_called_once_with("Raw %s: %s", 'raw', "Scanning for bad channels in 3 intervals (5.0 s) ...")
+    log.warning.assert_not_called()
+    assert not filter_message("    Scanning for bad channels in 0 intervals (5.0 s) ...")
+    log.warning.assert_called_once()
+    assert "no stretch without BAD_ annotations" in log.warning.call_args.args[0]
+    assert mne_log.messages == []  # not relevant for the ill-conditioned basis error
+    assert not filter_message("    Using origin -1.5, 3.2, 44.9 mm in the head frame")
+    assert mne_log.messages == ["Using origin -1.5, 3.2, 44.9 mm in the head frame"]
+    # per-chunk progress is dropped, warnings pass through
+    assert not filter_message("        Processing 4 data chunks")
+    assert filter_message("All-flat segment detected", logging.WARNING)
+    assert log.info.call_count == 2
+    # excluded channels are tracked per interval; an unexpected format is kept as is
+    assert not filter_message("        Interval   2:    5.000 -    9.999")
+    assert not filter_message("            Bad:       MEG 046 12.3", logging.DEBUG)
+    assert not filter_message("            Bad:       MEG0113", logging.DEBUG)
+    assert mne_log.interval == "Interval 2: 5.000 - 9.999"
+    assert mne_log.excluded == ["MEG 046 (z=12.3)", "MEG0113"]
+    assert not filter_message("        Interval   3:   10.000 -   14.999")
+    assert mne_log.excluded == []
+
+
+@requires_mne_testing_data
+def test_maxwell_flat_segments():
+    "Segments in which MEG channels are flat are annotated as BAD_flat and skipped by bad channel detection and Maxwell filtering"
+    sss_dir = mne.datasets.testing.data_path(download=False) / 'SSS'
+    raw = mne.io.read_raw_fif(sss_dir / 'test_move_anon_raw.fif', allow_maxshield='yes', verbose=False).crop(0, 2).load_data()
+    path = SimpleNamespace(fpath='test_move_anon_raw.fif', find_empty_room=lambda: SimpleNamespace(fpath='test_move_anon_raw.fif'))
+    sfreq = raw.info['sfreq']
+    # one channel saturates for 100 ms, another is dead
+    clipped, dead = mne.pick_types(raw.info, meg=True)[[0, 1]]
+    raw._data[clipped, int(0.5 * sfreq):int(0.6 * sfreq)] = raw._data[clipped, int(0.5 * sfreq)]
+    raw._data[dead] = 0.
+    heavy = {'find_bad_channels_maxwell': MagicMock(return_value=([], [])), 'maxwell_filter': MagicMock(side_effect=lambda raw, **kwargs: raw)}
+    with patch.multiple(mne.preprocessing, **heavy):
+        raw_sss = RawMaxwell('raw')._make(raw.copy(), path=path)
+        detector_raw = heavy['find_bad_channels_maxwell'].call_args.args[0]
+        assert detector_raw.info['bads'] == [raw.ch_names[dead]]
+        flat = detector_raw.annotations[detector_raw.annotations.description == 'BAD_flat']
+        assert len(flat) == 1
+        assert flat.onset[0] - raw.first_time == pytest.approx(0.5, abs=2 / sfreq)
+        assert flat.duration[0] == pytest.approx(0.1, abs=2 / sfreq)
+        assert heavy['find_bad_channels_maxwell'].call_args.kwargs['skip_by_annotation'] == ('edge', 'bad_acq_skip', 'bad_flat')
+        assert heavy['maxwell_filter'].call_args.kwargs['skip_by_annotation'] == ('edge', 'bad_acq_skip', 'bad_flat')
+        # the annotations are stored with the filtered data
+        assert 'BAD_flat' in raw_sss.annotations.description
+
+        # a user-specified skip_by_annotation is extended
+        RawMaxwell('raw', skip_by_annotation='bad_mov')._make(raw.copy(), path=path)
+        assert heavy['maxwell_filter'].call_args.kwargs['skip_by_annotation'] == ('bad_mov', 'bad_flat')
+
+        # flat_duration=None disables the annotation and leaves the dead channel to find_bad_channels_maxwell (mocked here)
+        raw_sss = RawMaxwell('raw', flat_duration=None)._make(raw.copy(), path=path)
+        detector_raw = heavy['find_bad_channels_maxwell'].call_args.args[0]
+        assert detector_raw.info['bads'] == []
+        assert 'BAD_flat' not in raw_sss.annotations.description
+        assert 'skip_by_annotation' not in heavy['find_bad_channels_maxwell'].call_args.kwargs
+        assert 'skip_by_annotation' not in heavy['maxwell_filter'].call_args.kwargs
+
+        # a stretch shorter than flat_duration is not annotated
+        raw_sss = RawMaxwell('raw', flat_duration=0.2)._make(raw.copy(), path=path)
+        assert 'BAD_flat' not in raw_sss.annotations.description
+
+
+@requires_mne_testing_data
+def test_maxwell_ill_conditioned_context():
+    "The error for an ill-conditioned SSS basis reports where it occurred"
+    sss_dir = mne.datasets.testing.data_path(download=False) / 'SSS'
+    raw = mne.io.read_raw_fif(sss_dir / 'test_move_anon_raw.fif', allow_maxshield='yes', verbose=False).crop(0, 2).load_data()
+    path = SimpleNamespace(fpath='test_move_anon_raw.fif', find_empty_room=lambda: SimpleNamespace(fpath='test_move_anon_raw.fif'))
+    error = RuntimeError("Matrix is badly conditioned: 5494 >= 1000")
+    mne_logger = logging.getLogger('mne')
+
+    def detector_log(*messages):
+        # MNE's messages during bad channel detection; the channels excluded per iteration are logged at DEBUG level
+        def detector(raw, **kwargs):
+            mne_logger.info("    Bad MEG channels being reconstructed: ['MEG0111']")
+            for message in messages:
+                mne_logger.log(logging.DEBUG if message.startswith('Bad:') else logging.INFO, '            ' + message)
+            raise error
+        return detector
+
+    heavy = {'find_bad_channels_maxwell': MagicMock(return_value=([], [])), 'maxwell_filter': MagicMock(side_effect=error)}
+    with patch.multiple(mne.preprocessing, **heavy), mne.utils.use_log_level('debug'):
+        # the filter proper
+        with pytest.raises(DataError, match="in the Maxwell filter, after bad channel detection.*digitization") as exc_info:
+            RawMaxwell('raw', flat_duration=None)._make(raw.copy(), path=path)
+        assert 'Bad MEG channels' not in str(exc_info.value)
+
+        # before any interval was processed
+        heavy['find_bad_channels_maxwell'].side_effect = detector_log()
+        with pytest.raises(DataError, match=r"during bad channel detection, while preparing the SSS basis .* before any interval was processed\. This usually indicates"):
+            RawMaxwell('raw', flat_duration=None)._make(raw.copy(), path=path)
+
+        # the first interval, with the initial sensor geometry
+        heavy['find_bad_channels_maxwell'].side_effect = detector_log("Interval   1:    0.000 -    4.999")
+        with pytest.raises(DataError, match=r"\(Matrix is badly conditioned: 5494 >= 1000; Bad MEG channels being reconstructed: \['MEG0111'\]\)\. The error occurred during bad channel detection in Interval 1: 0.000 - 4.999, with the initial sensor geometry\. This usually indicates an inaccurate head digitization"):
+            RawMaxwell('raw', flat_duration=None)._make(raw.copy(), path=path)
+
+        # a later interval, after excluding channels from it
+        heavy['find_bad_channels_maxwell'].side_effect = detector_log("Interval   1:    0.000 -    4.999", "Flat ( 1): MEG0112", "Bad:       MEG0113 12.3", "Interval   2:    5.000 -    9.999", "Bad:       MEG0122 9.0", "Bad:       MEG0123 7.1")
+        with pytest.raises(DataError, match=r"in Interval 2: 5.000 - 9.999, after excluding 2 noisy channels from this interval \(MEG0122 \(z=9.0\), MEG0123 \(z=7.1\)\); Flat \(1\): MEG0112\. Excluding many channels .* clipping.*Set flat_duration to annotate.* Otherwise, this usually indicates an inaccurate head digitization"):
+            RawMaxwell('raw', flat_duration=None)._make(raw.copy(), path=path)
+        with pytest.raises(DataError, match=r"Excluding many channels .* clipping.*flat are annotated and skipped automatically"):
+            RawMaxwell('raw')._make(raw.copy(), path=path)
+
+        # a misplaced sensor is reported even after channels were excluded from the interval
+        raw_misplaced = raw.copy()
+        raw_misplaced.info['chs'][mne.pick_types(raw.info, meg=True)[0]]['loc'][:3] = 0.
+        with pytest.raises(DataError, match=r"after excluding 2 noisy channels .* 1 MEG sensor located inside the head sphere .*: MEG0113\. Mark") as exc_info:
+            RawMaxwell('raw', flat_duration=None)._make(raw_misplaced, path=path)
+        assert 'Excluding many channels' not in str(exc_info.value)
+
+
 def test_raw_filter_predictor_nyquist():
     "A low-pass at or above the predictor's Nyquist frequency is skipped; the high-pass is kept"
-    x = NDVar(np.random.default_rng(0).normal(size=500), UTS(0, 0.02, 500), {'sampling': 'continuous'}, 'x')  # 50 Hz
+    x = NDVar(np.random.default_rng(0).normal(size=500), UTS(0, 0.02, 500), name='x')  # 50 Hz
+    term = parse_term('x')
+    edge = UTSPredictor(filter_pad='edge')
     raw = {'raw': RawSource(), '1-40': RawFilter('raw', 1, 40), '25': RawFilter('raw', None, 25), '20': RawFilter('raw', None, 20)}
     # high-pass only (the 40 Hz low-pass is above the 25 Hz Nyquist frequency)
-    assert_array_equal(filter_predictor(x, raw, '1-40', True).x, filter_data(x, 1, None, pad='edge').x)
+    assert_array_equal(filter_predictor(x, edge, term, raw, '1-40', True).x, filter_data(x, 1, None, pad='edge').x)
     # a low-pass at Nyquist is skipped too, leaving nothing to apply
-    assert filter_predictor(x, raw, '25', True) is x
+    assert filter_predictor(x, edge, term, raw, '25', True) is x
     # a low-pass below Nyquist is applied
-    assert_array_equal(filter_predictor(x, raw, '20', True).x, filter_data(x, None, 20, pad='edge').x)
+    assert_array_equal(filter_predictor(x, UTSPredictor(), term, raw, '20', True).x, filter_data(x, None, 20, pad='constant').x)
     # filter_x=False still skips everything
-    assert filter_predictor(x, raw, '1-40', False) is x
+    assert filter_predictor(x, edge, term, raw, '1-40', False) is x
+    # filter_x='continuous' follows the predictor definition
+    assert_array_equal(filter_predictor(x, edge, term, raw, '20', 'continuous').x, filter_data(x, None, 20, pad='edge').x)
+    assert filter_predictor(x, UTSPredictor(sampling='discrete'), term, raw, '20', 'continuous') is x
     # a high-pass above Nyquist would remove everything
     raw['30-40'] = RawFilter('raw', 30, 40)
     with pytest.raises(ValueError):
-        filter_predictor(x, raw, '30-40', True)
+        filter_predictor(x, edge, term, raw, '30-40', True)
 
 
 def test_raw_notch_filter():
     "RawNotchFilter removes line noise from the raw data, but is not applied to predictors"
     pipe = RawNotchFilter('raw', (60, 120), method='iir')
-    assert pipe._as_dict() == {
+    assert pipe._cache_form_() == {
         'type': 'RawNotchFilter',
         'source': 'raw',
         'freqs': (60, 120),
@@ -234,7 +370,9 @@ def test_raw_notch_filter():
 
     # predictors are only filtered by RawFilter pipes
     x = NDVar(np.random.default_rng(0).normal(size=500), UTS(0, 0.01, 500), {'sampling': 'continuous'}, 'x')
+    term = parse_term('x')
+    edge = UTSPredictor(filter_pad='edge')
     pipes = {'raw': RawSource(), 'notch': RawNotchFilter('raw', 60)}
-    assert filter_predictor(x, pipes, 'notch', True) is x
+    assert filter_predictor(x, edge, term, pipes, 'notch', True) is x
     pipes['1-40'] = RawFilter('notch', 1, 40)
-    assert_array_equal(filter_predictor(x, pipes, '1-40', True).x, filter_data(x, 1, 40, pad='edge').x)
+    assert_array_equal(filter_predictor(x, edge, term, pipes, '1-40', True).x, filter_data(x, 1, 40, pad='edge').x)

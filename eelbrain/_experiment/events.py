@@ -113,9 +113,9 @@ class EventsInput(Input[Dataset]):
 
     The file is expected to follow the BIDS specification with at least the
     columns ``onset`` (seconds), ``sample`` (integer sample index), and
-    ``value`` (integer trigger code).  Additional columns are passed through
-    to the returned :class:`~eelbrain.Dataset` so that they are available in
-    :meth:`~Pipeline.label_events`.  Columns default to :class:`~eelbrain.Var`
+    ``value`` (trigger code, integer or string).  Additional columns are passed
+    through to the returned :class:`~eelbrain.Dataset` so that they are available
+    in :meth:`~Pipeline.label_events`.  Columns default to :class:`~eelbrain.Var`
     when their values are numeric; columns listed in
     :attr:`Pipeline.event_factors` are read as :class:`~eelbrain.Factor`
     regardless, with the values in the file as literal labels (e.g. ``'3'``, ``'n/a'``).
@@ -151,7 +151,10 @@ class EventsInput(Input[Dataset]):
         path = self.path(ctx)
         if not path.exists():
             return None
-        df = pd.read_csv(path, sep='\t', converters=dict.fromkeys(self.event_factors, str))
+        # BIDS designates missing values as 'n/a'; event_factors keep 'n/a' as a literal label
+        # (pandas >= 3.1 applies NA detection to converter output, so restore the label after reading)
+        df = pd.read_csv(path, sep='\t', dtype=dict.fromkeys(self.event_factors, str), keep_default_na=False, na_values=['n/a'])
+        df = df.fillna(dict.fromkeys(self.event_factors, 'n/a'))
         entities = {k: ctx.state[k] for k in BIDS_ENTITY_KEYS}
         return Dataset.from_dataframe(df, info=entities)
 
@@ -192,8 +195,7 @@ class EventsDerivative(Derivative[Dataset]):
         self.owner_name = owner_name
 
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
-        raw_name = ctx.state['raw']
-        return (Dependency(raw_node_name(raw_name), state={'raw': raw_name}, options={'preload': False, 'noise': False}),)
+        return (Dependency(raw_node_name(ctx.state['raw']), options={'preload': False, 'noise': False}),)
 
     def _get_trigger_shift(self, subject: str, session: str):
         if isinstance(self.trigger_shift, dict):
@@ -244,7 +246,7 @@ class EventsDerivative(Derivative[Dataset]):
         if n_args == 1:
             ds = self.fix_events_impl(ds)
         else:
-            raise ValueError(f"{self.owner_name}.label_events {self.label_events_impl!r}: number of arguments: {n_args}; should take one argument, {self.owner_name}.label_events(self, ds) or label_events(ds) ")
+            raise ValueError(f"{self.owner_name}.label_events {self.label_events_impl!r}: number of arguments: {n_args}; should take one argument, {self.owner_name}.label_events(self, data) or label_events(data) ")
         return _check_ds(ds, f'{self.owner_name}.fix_events()', info)
 
     def load(self, ctx: Request, path: Path) -> Dataset:
@@ -337,7 +339,7 @@ class LabeledEventsDerivative(Derivative[Dataset]):
         if n_args == 1:
             ds = self.label_events_impl(ds)
         else:
-            raise ValueError(f"{self.owner_name}.label_events {self.label_events_impl!r}: number of arguments: {n_args}; should take one argument, {self.owner_name}.label_events(self, ds) or label_events(ds) ")
+            raise ValueError(f"{self.owner_name}.label_events {self.label_events_impl!r}: number of arguments: {n_args}; should take one argument, {self.owner_name}.label_events(self, data) or label_events(data) ")
         return _check_ds(ds, f'{self.owner_name}.label_events()', info)
 
     def load(self, ctx: Request, path: Path) -> Dataset:

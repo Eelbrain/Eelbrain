@@ -32,7 +32,8 @@ from ..derivative_cache import CachePolicy, Dependency, Derivative, ExternalArti
 from ..pathing import (
     MRI_SDIR, bem_dir, bem_file_path, mri_dir, src_file_path, trans_file_path,
 )
-from ..preprocessing import Reference, canonical_recording, raw_node_name
+from ..covariance import Covariance, EpochCovariance
+from ..preprocessing import RawPipeGraph, Reference, canonical_recording, raw_node_name
 from ..data import DataSpec
 from ..variable_def import Variables
 from ..._text import enumeration, plural
@@ -98,12 +99,17 @@ def _identity_source_morph(
 
 class TransInput(Input):
     name = 'trans-input'
-    key_fields = ('subject', 'session')
+    key_fields = ('subject', 'session', 'mrisubject')
 
     def path(self, ctx: Request) -> Path:
         return ctx.root / trans_file_path(ctx.state, datatype=ctx.datatype)
 
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
+        if not self.exists(ctx):
+            return {'trans': None}
+        return dict(self.load(ctx))
+
+    def dependency_fingerprint_quick(self, ctx: Request, view: str | None = None) -> dict[str, Any] | None:
         return file_fingerprint(ctx.root, self.path(ctx))
 
     def load(self, ctx: Request) -> mne.transforms.Transform:
@@ -331,6 +337,12 @@ class FwdDerivative(Derivative[mne.Forward]):
             deps.append(Dependency('bem-input'))
         return tuple(deps)
 
+    def normalize_stored_dependencies(self, dependencies: dict[str, Any]) -> None:
+        # during 0.43 development, the trans-file's fingerprint was the file fingerprint, which now is the quick fingerprint; the content is fingerprinted at the next validity check
+        trans = dependencies.get('trans-input')
+        if isinstance(trans, dict) and 'mtime' in (trans.get('fingerprint') or ()):
+            trans['quick_fingerprint'] = trans.pop('fingerprint')
+
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
         out = {'source_reference_add': self._references['average'].add}
         if ctx.state['mrisubject'] == 'fsaverage':
@@ -383,15 +395,30 @@ class FwdDerivative(Derivative[mne.Forward]):
 
 class InvDerivative(Derivative[mne.minimum_norm.InverseOperator]):
     name = 'inv'
-    key_fields = ('subject', 'session', 'acquisition', 'raw', 'epoch', 'epoch_rejection', 'cov', 'mrisubject', 'src', 'inv')
     cache_suffix = '-inv.fif'
+    removed_key_fields = ('epoch', 'epoch_rejection')  # <= 0.43.0b6
 
-    def __init__(self, raw, references: dict[str, Reference | None], recordings: frozenset[tuple[str, str, str, str, str]], cache: bool = True):
+    def __init__(
+            self,
+            covs: dict[str, Covariance],
+            raw: RawPipeGraph,
+            references: dict[str, Reference | None],
+            recordings: frozenset[tuple[str, str, str, str, str]],
+            cache: bool = True,
+    ):
+        self._covs = covs
         self.raw = raw
         self._references = references
         self._recordings = recordings
         if not cache:
             self.cache_policy = CachePolicy.NEVER
+
+    def override_key_fields(self, ctx: Request) -> tuple[str, ...]:
+        # Epochs only enter through the covariance, which pins its own epoch and depends on ``epoch_rejection`` only when it is epoch-based (see CovDerivative)
+        fields = ['subject', 'session', 'acquisition', 'raw', 'cov', 'mrisubject', 'src', 'inv']
+        if isinstance(self._covs[ctx.state['cov']], EpochCovariance):
+            fields.append('epoch_rejection')
+        return tuple(fields)
 
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
         # Only the raw sensor info is used (see build), so pin a canonical
@@ -456,18 +483,15 @@ def _subject_state(
         state: dict[str, Any],
         subject: str,
         mri_subjects: dict[str, dict[str, str]],
-        common_brain: str = 'fsaverage',
 ) -> dict[str, Any]:
     """The state fields to override to switch to ``subject`` (a dependency delta).
 
     Only the changed fields are returned; the parent state propagates to the
-    dependency automatically.
+    dependency automatically. ``mri_subjects`` holds FreeSurfer directory names
+    (see :attr:`Pipeline._mri_subjects`), so the subject's MRI follows from
+    ``mri`` alone and the group node has to key on ``mri``.
     """
-    mri = state['mri']
-    mrisubject = mri_subjects[mri][subject]
-    if mrisubject != common_brain and not mrisubject.startswith('sub-'):
-        mrisubject = 'sub-' + mrisubject
-    return {'subject': subject, 'mrisubject': mrisubject}
+    return {'subject': subject, 'mrisubject': mri_subjects[state['mri']][subject]}
 
 
 @dataclass
@@ -878,7 +902,8 @@ class EvokedStcGroupDatasetDerivative(UncachedDerivative[Dataset | ROIData]):
         self.groups = groups
 
     def override_key_fields(self, ctx: Request) -> tuple[str, ...] | None:
-        fields = ('group', 'mri', 'session', 'acquisition', 'epoch', 'epoch_rejection', 'equalize_evoked_count', 'inv', 'cov', 'raw', 'src', 'parc', 'mrisubject', 'adjacency')
+        # each subject's MRI follows from ('mri', 'subject') and is pinned per dependency (see _subject_state)
+        fields = ('group', 'mri', 'session', 'acquisition', 'epoch', 'epoch_rejection', 'equalize_evoked_count', 'inv', 'cov', 'raw', 'src', 'parc', 'adjacency')
         if ctx.options['morph']:
             fields += ('common_brain',)
         return fields

@@ -1,30 +1,35 @@
-"""Pipeline supervisor GUI launched by ``eelbrain-gui``."""
+"""Pipeline supervisor GUI launched by ``eelbrain``."""
 from __future__ import annotations
 
+import json
 import logging
+import queue
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import mne
 import wx
 
 from .. import load
-from .._data_obj import Dataset
+from .._data_obj import Dataset, Sensor
 from .._exceptions import ConfigurationError, DataError
-from .._experiment.derivative_cache import ALLOW_PROTECTED_OVERWRITE, JobSpec, ProtectedArtifactError
+from .._experiment.derivative_cache import ALLOW_PROTECTED_OVERWRITE, CachePolicy, JobSpec, ProtectedArtifactError
 from .._experiment.epoch_rejection import ChannelModelRejection, ManualRejection
 from .._experiment.epochs import PrimaryEpoch
 from .._experiment.exceptions import FileMissingError, ICAChannelsChangedError, ICAMissingError
 from .._experiment.pathing import MRI_SDIR
-from .._experiment.preprocessing import REINDEX_ICA, RawICA, RawSource, ica_input_name, raw_bad_channels_input_name, raw_input_name
+from .._experiment.preprocessing import REINDEX_ICA, RawICA, RawSource, ica_input_name, raw_bad_channels_input_name, raw_input_name, raw_node_name
 from .._mne import ensure_mri, read_mri_scaling_cfg
 from .._utils.mne_utils import is_fake_mri
 from .bad_channel_summary import BadChannelSummaryFrame, CandidateList, FlatList, GapList, RecordingResult, bad_channel_evidence
@@ -36,23 +41,134 @@ if TYPE_CHECKING:
     from .._experiment.pipeline import Pipeline
 
 
-def _launch_coreg_subprocess(
-        mrisubject: str,
-        subjects_dir: str,
-        inst: str,
-        trans: str | None = None,
-        on_close: Callable | None = None,
-) -> None:
-    """Launch mne.gui.coregistration in a subprocess to avoid Qt/wx event loop conflict."""
-    kwargs = f'subject={mrisubject!r}, {subjects_dir=}, {inst=}, block=True'
-    if trans is not None:
-        kwargs += f', {trans=}'
-    proc = subprocess.Popen([
-        sys.executable, '-c',
-        f'import mne; mne.gui.coregistration({kwargs})',
-    ])
-    if on_close is not None:
-        threading.Thread(target=lambda: (proc.wait(), on_close()), daemon=True).start()
+class _SubprocessWindow:
+    """A GUI running in a subprocess (to avoid a Qt/wx event loop conflict), with what has to be done once it closes.
+
+    Parameters
+    ----------
+    kind
+        What the GUI is, to name it to the user.
+    script
+        Python code that shows the GUI and returns once the user closed it.
+    args
+        Command line arguments for the script.
+    on_close
+        Called in a thread of its own once the GUI closed, with whether it exited
+        cleanly and what it wrote to stdout and stderr (``None`` unless ``capture``).
+    capture
+        Capture what the GUI writes to stdout and stderr, rather than leaving it to the terminal.
+    tmp_dir
+        Directory with a temporary file the GUI reads; removed once the GUI closed.
+    """
+
+    def __init__(
+            self,
+            kind: str,
+            script: str,
+            args: Sequence[str],
+            on_close: Callable[[bool, str | None, str | None], None],
+            capture: bool = False,
+            tmp_dir: Path | None = None,
+    ) -> None:
+        self.kind = kind
+        self._tmp_dir = tmp_dir
+        pipe = subprocess.PIPE if capture else None
+        self._proc = subprocess.Popen([sys.executable, '-c', script, *args], stdout=pipe, stderr=pipe, text=True)
+        threading.Thread(target=self._wait, args=(on_close,), daemon=True).start()
+
+    def _wait(self, on_close: Callable[[bool, str | None, str | None], None]) -> None:
+        stdout, stderr = self._proc.communicate()
+        self._remove_tmp_dir()
+        on_close(self._proc.returncode == 0, stdout, stderr)
+
+    def _remove_tmp_dir(self) -> None:
+        if self._tmp_dir is not None:
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+    def is_open(self) -> bool:
+        return self._proc.poll() is None
+
+    def close(self) -> None:
+        """Close the GUI, discarding what the user did there, and remove its temporary file."""
+        self._proc.terminate()
+        if self._tmp_dir is not None:  # the waiting thread may not get to it before the app exits
+            try:
+                self._proc.wait(5)  # until the GUI has closed its file (immediate for one that closed before)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait()
+            self._remove_tmp_dir()
+
+
+# Marks the line of output on which the raw browser subprocess reports its result (MNE logs to stdout as well)
+_BROWSE_RAW_RESULT = 'eelbrain-bad-channels: '
+# Runs in a :class:`_SubprocessWindow`: the MNE raw browser (what ``mne browse_raw`` does), seeded with the pipeline's bad channels, reporting the edited ones as JSON on a line starting with _BROWSE_RAW_RESULT.
+# Bad channels that the displayed raw does not contain (dropped by a raw pipe) are kept as they are.
+_BROWSE_RAW_SCRIPT = f'''
+import json, sys
+import mne
+path, bads = sys.argv[1], json.loads(sys.argv[2])
+kwargs = {{'allow_maxshield': True}} if path.endswith('.fif') else {{}}  # as the pipeline reads it (RawSourceInput._read_raw), without the time it takes to import eelbrain
+raw = mne.io.read_raw(path, **kwargs)
+raw.info['bads'] = [ch for ch in bads if ch in raw.ch_names]
+raw.plot(block=True)
+print({_BROWSE_RAW_RESULT!r} + json.dumps(raw.info['bads'] + [ch for ch in bads if ch not in raw.ch_names]))
+'''
+
+
+class _PipelineThread:
+    """Thread that owns the pipeline: every use of the pipeline runs here, one call at a time, in the order submitted.
+
+    The pipeline is a single stateful object (see :meth:`Pipeline.set`), so its users
+    must not interleave, and the main thread can not wait for it: a call that stops
+    to ask the user something waits for the main thread in turn (see
+    :func:`_call_on_main_thread`). The thread is a daemon and outlives the window, so
+    that a computation that finishes after the window closed can still save its result.
+    """
+
+    def __init__(self) -> None:
+        self._calls: queue.SimpleQueue[tuple[Callable[[], Any], Future]] = queue.SimpleQueue()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        while True:
+            func, future = self._calls.get()
+            try:
+                future.set_result(func())
+            except BaseException as error:
+                future.set_exception(error)
+
+    def submit(self, func: Callable[[], Any]) -> Future:
+        """Queue ``func()`` for the pipeline thread.
+
+        Parameters
+        ----------
+        func
+            Called in the pipeline thread.
+
+        Returns
+        -------
+        future
+            Holds what ``func`` returned or raised. Another worker thread can wait
+            for it with ``result()``; the main thread must not (see :meth:`PipelineFrame._use_pipeline`).
+        """
+        future = Future()
+        self._calls.put((func, future))
+        return future
+
+
+def _call_on_main_thread(func: Callable[[], Any]) -> Any:
+    """Call ``func()`` on the main thread from another thread, and wait for what it returns or raises."""
+    future = Future()
+
+    def call() -> None:
+        try:
+            future.set_result(func())
+        except BaseException as error:
+            future.set_exception(error)
+
+    wx.CallAfter(call)
+    return future.result()
 
 
 class _AbortRequested(Exception):
@@ -103,7 +219,7 @@ def _timed_rows(
     :meth:`PipelineFrame._iter_rows` builds its table by looping over
     :meth:`PipelineFrame._iter_combos`, so the interval between two yields is the work
     that goes into one table row, whichever task's branch produced it. Visible on the
-    terminal with ``eelbrain-gui --debug``.
+    terminal with ``eelbrain --debug``.
 
     Parameters
     ----------
@@ -169,20 +285,40 @@ class BadChannelsDialog(wx.Dialog):
 COMMON_BRAIN_ROW = '(common brain)'
 # Status of the common brain row without a reconstruction. Distinct from
 # MRITask.missing_status because the row is not a subject: it is neither counted
-# nor coloured like one, and _on_mri_activated offers to download fsaverage for it
+# nor coloured like one, and _mri_actions offers to download fsaverage for it
 # (a subject row with scaling parameters but no surfaces is offered scaling instead).
 COMMON_BRAIN_MISSING = 'missing'
 # Statuses written by the compute queue while a row is in flight: the artifact
 # is not there yet, so they count as missing in the status bar
 TRANSIENT_STATUS = ('queued', '⟳')
 # Status of a row whose artifact has not been looked at yet: the first pass of a
-# refresh lays out the table, the second fills these in (see PipelineFrame._refresh_thread)
+# refresh lays out the table, the second fills these in (see PipelineFrame._refresh)
 LOADING = '…'
 # Status of a row whose artifact could not be inspected or computed; always shown red
 ERROR = 'error'
 # Stands in for a detail column that has no value because the artifact is missing
 PLACEHOLDER = '—'
 GREY = wx.Colour(150, 150, 150)
+
+
+@dataclass(frozen=True)
+class RowAction:
+    """Something the user can do with a table row.
+
+    The actions of a row make up its context menu; the first one is the default,
+    performed on double-click and announced in the status bar when the row is
+    selected (see :meth:`PipelineFrame._row_actions`).
+
+    Attributes
+    ----------
+    label
+        Menu entry; ends in ``…`` when the action opens a window or dialog.
+    run
+        Performs the action; ``None`` for an action that is not available, in
+        which case the label says why (shown disabled).
+    """
+    label: str
+    run: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -213,7 +349,7 @@ class Task:
     One instance per entry in the task dropdown, holding everything that varies
     between tasks: which toolbar controls apply, the column layout, the status
     vocabulary, the row colouring and the status-bar summary. Building the rows
-    and acting on a double-click stay in :class:`PipelineFrame`, which
+    and the actions offered for a row stay in :class:`PipelineFrame`, which
     dispatches on :attr:`name`.
 
     Attributes
@@ -249,6 +385,9 @@ class Task:
         Whether the Raw dropdown applies.
     shows_epoch
         Whether the Epoch and Rejection dropdowns apply.
+    shows_mri
+        Whether the MRI dropdown (the subject→MRI mapping, i.e. the ``mri``
+        state) applies.
     compute_label
         Label for the compute button; ``None`` for tasks that only inspect.
     compute_tooltip
@@ -267,6 +406,7 @@ class Task:
     missing_note: str | None = None
     shows_raw: bool = False
     shows_epoch: bool = False
+    shows_mri: bool = False
     compute_label: str | None = None
     compute_tooltip: str | None = None
 
@@ -344,7 +484,7 @@ class Task:
         """Row for a key combination with no artifact to show: status plus placeholders.
 
         Also the row of the first refresh pass, whose status is not known yet
-        (``status=LOADING``; see :meth:`PipelineFrame._refresh_thread`).
+        (``status=LOADING``; see :meth:`PipelineFrame._refresh`).
 
         Parameters
         ----------
@@ -451,14 +591,16 @@ class ICATask(Task):
             pipeline: Pipeline,
             raw_name: str | None,
     ) -> tuple[str, ...]:
-        # ICA is cached per (subject, session[, run]); show one row per
-        # combination of the key fields that vary in this experiment.
-        fields = ['subject']
-        if len(pipeline._sessions) > 1:
-            fields.append('session')
-        if raw_name and not pipeline._raw[raw_name]._concatenate_runs and len(pipeline._runs) > 1:
-            fields.append('run')
-        return tuple(fields)
+        # show one row per combination of the ICA's key fields that vary in this experiment
+        varying = {'subject'}
+        for field, values in (('session', pipeline._sessions), ('task', pipeline._tasks), ('run', pipeline._runs)):
+            if len(values) > 1:
+                varying.add(field)
+        if raw_name is None:
+            key_fields = ('subject', 'session')
+        else:
+            key_fields = pipeline._raw[raw_name].ica_key_fields()
+        return tuple(field for field in key_fields if field in varying)
 
     def row_colour(
             self,
@@ -507,9 +649,13 @@ class MRITask(Task):
     label = "MRI"
     status_width = 130
     missing_status = 'no MRI'
+    # scaling parameters (``MRI scaling parameters.cfg``) without surfaces: the MRI
+    # can be created on demand (see ensure_mri), so it is still counted as missing
+    cfg_status = 'cfg'
     done_status = 'ok'
     summary = "MRI available"
     missing_note = ''
+    shows_mri = True
 
     def extra_columns(self, key_fields: tuple[str, ...]) -> tuple[tuple[str, int], ...]:
         # display-only, so it is not a key field: a row is still named by subject
@@ -521,12 +667,15 @@ class MRITask(Task):
     def counts_done(self, status: str) -> bool:
         return status in (self.done_status, 'template')
 
+    def counts_missing(self, status: str) -> bool:
+        return status in (self.missing_status, self.cfg_status)
+
     def row_colour(
             self,
             row: tuple[str, ...],
             layout: Layout,
     ) -> wx.Colour | None:
-        if row[layout.status_col] == self.missing_status:
+        if row[layout.status_col] in (self.missing_status, self.cfg_status):
             return wx.RED
         elif row[0] == COMMON_BRAIN_ROW:
             return GREY
@@ -542,6 +691,7 @@ class CoregTask(Task):
     unit = 'sessions'
     summary = "coregistration done"
     missing_note = ''
+    shows_mri = True
 
     def key_fields(
             self,
@@ -578,28 +728,25 @@ class PipelineFrame(EelbrainFrame):
         super().__init__(parent=None, title=f"Pipeline: {pipeline.root}")
         self._pipeline = pipeline
         self._refresh_token = None  # replaced each refresh; threads compare identity
-        # Serializes the two background threads' use of the pipeline: the refresh walk,
-        # and the worker's data loading and saving. Deliberately not held across job(),
-        # which is the long part and needs no pipeline access, so a refresh never waits
-        # for a fit -- only for a load or a save. A refresh that stops to ask about a
-        # stale ICA does hold it until the user answers, which stalls the worker between
-        # jobs. Never taken on the main thread: that would freeze the window while the
-        # worker loads, and since the worker waits on the main thread for its own
-        # stale-ICA dialog, a main-thread waiter could deadlock. Main-thread pipeline
-        # use (opening a sub-GUI, writing bad channels) is therefore still unguarded.
-        self._pipeline_lock = threading.Lock()
+        # Every use of the pipeline runs here: the refresh walk, the worker's data loading
+        # and saving (but not its job(), the long part, which needs no pipeline access),
+        # and what the main thread needs from it (see :meth:`_use_pipeline`)
+        self._pipeline_thread = _PipelineThread()
         self._compute_token = None  # replaced each compute run; threads compare identity
         # Whether a worker thread is alive. Distinct from _compute_token, which Stop
         # clears at once for the UI while the worker keeps going until its current job
         # returns: during that window no second worker may start.
         self._worker_active = False
         # One job queue for every computable task: jobs are computed sequentially by a
-        # single worker thread, so that only one thread at a time uses the pipeline.
+        # single worker thread.
         # Entries carry their own scope, because the user can switch tasks and queue more
         # rows while a batch is running.
         self._job_queue = []  # [(scope, combo, spec), ...] waiting to be computed
         self._job_in_progress = None  # (scope, combo) the worker popped and is computing
         self._job_queue_lock = threading.Lock()
+        # GUIs opened in subprocesses (coregistration, raw browser), closed with this window
+        self._subprocess_windows: list[_SubprocessWindow] = []
+        self._closed = False
         self._n_done = self._n_total = 0  # progress of the current run
         self._n_loading = 0  # rows of the displayed table whose status is still to be filled in
         # Job specs for the rows currently displayed, keyed by (scope, combo). Minted
@@ -665,6 +812,13 @@ class PipelineFrame(EelbrainFrame):
         self._raw_label = wx.StaticText(self._panel, label="Raw:")
         self._raw_choice = wx.Choice(self._panel)
         self._raw_choice.Bind(wx.EVT_CHOICE, self._on_raw_changed)
+        # Subject→MRI mapping for the MRI and Coregistration tasks (the ``mri`` state);
+        # shown only when the pipeline defines more than one mapping
+        self._mri_label = wx.StaticText(self._panel, label="MRI:")
+        self._mri_choice = wx.Choice(self._panel)
+        self._mri_choice.SetToolTip("Mapping from subjects to MRI subjects (Pipeline.mri_subjects)")
+        self._mri_choice.Bind(wx.EVT_CHOICE, self._on_state_changed)
+        self._mri_names: list[str] = []  # mapping name for each dropdown entry
 
         for widget, border in [
             (self._epoch_rejection_label, 14),
@@ -673,6 +827,8 @@ class PipelineFrame(EelbrainFrame):
             (self._epoch_choice, 4),
             (self._raw_label, 10),
             (self._raw_choice, 4),
+            (self._mri_label, 10),
+            (self._mri_choice, 4),
         ]:
             toolbar.Add(widget, flag=wx.ALIGN_CENTER_VERTICAL | wx.LEFT, border=border)
 
@@ -711,14 +867,19 @@ class PipelineFrame(EelbrainFrame):
         )
         self._list.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self._on_item_activated)
         self._list.Bind(wx.EVT_LIST_ITEM_RIGHT_CLICK, self._on_item_right_click)
+        self._list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_item_selected)
+        self._list.Bind(wx.EVT_LIST_ITEM_DESELECTED, self._on_item_selected)
         vbox.Add(self._list, proportion=1, flag=wx.EXPAND)
 
         self._panel.SetSizer(vbox)
-        self.CreateStatusBar()
+        # table summary on the left, the selected row's default action on the right
+        self.CreateStatusBar(2)
+        self.SetStatusWidths([-3, -2])
 
         for w in (self._epoch_rejection_label, self._epoch_rejection_choice,
                   self._epoch_label, self._epoch_choice,
                   self._raw_label, self._raw_choice,
+                  self._mri_label, self._mri_choice,
                   self._bad_chs_btn, self._compute_btn, self._progress_gauge, self._progress_label):
             w.Hide()
 
@@ -744,13 +905,20 @@ class PipelineFrame(EelbrainFrame):
         """
         return self._raw_choice.GetStringSelection() if self._current_task().shows_raw else None
 
+    def _mri_name(self) -> str | None:
+        """Subject→MRI mapping the current table is for; ``None`` for a task without an MRI dropdown."""
+        if not self._current_task().shows_mri:
+            return None
+        index = self._mri_choice.GetSelection()
+        return self._mri_names[index] if index != wx.NOT_FOUND else None
+
     def _table_scope(self) -> tuple:
-        """Identity of the table on display: ``(task, epoch_rejection, epoch, raw, layout)``.
+        """Identity of the table on display: ``(task, epoch_rejection, epoch, raw, layout, mri)``.
 
         Every choice that selects which rows are shown, and the arguments
         :meth:`_iter_combos` and :meth:`_iter_rows` need to produce them. A row ``combo`` only names a
         row within one scope, so a job minted for one table is never applied to a
-        row of another: the Raw, Epoch and Epoch-rejection choices stay enabled
+        row of another: the Raw, Epoch, Epoch-rejection and MRI choices stay enabled
         while a computation runs, and switching one of them (or the number of ICA
         key-field columns that follows from Raw) leaves the same combo pointing at
         an unrelated recording. The layout comes from :meth:`_setup_columns` rather
@@ -760,7 +928,7 @@ class PipelineFrame(EelbrainFrame):
         task = self._current_task()
         epoch_rejection = self._current_epoch_rejection() if task.shows_epoch else None
         epoch_name = self._epoch_choice.GetStringSelection() if task.shows_epoch else None
-        return task, epoch_rejection, epoch_name, self._raw_name(), self._layout
+        return task, epoch_rejection, epoch_name, self._raw_name(), self._layout, self._mri_name()
 
     def _populate_epoch_choices(self):
         previous = self._epoch_choice.GetStringSelection()
@@ -778,6 +946,21 @@ class PipelineFrame(EelbrainFrame):
             self._raw_choice.Append(name)
         default = self._raw_choice.FindString('raw')
         self._restore_selection(self._raw_choice, previous, default if default != wx.NOT_FOUND else 0)
+
+    @staticmethod
+    def _mri_label_for(name: str) -> str:
+        return name or '(default)'
+
+    def _populate_mri_choices(self) -> None:
+        """Fill the MRI dropdown with the pipeline's subject→MRI mappings."""
+        previous = self._mri_name()
+        self._mri_names = list(self._pipeline.get_field_values('mri'))
+        self._mri_choice.Clear()
+        for name in self._mri_names:
+            self._mri_choice.Append(self._mri_label_for(name))
+        # initially the pipeline's own state, which the pipeline file may set through ``defaults``
+        current = self._mri_label_for(previous if previous is not None else self._pipeline.get('mri'))
+        self._restore_selection(self._mri_choice, current, 0)
 
     def _populate_epoch_rejection_choices(self):
         previous = self._epoch_rejection_choice.GetStringSelection()
@@ -836,6 +1019,12 @@ class PipelineFrame(EelbrainFrame):
             self._populate_epoch_choices()
         if task.shows_raw:
             self._populate_raw_choices(task)
+        if task.shows_mri:
+            self._populate_mri_choices()
+        # a single mapping leaves nothing to choose
+        show_mri = task.shows_mri and self._mri_choice.GetCount() > 1
+        self._mri_label.Show(show_mri)
+        self._mri_choice.Show(show_mri)
         self._update_compute_button()
         self._setup_columns()
         self._start_refresh()
@@ -844,8 +1033,9 @@ class PipelineFrame(EelbrainFrame):
         self._start_refresh()
 
     def _on_raw_changed(self, event):
-        # Switching the ICA raw pipe can change run concatenation, and with it the
-        # per-row key fields, so reinstall the columns before refreshing.
+        # Switching the ICA raw pipe can change run concatenation or per-task
+        # decomposition, and with it the per-row key fields, so reinstall the
+        # columns before refreshing.
         self._setup_columns()
         self._start_refresh()
 
@@ -853,44 +1043,77 @@ class PipelineFrame(EelbrainFrame):
         self._start_refresh()
 
     def _on_item_activated(self, event):
-        """Row double-click"""
+        """Row double-click: the row's default action."""
         self._activate_row(event.GetIndex())
 
     def _on_item_right_click(self, event):
-        """Row right-click: context menu (Bad channels task only)."""
-        if self._current_task().name != 'bad_chs' or self._n_loading:
-            return  # while rows are loading, the refresh thread is using the pipeline (see _activate_row)
+        """Row right-click: context menu of the row's actions, the default one on top."""
         idx = event.GetIndex()
         if idx == wx.NOT_FOUND:
             return
         menu = wx.Menu()
-        set_item = menu.Append(wx.ID_ANY, "Set Bad Channels")
-        plot_item = menu.Append(wx.ID_ANY, "Plot continuous data")
-        self.Bind(wx.EVT_MENU, lambda event: self._set_bad_channels_dialog(idx), set_item)
-        self.Bind(wx.EVT_MENU, lambda event: self._activate_row(idx), plot_item)
+        for action in self._row_actions(idx):
+            item = menu.Append(wx.ID_ANY, action.label)
+            if action.run is None:
+                item.Enable(False)
+            else:
+                # bound on the menu, so that the handler goes with it (the frame would keep it under a reusable ID)
+                menu.Bind(wx.EVT_MENU, lambda event, action=action: self._run_row_action(idx, action), item)
         self._list.PopupMenu(menu)
-        self.Unbind(wx.EVT_MENU, source=set_item)
-        self.Unbind(wx.EVT_MENU, source=plot_item)
         menu.Destroy()
+
+    def _on_item_selected(self, event):
+        """Row selected or deselected: announce its default action."""
+        self._update_row_hint()
+
+    def _update_row_hint(self) -> None:
+        """Show the selected row's default action in the status bar."""
+        idx = self._list.GetFirstSelected()
+        if idx == -1:
+            hint = ""
+        else:
+            action = self._row_actions(idx)[0]
+            if action.run is None:
+                hint = action.label
+            else:
+                hint = f"Double-click: {action.label.rstrip('…')}"
+        self.SetStatusText(hint, 1)
 
     def _set_bad_channels_dialog(self, idx: int) -> None:
         """Edit a row's bad channels via a text dialog with live validation."""
         pipeline = self._pipeline
         raw_name = self._raw_name()
         state = dict(zip(self._layout.key_fields, self._row_combo(idx)))
-        wx.BeginBusyCursor()
-        try:
+        with wx.BusyCursor():
             pipeline.set(raw=raw_name, **state)
             source_name = pipeline._raw.root_source_name(raw_name)
             source_pipe = pipeline._raw.root_source_pipe(raw_name)
             raw = pipeline._load_derivative(raw_input_name(source_name), options={'noise': False})
             sensor = load.mne.sensor_dim(raw.info, adjacency=source_pipe.adjacency)
             current_bads = pipeline.load_bad_channels()
-        except _USER_ERROR_TYPES as error:
-            self._show_error(*_error_dialog_args(error))
-            return
-        finally:
-            wx.EndBusyCursor()
+        # after this turn: the pipeline must not wait for the user
+        wx.CallAfter(self._edit_bad_channels, raw_name, state, sensor, current_bads)
+
+    def _edit_bad_channels(
+            self,
+            raw_name: str,
+            state: dict[str, str],
+            sensor: Sensor,
+            current_bads: list[str],
+    ) -> None:
+        """Show the bad channels dialog for a recording, and save the channels it is closed with.
+
+        Parameters
+        ----------
+        raw_name
+            Raw pipe the table is for.
+        state
+            Key-field values identifying the recording.
+        sensor
+            Sensors of the recording, to validate the channel names against.
+        current_bads
+            Bad channels to start with.
+        """
         dlg = BadChannelsDialog(self, sensor, current_bads)
         try:
             if dlg.ShowModal() != wx.ID_OK:
@@ -898,27 +1121,117 @@ class PipelineFrame(EelbrainFrame):
             bad_chs = dlg.get_bad_channels()
         finally:
             dlg.Destroy()
-        try:
-            pipeline.make_bad_channels(bad_chs, redo=True, raw=raw_name, **state)
-        except _USER_ERROR_TYPES as error:
-            self._show_error(*_error_dialog_args(error))
-            return
-        self._start_refresh()
+        self._save_bad_channels(raw_name, state, bad_chs)
+
+    def _save_bad_channels(
+            self,
+            raw_name: str,
+            state: dict[str, str],
+            bad_chs: list[str],
+    ) -> None:
+        """Replace a recording's bad channels, then refresh the table.
+
+        Parameters
+        ----------
+        raw_name
+            Raw pipe the table is for.
+        state
+            Key-field values identifying the recording.
+        bad_chs
+            The new bad channels.
+        """
+        def done(future: Future) -> None:
+            try:
+                future.result()
+            except Exception as error:
+                self._show_error(*_error_dialog_args(error))
+            else:
+                self._start_refresh()
+
+        self._use_pipeline(partial(self._pipeline.make_bad_channels, bad_chs, redo=True, raw=raw_name, **state), done)
+
+    def _use_pipeline(
+            self,
+            func: Callable[[], Any],
+            then: Callable[[Future], None],
+            main_thread: bool = False,
+    ) -> None:
+        """Use the pipeline without making the main thread wait for it.
+
+        Parameters
+        ----------
+        func
+            Called in the pipeline thread, once the pipeline is free.
+        then
+            Called on the main thread with the finished future, whose ``result()``
+            returns what ``func`` returned or raises what it raised; any dialog
+            belongs here, where the pipeline is not kept waiting for the user.
+            Dropped if the window closed meanwhile.
+        main_thread
+            Call ``func`` on the main thread instead, as its turn to use the pipeline
+            (the pipeline thread waits until it returns); for what has to create windows.
+        """
+        if main_thread:
+            func = partial(_call_on_main_thread, func)
+
+        def deliver(future: Future) -> None:
+            if not self._closed:
+                then(future)
+
+        self._pipeline_thread.submit(func).add_done_callback(partial(wx.CallAfter, deliver))
+
+    # ------------------------------------------------------------------
+    # Row actions
+
+    def _row_actions(self, idx: int) -> list[RowAction]:
+        """Actions offered for a row; the first is the default, performed on double-click.
+
+        Every action is minted afresh for each use (menu, double-click, status-bar
+        hint), so that it reflects the row's current status.
+        """
+        if self._n_loading:
+            # The statuses the actions depend on are not all in yet
+            return [RowAction("Wait for the table to load")]
+        task = self._current_task()
+        if task.name == 'bad_chs':
+            return [
+                RowAction("Plot continuous data…", partial(self._open_bad_channels_gui, idx)),
+                RowAction("Set bad channels…", partial(self._set_bad_channels_dialog, idx)),
+                RowAction("Open in mne browse_raw…", partial(self._open_mne_browse_raw, idx)),
+            ]
+        elif task.name == 'ica':
+            return self._ica_actions(idx)
+        elif task.name == 'epoch_rej':
+            return self._epoch_rejection_actions(idx)
+        elif task.name == 'mri':
+            return self._mri_actions(idx)
+        elif task.name == 'coreg':
+            return self._coreg_actions(idx)
+        raise RuntimeError(f"No row actions for {task}")
 
     def _activate_row(self, idx: int) -> None:
-        """Perform the double-click action for the row at ``idx``."""
-        if self._n_loading:
-            # The refresh thread is still setting the pipeline's state row by row (see
-            # _iter_rows), which an action on the main thread would interleave with
-            return
+        """Perform the default action for the row at ``idx`` (double-click)."""
+        action = self._row_actions(idx)[0]
+        if action.run is not None:
+            self._run_row_action(idx, action)
+
+    def _run_row_action(self, idx: int, action: RowAction) -> None:
+        """Run a row action as the main thread's turn to use the pipeline, turning the errors it can raise into dialogs.
+
+        The action waits for whatever the pipeline thread is doing, and is dropped
+        if its row is not where it was by then (the table was refreshed or
+        switched) or the window closed. Errors are shown after the turn.
+        """
+        scope, combo = self._table_scope(), self._row_combo(idx)
         subject = self._list.GetItemText(idx, 0)
-        task = self._current_task()
-        # Loop so that after the user incorporates a stale ICA we can retry the
-        # action through the same try, keeping the _USER_ERROR_TYPES handler
-        # around the retry; every other path falls through to the return.
-        while True:
+
+        def run() -> None:
+            if not self._closed and self._displayed_row(scope, combo) == idx:
+                action.run()
+
+        def done(future: Future) -> None:
             try:
-                self._activate_item(idx, subject, task)
+                future.result()
             except ICAMissingError:
                 dlg = wx.MessageDialog(self, f"The ICA for {subject} has not been computed yet, so raw data at the ICA stage cannot be displayed. Compute the ICA first (Make ICA in the ICA task).", "ICA Not Computed", wx.OK | wx.ICON_INFORMATION)
                 dlg.ShowModal()
@@ -938,64 +1251,172 @@ class PipelineFrame(EelbrainFrame):
                 # "Apply to all" is not offered here.
                 choice, _ = self._ask_stale_ica(subject, error)
                 if choice == StaleICADialog.INCORPORATE:
-                    self._pipeline.load_ica(raw=self._raw_name(), accept_stale=True)
-                    continue  # manifest now matches; retry the action
+                    def incorporate() -> None:
+                        self._pipeline.load_ica(raw=self._raw_name(), accept_stale=True)  # the manifest then matches
+                        action.run()
+
+                    self._run_row_action(idx, RowAction(action.label, incorporate))
                 elif choice == StaleICADialog.ABORT:
                     wx.CallAfter(wx.GetApp().ExitMainLoop)
                 else:  # DELETE / IGNORE / dismissed: the action can not proceed
                     if choice == StaleICADialog.DELETE:
                         Path(error.path).unlink()
                     self._start_refresh()
+            except Exception as error:
+                self._show_error(*_error_dialog_args(error))
+
+        self._use_pipeline(run, done, main_thread=True)
+
+    def _open_bad_channels_gui(self, idx: int) -> None:
+        raw_name = self._raw_name()
+        state = dict(zip(self._layout.key_fields, self._row_combo(idx)))
+        with wx.BusyCursor():
+            frame = self._pipeline.make_bad_channels_selection(raw=raw_name, **state)
+        if frame is not None:
+            frame.model.doc.callbacks.subscribe('saved', lambda: wx.CallAfter(self._start_refresh))
+
+    def _open_mne_browse_raw(self, idx: int) -> None:
+        """Open the row's raw data (of the selected raw pipe) in the MNE raw browser, with the current bad channels; bad channels changed there are saved when it closes.
+
+        The browser reads a file: the source recording's own, a raw pipe's cache file
+        (built here if needed), or, for a raw pipe that does not cache, a temporary
+        file written here (and removed when the browser closes).
+        """
+        pipeline = self._pipeline
+        raw_name = self._raw_name()
+        state = dict(zip(self._layout.key_fields, self._row_combo(idx)))
+        tmp_dir = None
+        try:
+            with pipeline._temporary_state, wx.BusyCursor():
+                pipeline.set(raw=raw_name, **state)
+                bads = pipeline.load_bad_channels()
+                if isinstance(pipeline._raw[raw_name], RawSource):
+                    raw_ctx = pipeline._resolve_derivative(raw_input_name(raw_name))
+                    path = raw_ctx.node.path(raw_ctx)
+                else:
+                    raw_ctx = pipeline._resolve_derivative(raw_node_name(raw_name))
+                    if raw_ctx.node.cache_policy is CachePolicy.NEVER:
+                        tmp_dir = Path(tempfile.mkdtemp(prefix='eelbrain-browse-raw-'))
+                        path = tmp_dir / f"{'_'.join(state.values())}_{raw_name}-raw.fif"
+                        raw_ctx.load().save(path)
+                    else:
+                        raw_ctx.ensure()  # builds the cache file if needed, without reading it
+                        path = raw_ctx.artifact_path
+
+            def on_close(ok: bool, stdout: str, stderr: str) -> None:
+                results = [line for line in stdout.splitlines() if line.startswith(_BROWSE_RAW_RESULT)]
+                if ok and results:
+                    new_bads = json.loads(results[-1].removeprefix(_BROWSE_RAW_RESULT))
+                else:
+                    new_bads = None
+                if not self._closed:
+                    wx.CallAfter(self._on_browse_raw_closed, raw_name, state, bads, new_bads, stderr)
+
+            window = _SubprocessWindow('raw browser', _BROWSE_RAW_SCRIPT, [str(path), json.dumps(bads)], on_close, capture=True, tmp_dir=tmp_dir)
+        except Exception:
+            if tmp_dir is not None:  # the browser never started, so nothing else will remove it
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+        self._subprocess_windows.append(window)
+
+    def _on_browse_raw_closed(
+            self,
+            raw_name: str,
+            state: dict[str, str],
+            bads: list[str],
+            new_bads: list[str] | None,
+            stderr: str,
+    ) -> None:
+        """Save the bad channels the MNE raw browser was closed with, after confirmation.
+
+        Parameters
+        ----------
+        raw_name
+            Raw pipe that was shown.
+        state
+            Key-field values identifying the recording.
+        bads
+            Bad channels the browser was opened with.
+        new_bads
+            Bad channels the browser was closed with; ``None`` if it failed.
+        stderr
+            What the browser wrote to stderr.
+        """
+        if self._closed:
+            return  # the browser closed while this window was closing
+        subject = ' '.join(state.values())
+        if new_bads is None:
+            self._show_error(stderr, "Raw Browser Failed", f"The MNE raw browser for {subject} did not exit cleanly; bad channels were not updated.")
+            return
+        elif sorted(new_bads) == sorted(bads):
             return
 
-    def _activate_item(self, idx: int, subject: str, task: Task) -> None:
-        """Perform the action for a double-clicked row."""
-        wx.BeginBusyCursor()
-        try:
-            if task.name == 'bad_chs':
-                raw_name = self._raw_name()
-                state = dict(zip(self._layout.key_fields, self._row_combo(idx)))
-                frame = self._pipeline.make_bad_channels_selection(raw=raw_name, **state)
-                if frame is not None:
-                    doc = frame.model.doc
-                    doc.callbacks.subscribe(
-                        'saved',
-                        lambda: wx.CallAfter(self._start_refresh),
-                    )
-            elif task.name == 'ica':
-                raw_name = self._raw_name()
-                scope = self._table_scope()
-                combo = self._row_combo(idx)
-                state = dict(zip(self._layout.key_fields, combo))
-                frame = self._pipeline.make_ica_selection(raw=raw_name, **state)
-                if frame is not None:
-                    doc = frame.model.doc
-                    # enables the ICA GUI to add bad channels it finds
-                    doc.bad_channels_callback = lambda names, recompute: self._add_ica_bad_channels(scope, [(combo, names)], recompute)
-                    doc.callbacks.subscribe(
-                        'saved',
-                        lambda: wx.CallAfter(self._update_ica_row, scope, combo, doc),
-                    )
-            elif task.name == 'epoch_rej':
-                name = self._current_epoch_rejection()
-                if name is not None:
-                    # opens an editable GUI for ManualRejection, read-only for an
-                    # automatically generated rejection
-                    self._pipeline.make_epoch_rejection(
-                        subject=subject,
-                        epoch_rejection=name,
-                        epoch=self._epoch_choice.GetStringSelection(),
-                        raw=self._raw_name(),
-                    )
-                    # Epoch rejection has no in-memory object to read from,
-                    # so do a targeted single-subject refresh instead.
-                    self._start_refresh()
-            elif task.name == 'mri':
-                self._on_mri_activated(idx, subject)
-            elif task.name == 'coreg':
-                self._on_coreg_activated(idx)
-        finally:
-            wx.EndBusyCursor()
+        def confirm(future: Future) -> None:
+            try:
+                current_bads = future.result()  # may have been changed while the browser was open
+            except Exception as error:  # not run through _run_row_action, so every error has to be shown here
+                self._show_error(*_error_dialog_args(error))
+                return
+            if sorted(new_bads) == sorted(current_bads):
+                return
+            added = [ch for ch in new_bads if ch not in current_bads]
+            removed = [ch for ch in current_bads if ch not in new_bads]
+            changes = []
+            if added:
+                changes.append(f"Added: {', '.join(added)}")
+            if removed:
+                changes.append(f"Removed: {', '.join(removed)}")
+            message = f"Save the bad channels set in the raw browser for {subject}?\n\n" + '\n'.join(changes)
+            if sorted(current_bads) != sorted(bads):
+                message += "\n\nThe bad channels were changed elsewhere while the raw browser was open; saving replaces them with the ones set in the browser."
+            dlg = wx.MessageDialog(self, message, "Save Bad Channels", wx.YES_NO | wx.ICON_QUESTION)
+            answer = dlg.ShowModal()
+            dlg.Destroy()
+            if answer == wx.ID_YES:
+                self._save_bad_channels(raw_name, state, new_bads)
+
+        self._use_pipeline(partial(self._pipeline.load_bad_channels, raw=raw_name, **state), confirm)
+
+    def _ica_actions(self, idx: int) -> list[RowAction]:
+        status = self._list.GetItemText(idx, self._layout.status_col)
+        if status in TRANSIENT_STATUS:
+            return [RowAction("Wait for the ICA to be computed")]
+        elif status == ICATask.missing_status:
+            # the ICA GUI would estimate the ICA on the main thread, which blocks the window for as long as that takes
+            scope, combo = self._table_scope(), self._row_combo(idx)
+            return [RowAction("Make ICA", partial(self._queue_jobs, scope, [(combo, self._job_specs[scope, combo])]))]
+        return [RowAction("Open ICA selection…", partial(self._open_ica_gui, idx))]
+
+    def _open_ica_gui(self, idx: int) -> None:
+        raw_name = self._raw_name()
+        scope = self._table_scope()
+        combo = self._row_combo(idx)
+        state = dict(zip(self._layout.key_fields, combo))
+        with wx.BusyCursor():
+            frame = self._pipeline.make_ica_selection(raw=raw_name, **state)
+        if frame is not None:
+            doc = frame.model.doc
+            # enables the ICA GUI to add bad channels it finds
+            doc.bad_channels_callback = lambda names, recompute: self._add_ica_bad_channels(scope, [(combo, names)], recompute)
+            doc.callbacks.subscribe('saved', lambda: wx.CallAfter(self._update_ica_row, scope, combo, doc))
+
+    def _epoch_rejection_actions(self, idx: int) -> list[RowAction]:
+        name = self._current_epoch_rejection()
+        if name is None:
+            return [RowAction("No epoch rejection defined")]
+        # a ManualRejection is edited in its GUI; an automatic rejection is only inspected there
+        if isinstance(self._pipeline._epoch_rejection[name], ManualRejection):
+            label = "Edit epoch rejection…"
+        else:
+            label = "View epoch rejection (read-only)…"
+        return [RowAction(label, partial(self._open_epoch_rejection_gui, idx, name))]
+
+    def _open_epoch_rejection_gui(self, idx: int, name: str) -> None:
+        subject = self._list.GetItemText(idx, 0)
+        with wx.BusyCursor():
+            self._pipeline.make_epoch_rejection(subject=subject, epoch_rejection=name, epoch=self._epoch_choice.GetStringSelection(), raw=self._raw_name())
+        # Epoch rejection has no in-memory object to read from, so do a targeted single-subject refresh instead.
+        self._start_refresh()
 
     def _add_ica_bad_channels(
             self,
@@ -1019,45 +1440,38 @@ class PipelineFrame(EelbrainFrame):
             ``(combo, names)``: channels to add to the bad channels, per row.
         recompute
             Whether to queue the new ICA decompositions right away.
-
-        Notes
-        -----
-        Runs on the main thread, like a double-click, but is triggered from another
-        window, so it can arrive while a refresh pass or the compute worker is
-        setting the pipeline's state (see :meth:`_iter_rows`). It is then retried
-        once they are done: waiting for the lock here would deadlock a pass that
-        needs the main thread for a dialog.
         """
-        if not self._pipeline_lock.acquire(blocking=False):
-            wx.CallLater(100, self._add_ica_bad_channels, scope, additions, recompute)
-            return
         raw_name, layout = scope[3], scope[4]
-        jobs = []  # [(combo, spec), ...] whose ICA was deleted
-        error = None
-        try:
-            for combo, names in additions:
-                state = dict(zip(layout.key_fields, combo))
-                self._pipeline.set(raw=raw_name, **state)
-                spec = self._pipeline._job_spec(ica_input_name(raw_name))
-                # ICA combines bad channels across tasks/runs
-                node = spec.ctx.node
-                for source_state in node._source_states(spec.ctx, node.pipe.task):
-                    self._pipeline.make_bad_channels(names, raw=raw_name, **{**state, **source_state})
-                spec.path.unlink(missing_ok=True)
-                jobs.append((combo, spec))
-        except Exception as exc:  # any error: the ICAs deleted so far still need to be queued or shown as missing
-            error = exc
-        finally:
-            self._pipeline_lock.release()
-        if recompute:
-            wx.CallAfter(self._queue_jobs, scope, jobs)
-        if error is not None:
-            # the recording whose bad channels could not be written may be half updated, so re-read every row;
-            # _error_dialog_args presents an unexpected error as a bug report
-            wx.CallAfter(self._show_error, *_error_dialog_args(error))
-            wx.CallAfter(self._start_refresh)
-        elif not recompute:
-            wx.CallAfter(self._start_refresh)
+
+        def add() -> tuple[list[tuple[tuple[str, ...], JobSpec]], Exception | None]:
+            jobs = []  # [(combo, spec), ...] whose ICA was deleted
+            try:
+                for combo, names in additions:
+                    state = dict(zip(layout.key_fields, combo))
+                    self._pipeline.set(raw=raw_name, **state)
+                    spec = self._pipeline._job_spec(ica_input_name(raw_name))
+                    # the ICA combines bad channels across the tasks/runs it is estimated from
+                    for source_state in spec.ctx.node._source_states(spec.ctx):
+                        self._pipeline.make_bad_channels(names, raw=raw_name, **{**state, **source_state})
+                    spec.path.unlink(missing_ok=True)
+                    jobs.append((combo, spec))
+            except Exception as error:  # any error: the ICAs deleted so far still need to be queued or shown as missing
+                return jobs, error
+            return jobs, None
+
+        def done(future: Future) -> None:
+            jobs, error = future.result()
+            if recompute:
+                self._queue_jobs(scope, jobs)
+            if error is not None:
+                # the recording whose bad channels could not be written may be half updated, so re-read every row;
+                # _error_dialog_args presents an unexpected error as a bug report
+                self._show_error(*_error_dialog_args(error))
+                self._start_refresh()
+            elif not recompute:
+                self._start_refresh()
+
+        self._use_pipeline(add, done)
 
     def _on_find_bad_channels(self, event) -> None:
         """Bad-Chs button: find flat channels and channels dominated by a single ICA component in every recording with a selected ICA."""
@@ -1074,18 +1488,18 @@ class PipelineFrame(EelbrainFrame):
             dlg.Destroy()
             return
         progress = wx.ProgressDialog("Find Bad Channels", f"Loading {' '.join(rows[0][0])}…  (1 / {len(rows)})", len(rows), self, style=wx.PD_CAN_ABORT | wx.PD_APP_MODAL | wx.PD_AUTO_HIDE | wx.PD_ELAPSED_TIME | wx.PD_REMAINING_TIME)
-        threading.Thread(target=self._find_bad_channels_thread, args=(scope, rows, progress), daemon=True).start()
+        self._pipeline_thread.submit(partial(self._find_bad_channels, scope, rows, progress))
 
-    def _find_bad_channels_thread(
+    def _find_bad_channels(
             self,
             scope: tuple,  # see :meth:`_table_scope`
             rows: Sequence[tuple[tuple[str, ...], JobSpec]],
             progress: wx.ProgressDialog,
     ) -> None:
-        """Compute the bad channel candidates of every row, then show the summary.
+        """Compute the bad channel candidates of every row, then show the summary (pipeline thread).
 
-        Holds the pipeline lock throughout, like a refresh pass: loading a recording's
-        raw data goes through the derivative cache. The progress dialog is updated on the
+        Loading a recording's raw data goes through the derivative cache, so this
+        is a single call in the pipeline thread, like a refresh. The progress dialog is updated on the
         main thread, which is also where it reports a click on Abort; the update is awaited
         before a row is loaded, so that the row being loaded when Abort is clicked is the
         last one. An Abort during the last row is seen by :meth:`_show_bad_channel_summary`.
@@ -1102,17 +1516,16 @@ class PipelineFrame(EelbrainFrame):
 
         results = []  # [(combo, candidates, gaps, flat), ...]
         errors = []  # [(combo, error), ...]
-        with self._pipeline_lock:
-            for i, (combo, spec) in enumerate(rows):
-                updated.clear()
-                wx.CallAfter(update, i, combo)
-                updated.wait(_PROGRESS_UPDATE_TIMEOUT)
-                if cancelled.is_set():
-                    break
-                try:
-                    results.append((combo, *self._ica_bad_channel_candidates(raw_name, spec)))
-                except Exception as error:
-                    errors.append((combo, error))
+        for i, (combo, spec) in enumerate(rows):
+            updated.clear()
+            wx.CallAfter(update, i, combo)
+            updated.wait(_PROGRESS_UPDATE_TIMEOUT)
+            if cancelled.is_set():
+                break
+            try:
+                results.append((combo, *self._ica_bad_channel_candidates(raw_name, spec)))
+            except Exception as error:
+                errors.append((combo, error))
         wx.CallAfter(self._show_bad_channel_summary, scope, results, errors, progress)
 
     def _ica_bad_channel_candidates(
@@ -1149,7 +1562,7 @@ class PipelineFrame(EelbrainFrame):
             ``(ch_name, ch_type)`` per flat channel.
         """
         ctx = spec.ctx
-        raw = ctx.node.load_concatenated_source_raw(ctx, ctx.node.pipe.task, preload=False)
+        raw = ctx.node.load_concatenated_source_raw(ctx, preload=False)
         sysname, adjacency = self._pipeline._ndvar_sensor_args(raw_name, raw.info, ctx.state['subject'])
         doc = ICADocument(spec.path, raw, sysname, adjacency)
         gap_results, _ = doc.channel_gaps()
@@ -1178,74 +1591,75 @@ class PipelineFrame(EelbrainFrame):
         if results:
             BadChannelSummaryFrame(self, results, scope[4].key_fields, partial(self._add_ica_bad_channels, scope)).Show()
 
-    def _on_mri_activated(self, row_idx: int, subject: str):
-        """Handle double-click on an MRI row."""
-        mrisubject = self._list.GetItemText(row_idx, 1)
-        status = self._list.GetItemText(row_idx, 2)
-        subjects_dir = str(self._pipeline.root / MRI_SDIR)
-        common_brain = self._pipeline.get('common_brain')
+    def _mri_actions(self, idx: int) -> list[RowAction]:
+        subject = self._list.GetItemText(idx, 0)
+        mrisubject = self._list.GetItemText(idx, 1)
+        status = self._list.GetItemText(idx, 2)
+        subjects_dir = self._pipeline.root / MRI_SDIR
         # The compute worker's jobs create missing MRIs too (see ensure_mri); two concurrent mne.scale_mri() calls on one subject would delete each other's files
-        if status in (COMMON_BRAIN_MISSING, MRITask.missing_status) and self._worker_active:
-            wx.MessageBox("Wait for the running computation to finish before creating an MRI subject.", "Computation in progress", wx.OK | wx.ICON_INFORMATION, self)
-            return
-
+        busy = RowAction("Wait for the running computation to finish before creating an MRI subject")
         if subject == COMMON_BRAIN_ROW:
-            if status == COMMON_BRAIN_MISSING:
-                if mrisubject == 'fsaverage':
-                    dlg = wx.MessageDialog(
-                        self,
-                        f"fsaverage is not yet present in {subjects_dir}.\n\n"
-                        "Download it now from the MNE dataset repository?",
-                        "Download fsaverage?",
-                        wx.YES_NO | wx.ICON_QUESTION,
-                    )
-                    if dlg.ShowModal() == wx.ID_YES:
-                        self._make_mri(mrisubject, "Downloading fsaverage…")
-                    dlg.Destroy()
-                else:
-                    wx.MessageBox(
-                        f"Common brain '{mrisubject}' has no FreeSurfer reconstruction "
-                        "in the FreeSurfer subjects directory.",
-                        "MRI not found", wx.OK | wx.ICON_INFORMATION, self,
-                    )
+            if status != COMMON_BRAIN_MISSING:
+                return [RowAction("Common brain available")]
+            elif mrisubject != 'fsaverage':  # only fsaverage can be downloaded (see ensure_mri)
+                return [RowAction(f"No FreeSurfer reconstruction for {mrisubject} in {subjects_dir}")]
+            elif self._worker_active:
+                return [busy]
+            return [RowAction("Download fsaverage…", self._download_fsaverage)]
+        elif status == MRITask.cfg_status:
+            if self._worker_active:
+                return [busy]
+            return [RowAction("Create scaled MRI…", partial(self._scale_mri, mrisubject))]
         elif status == MRITask.missing_status:
-            if (cfg := read_mri_scaling_cfg(mrisubject, subjects_dir)) is not None:
-                source_subject = cfg['subject_from']
-                message = f"{mrisubject} has MRI scaling parameters ({source_subject} × {cfg['scale']}) but no scaled surfaces yet.\n\nCreate the scaled MRI now?"
-                if not (self._pipeline.root / MRI_SDIR / source_subject / 'surf' / 'lh.white').exists():
-                    if source_subject != 'fsaverage':  # only fsaverage can be downloaded (see ensure_mri)
-                        wx.MessageBox(f"{mrisubject} has MRI scaling parameters, but its source subject {source_subject} is not present in {subjects_dir}.", "MRI not found", wx.OK | wx.ICON_INFORMATION, self)
-                        return
-                    message += " This will first download fsaverage."
-                dlg = wx.MessageDialog(self, message, f"Scale {source_subject} for {mrisubject}?", wx.YES_NO | wx.ICON_QUESTION)
-                if dlg.ShowModal() == wx.ID_YES:
-                    self._make_mri(mrisubject, f"Scaling {source_subject} for {mrisubject}…")
-                dlg.Destroy()
-                return
-            dlg = wx.MessageDialog(
-                self,
-                f"To create a scaled template brain from {common_brain}, switch to the Coregistration task.",
-                f"No FreeSurfer reconstruction found for {mrisubject}",
-                wx.OK | wx.ICON_INFORMATION,
-            )
-            dlg.ShowModal()
-            dlg.Destroy()
+            return [RowAction(f"No MRI for {mrisubject}: scale {self._pipeline.get('common_brain')} in the Coregistration task")]
+        elif status == 'template':
+            return [RowAction("Scaled template MRI available")]
+        elif status == MRITask.done_status:
+            return [RowAction("MRI available")]
+        return [RowAction(f"MRI status: {status}")]
 
-    def _on_coreg_activated(self, row_idx: int):
-        """Handle double-click on a Coregistration row."""
-        subject = self._list.GetItemText(row_idx, 0)
-        session = self._list.GetItemText(row_idx, 1)
-        mrisubject = self._list.GetItemText(row_idx, 2)
-        subjects_dir_path = self._pipeline.root / MRI_SDIR
-        subjects_dir = str(subjects_dir_path)
+    def _download_fsaverage(self) -> None:
+        subjects_dir = self._pipeline.root / MRI_SDIR
+        dlg = wx.MessageDialog(self, f"fsaverage is not yet present in {subjects_dir}.\n\nDownload it now from the MNE dataset repository?", "Download fsaverage?", wx.YES_NO | wx.ICON_QUESTION)
+        if dlg.ShowModal() == wx.ID_YES:
+            self._make_mri('fsaverage', "Downloading fsaverage…")
+        dlg.Destroy()
+
+    def _scale_mri(self, mrisubject: str) -> None:
+        """Create the surfaces for a subject that only has MRI scaling parameters."""
+        subjects_dir = self._pipeline.root / MRI_SDIR
+        cfg = read_mri_scaling_cfg(mrisubject, str(subjects_dir))
+        source_subject = cfg['subject_from']
+        message = f"{mrisubject} has MRI scaling parameters ({source_subject} × {cfg['scale']}) but no scaled surfaces yet.\n\nCreate the scaled MRI now?"
+        if not (subjects_dir / source_subject / 'surf' / 'lh.white').exists():
+            if source_subject != 'fsaverage':  # only fsaverage can be downloaded (see ensure_mri)
+                wx.MessageBox(f"{mrisubject} has MRI scaling parameters, but its source subject {source_subject} is not present in {subjects_dir}.", "MRI not found", wx.OK | wx.ICON_INFORMATION, self)
+                return
+            message += " This will first download fsaverage."
+        dlg = wx.MessageDialog(self, message, f"Scale {source_subject} for {mrisubject}?", wx.YES_NO | wx.ICON_QUESTION)
+        if dlg.ShowModal() == wx.ID_YES:
+            self._make_mri(mrisubject, f"Scaling {source_subject} for {mrisubject}…")
+        dlg.Destroy()
+
+    def _coreg_actions(self, idx: int) -> list[RowAction]:
+        if self._list.GetItemText(idx, self._layout.status_col) == ERROR:  # e.g. a subject the selected mri mapping omits; the MRI-subject column holds a placeholder
+            return [RowAction("Row could not be resolved (see the error reported when the table loaded)")]
+        mrisubject = self._list.GetItemText(idx, 2)
+        if (self._pipeline.root / MRI_SDIR / mrisubject / 'surf' / 'lh.white').exists():
+            label = "Open coregistration…"
+        else:
+            # Without a FreeSurfer reconstruction, open the coreg GUI with the template
+            # brain, whose "Scale MRI" feature can create a subject-specific brain
+            mrisubject = self._pipeline.get('common_brain')
+            label = f"Open coregistration with {mrisubject}…"
+        return [RowAction(label, partial(self._open_coreg, idx, mrisubject))]
+
+    def _open_coreg(self, idx: int, mrisubject: str) -> None:
+        subject = self._list.GetItemText(idx, 0)
+        session = self._list.GetItemText(idx, 1)
         pipeline = self._pipeline
-        # If the subject has no FreeSurfer reconstruction, fall back to the
-        # template brain so the coreg GUI can open and the user can use its
-        # "Scale MRI" feature to create a subject-specific brain.
-        if not (subjects_dir_path / mrisubject / 'surf' / 'lh.white').exists():
-            mrisubject = pipeline.get('common_brain')
         with pipeline._temporary_state:
-            kw = dict(subject=subject, raw='raw')
+            kw = dict(subject=subject, raw='raw', mri=self._mri_name())
             if session:
                 kw['session'] = session
             pipeline.set(**kw)
@@ -1253,8 +1667,12 @@ class PipelineFrame(EelbrainFrame):
             inst = str(raw_ctx.node.path(raw_ctx))
             trans_ctx = pipeline._resolve_derivative('trans-input')
             trans = str(trans_ctx.node.path(trans_ctx)) if trans_ctx.node.exists(trans_ctx) else None
-        _launch_coreg_subprocess(mrisubject, subjects_dir, inst, trans,
-                                 on_close=lambda: wx.CallAfter(self._start_refresh))
+        subjects_dir = str(pipeline.root / MRI_SDIR)
+        kwargs = f'subject={mrisubject!r}, {subjects_dir=}, {inst=}, block=True'
+        if trans is not None:
+            kwargs += f', {trans=}'
+        window = _SubprocessWindow('coregistration', f'import mne; mne.gui.coregistration({kwargs})', (), lambda *output: wx.CallAfter(self._start_refresh))
+        self._subprocess_windows.append(window)
 
     # ------------------------------------------------------------------
     # Table management
@@ -1282,14 +1700,13 @@ class PipelineFrame(EelbrainFrame):
         return -1
 
     def _set_row_colour(self, idx: int, row: tuple[str, ...]) -> None:
-        """Apply the task's colour rule to a row, clearing it when none applies.
+        """Apply the task's colour rule to a row, resetting it to the default colour when none applies.
 
-        Rows without a rule are left with no explicit colour rather than being
-        painted the default one, so that the list can still invert them when they
-        are selected.
+        The default is set as an explicit colour because ``wx.NullColour`` does not
+        clear a colour once one was set.
         """
         colour = wx.RED if row[self._layout.status_col] == ERROR else self._current_task().row_colour(row, self._layout)
-        self._list.SetItemTextColour(idx, wx.NullColour if colour is None else colour)
+        self._list.SetItemTextColour(idx, self._list.GetTextColour() if colour is None else colour)
 
     def _set_row_result(
             self,
@@ -1390,19 +1807,23 @@ class PipelineFrame(EelbrainFrame):
         else:
             rows = [self._row(i) for i in range(n)]
             self.SetStatusText(self._current_task().status_bar(rows, self._layout))
+            self._update_row_hint()  # the statuses the actions depend on are in now
             self._update_compute_button()
 
     # ------------------------------------------------------------------
     # Background status refresh
 
     def _start_refresh(self) -> None:
+        if self._closed:
+            return  # posted by a subprocess that ended while this window was closing
         scope = self._table_scope()
-        task, epoch_rejection, epoch_name, _, _ = scope
+        task, epoch_rejection, epoch_name, _, _, _ = scope
         token = object()
         self._refresh_token = token
         self._list.DeleteAllItems()
         self._n_loading = 0
         self.SetStatusText("Loading…")
+        self.SetStatusText("", 1)  # no row is selected any more
         if self._compute_token is None:  # during a computation the button is Stop, which a refresh must not block
             self._compute_btn.Disable()
         self._bad_chs_btn.Disable()
@@ -1415,56 +1836,59 @@ class PipelineFrame(EelbrainFrame):
                 self.SetStatusText("No epochs defined")
                 return
 
-        threading.Thread(
-            target=self._refresh_thread,
-            args=(token, scope),
-            daemon=True,
-        ).start()
+        self._pipeline_thread.submit(partial(self._refresh, token, scope, time.time()))
 
-    def _refresh_thread(
+    def _refresh(
             self,
             token: object,
             scope: tuple,  # see :meth:`_table_scope`
+            t_submitted: float,
     ) -> None:
-        """Fill the table in two passes: which rows it has, then what is in them.
+        """Fill the table in two passes: which rows it has, then what is in them (pipeline thread).
 
         The first pass reads only the pipeline's state model and the BIDS dataset, so
         the table is on screen before any artifact is opened; the second pass posts
         every row as soon as its status resolves, which for the ICA task takes a raw
-        file read per recording. Both passes hold the pipeline lock, so neither ever
-        walks the pipeline while the compute worker is using it.
+        file read per recording.
+
+        Parameters
+        ----------
+        token
+            Refresh this is; one that was superseded while it waited is skipped.
+        scope
+            Table to fill.
+        t_submitted
+            When the refresh was requested, to log how long it waited for the pipeline.
         """
-        task, _, _, _, layout = scope
+        if token is not self._refresh_token:
+            return
+        task, _, _, _, layout, _ = scope
         log = self._pipeline._log
         n_filled = 0
         first_error = None  # shown once the pass is over, so that it does not stall the rest
         t_start = time.time()
         try:
-            with self._pipeline_lock:
-                t_locked = time.time()
-                combos = list(self._iter_combos(scope))
-            # A refresh that is queued behind a running computation waits for the lock,
-            # so the two intervals are logged separately (see eelbrain-gui --debug)
-            log.debug(f"Pipeline GUI {task.name}: {len(combos)} rows in {time.time() - t_locked:.3f} s, after waiting {t_locked - t_start:.3f} s for the pipeline")
+            combos = list(self._iter_combos(scope))
+            # A refresh that is queued behind a running computation waits for the pipeline,
+            # so the two intervals are logged separately (see eelbrain --debug)
+            log.debug(f"Pipeline GUI {task.name}: {len(combos)} rows in {time.time() - t_start:.3f} s, after waiting {t_start - t_submitted:.3f} s for the pipeline")
             if token is not self._refresh_token:
                 return  # the table was replaced while the rows were being determined
             wx.CallAfter(self._populate_table, [task.missing_row(combo, layout, LOADING) for combo in combos], token)
 
             t_start = time.time()
-            with self._pipeline_lock:
-                t_locked = time.time()
-                for index, (combo, row, spec, error) in enumerate(self._iter_rows(token, scope, combos)):
-                    wx.CallAfter(self._fill_row, token, scope, index, combo, row, spec)
-                    n_filled += 1
-                    if error is not None and first_error is None:
-                        first_error = error
+            for index, (combo, row, spec, error) in enumerate(self._iter_rows(token, scope, combos)):
+                wx.CallAfter(self._fill_row, token, scope, index, combo, row, spec)
+                n_filled += 1
+                if error is not None and first_error is None:
+                    first_error = error
         except _AbortRequested:
             return  # app exit already scheduled
         except Exception as error:
             wx.CallAfter(self._show_error, *_error_dialog_args(error))
             wx.CallAfter(self._end_refresh, token)
             return
-        log.debug(f"Pipeline GUI {task.name}: {n_filled} row details in {time.time() - t_locked:.3f} s, after waiting {t_locked - t_start:.3f} s for the pipeline")
+        log.debug(f"Pipeline GUI {task.name}: {n_filled} row details in {time.time() - t_start:.3f} s")
         if first_error is not None:
             wx.CallAfter(self._show_error, *_error_dialog_args(first_error))
             wx.CallAfter(self._end_refresh, token)
@@ -1490,6 +1914,8 @@ class PipelineFrame(EelbrainFrame):
         self._refresh_status_bar()
 
     def _show_error(self, tb: str, title: str = "Error", message: str | None = None):
+        if self._closed:
+            return  # posted by a thread that ended while this window was closing
         self.SetStatusText("Error")
         dlg = TracebackDialog(self, tb, title, message)
         dlg.ShowModal()
@@ -1510,7 +1936,20 @@ class PipelineFrame(EelbrainFrame):
             if not confirmed:
                 event.Veto()
                 return
-            self._compute_token = None  # let the thread wind down
+        running = [window for window in self._subprocess_windows if window.is_open()]
+        if running:
+            kinds = ', '.join(sorted({window.kind for window in running}))
+            dlg = wx.MessageDialog(self, f"{len(running)} window(s) opened from this one are still open ({kinds}). Closing this window will close them, and changes that were not saved there will be lost.\n\nClose anyway?", "Close open windows?", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING)
+            confirmed = dlg.ShowModal() == wx.ID_YES
+            dlg.Destroy()
+            if not confirmed:
+                event.Veto()
+                return
+        self._closed = True
+        self._compute_token = None  # let the thread wind down (only now: the close can be vetoed up to here)
+        self._refresh_token = None  # drops the rows a refresh pass still posts
+        for window in self._subprocess_windows:
+            window.close()
         event.Skip()  # proceed with normal close
 
     # ------------------------------------------------------------------
@@ -1541,7 +1980,7 @@ class PipelineFrame(EelbrainFrame):
 
         Jobs are computed sequentially by a single worker thread. When a computation is
         already running the jobs are appended to the queue instead of starting a second
-        thread, so that only one thread at a time uses the pipeline.
+        thread.
 
         Parameters
         ----------
@@ -1573,6 +2012,7 @@ class PipelineFrame(EelbrainFrame):
             i = self._displayed_row(scope, combo)
             if i != -1:
                 self._set_row_result(i, 'queued', (PLACEHOLDER,) * n_detail)
+        self._update_row_hint()  # a queued row offers a different action
         if self._compute_token is None:
             self._start_compute()
         else:
@@ -1630,6 +2070,7 @@ class PipelineFrame(EelbrainFrame):
         for i in range(self._list.GetItemCount()):
             if self._list.GetItemText(i, self._layout.status_col) in TRANSIENT_STATUS:
                 self._list.SetItem(i, self._layout.status_col, missing)
+        self._update_row_hint()
         self._finish_compute_ui()
 
     def _compute_thread(self, token):
@@ -1690,10 +2131,10 @@ class PipelineFrame(EelbrainFrame):
         reported as a plain error instead.
 
         Everything that reaches the pipeline -- loading the job's data, and saving its
-        result -- runs under :attr:`_pipeline_lock`, so it never overlaps a refresh
-        walk. The computation itself does not: a :class:`Job` carries its own data, so
-        the hour a fit takes is time the refresh thread can use. The lock is also
-        dropped for the stale-ICA dialog, which waits on the main thread.
+        result -- runs in the pipeline thread, so it never overlaps a refresh walk.
+        The computation itself runs here: a :class:`Job` carries its own data, so the
+        hour a fit takes is time the pipeline is free for a refresh. So it is while
+        the stale-ICA dialog waits on the main thread.
 
         Parameters
         ----------
@@ -1704,9 +2145,9 @@ class PipelineFrame(EelbrainFrame):
         combo
             Row combo, used to name the recording in the stale-ICA dialog.
         """
+        in_pipeline_thread = self._pipeline_thread.submit
         try:
-            with self._pipeline_lock:
-                job = spec.make_job()
+            job = in_pipeline_thread(spec.make_job).result()
         except ProtectedArtifactError as error:
             if task.name != 'ica':
                 raise
@@ -1715,17 +2156,14 @@ class PipelineFrame(EelbrainFrame):
                 wx.CallAfter(wx.GetApp().ExitMainLoop)
                 raise _AbortRequested()
             elif choice == StaleICADialog.INCORPORATE:
-                with self._pipeline_lock:
-                    return spec.with_controls(REINDEX_ICA).ctx.load()
+                return in_pipeline_thread(spec.with_controls(REINDEX_ICA).ctx.load).result()
             elif choice != StaleICADialog.DELETE:
                 return None  # IGNORE, or dialog dismissed: leave the file alone
             Path(error.path).unlink()
             spec = spec.with_controls(ALLOW_PROTECTED_OVERWRITE)
-            with self._pipeline_lock:
-                job = spec.make_job()
+            job = in_pipeline_thread(spec.make_job).result()
         result = job()
-        with self._pipeline_lock:
-            return spec.save_result(job, result)
+        return in_pipeline_thread(partial(spec.save_result, job, result)).result()
 
     def _displayed_row(self, scope: tuple, combo: tuple) -> int:
         """Row index for a job, or -1 when its table is not the one on display.
@@ -1803,9 +2241,8 @@ class PipelineFrame(EelbrainFrame):
     def _ask_stale_ica(self, subject: str, error: ProtectedArtifactError, allow_apply_to_all: bool = False) -> tuple[str | None, bool]:
         """Show StaleICADialog and return ``(choice, apply_to_all)``.
 
-        Safe to call from any thread: when called off the main thread the
-        dialog is shown via ``CallAfter`` and this blocks until the user
-        decides.
+        Safe to call from any thread: off the main thread, this blocks until the
+        user decides.
         """
         def show() -> tuple[str | None, bool]:
             dlg = StaleICADialog(
@@ -1821,16 +2258,7 @@ class PipelineFrame(EelbrainFrame):
 
         if wx.IsMainThread():
             return show()
-        result = [None]
-        ready = threading.Event()
-
-        def run():
-            result[0] = show()
-            ready.set()
-
-        wx.CallAfter(run)
-        ready.wait()
-        return result[0]
+        return _call_on_main_thread(show)
 
     def _ask_ica_channels_changed(self, error: ICAChannelsChangedError) -> bool:
         """Prompt when bad channels changed since the ICA was created.
@@ -1866,7 +2294,7 @@ class PipelineFrame(EelbrainFrame):
         ``combo`` holds the leading key-field columns (subject and any
         session/run columns) that the row is prefixed with.
         """
-        task, _, _, raw_name, layout = scope
+        task, _, _, raw_name, layout, _ = scope
         if choice == StaleICADialog.ABORT:
             wx.CallAfter(wx.GetApp().ExitMainLoop)
             raise _AbortRequested()
@@ -1938,7 +2366,7 @@ class PipelineFrame(EelbrainFrame):
         BIDS dataset actually holds -- neither of which requires opening an artifact.
         The second pass (:meth:`_iter_rows`) is over the list this produced.
         """
-        task, _, _, raw_name, layout = scope
+        task, _, _, raw_name, layout, _ = scope
         pipeline = self._pipeline
         combos = pipeline.iter(list(layout.key_fields), **self._iter_state(scope))
         # the tasks that show one row per recording skip recordings that were never acquired
@@ -1957,11 +2385,13 @@ class PipelineFrame(EelbrainFrame):
 
     def _iter_state(self, scope: tuple) -> dict[str, str]:
         """State every row of the table is resolved under, besides its key fields."""
-        task, epoch_rejection, epoch_name, raw_name, _ = scope
+        task, epoch_rejection, epoch_name, raw_name, _, mri_name = scope
         if task.name == 'epoch_rej':
             return {'raw': raw_name, 'epoch': epoch_name, 'epoch_rejection': epoch_rejection}
         elif task.name == 'coreg':
-            return {'raw': 'raw'}
+            return {'raw': 'raw', 'mri': mri_name}
+        elif task.name == 'mri':
+            return {'mri': mri_name}
         return {}
 
     def _iter_rows(
@@ -1990,7 +2420,7 @@ class PipelineFrame(EelbrainFrame):
         combos
             Rows to resolve, as :meth:`_iter_combos` yielded them.
         """
-        task, epoch_rejection, _, raw_name, layout = scope
+        task, epoch_rejection, _, raw_name, layout, _ = scope
         pipeline = self._pipeline
         constants = self._iter_state(scope)
         bulk_choice = None  # set once the user ticks "Apply to all" in the stale-ICA dialog
@@ -1998,10 +2428,10 @@ class PipelineFrame(EelbrainFrame):
             for combo in _timed_rows(combos, pipeline._log, task.name):
                 if token is not self._refresh_token:
                     return
-                if combo != (COMMON_BRAIN_ROW,):
-                    pipeline.set(**constants, **dict(zip(layout.key_fields, combo)))
                 spec = error = None
                 try:
+                    if combo != (COMMON_BRAIN_ROW,):
+                        pipeline.set(**constants, **dict(zip(layout.key_fields, combo)))
                     if task.name == 'bad_chs':
                         source_name = pipeline._raw.root_source_name(raw_name)
                         bads_ctx = pipeline._resolve_derivative(raw_bad_channels_input_name(source_name))
@@ -2052,18 +2482,19 @@ class PipelineFrame(EelbrainFrame):
 
                     elif task.name == 'mri':
                         is_common_brain = combo == (COMMON_BRAIN_ROW,)
-                        mrisubject = pipeline.get('common_brain' if is_common_brain else 'mrisubject')
+                        mrisubject = pipeline.get('common_brain') if is_common_brain else pipeline._mrisubject()  # raises for a subject the mri mapping omits
                         mri_dir = pipeline.root / MRI_SDIR / mrisubject
-                        if not (mri_dir / 'surf' / 'lh.white').exists():
-                            status = COMMON_BRAIN_MISSING if is_common_brain else task.missing_status
-                        elif not is_common_brain and is_fake_mri(mri_dir):
-                            status = 'template'
+                        has_surfaces = (mri_dir / 'surf' / 'lh.white').exists()
+                        if is_common_brain:
+                            status = task.done_status if has_surfaces else COMMON_BRAIN_MISSING
+                        elif is_fake_mri(mri_dir):
+                            status = 'template' if has_surfaces else task.cfg_status
                         else:
-                            status = task.done_status
+                            status = task.done_status if has_surfaces else task.missing_status
                         row = (*combo, mrisubject, status)
 
                     elif task.name == 'coreg':
-                        mrisubject = pipeline.get('mrisubject')
+                        mrisubject = pipeline._mrisubject()  # raises for a subject the mri mapping omits
                         trans_ctx = pipeline._resolve_derivative('trans-input')
                         has_trans = trans_ctx.node.exists(trans_ctx)
                         row = (*combo, mrisubject, task.done_status if has_trans else task.missing_status)

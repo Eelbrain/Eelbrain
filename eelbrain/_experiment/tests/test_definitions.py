@@ -6,14 +6,17 @@ import pytest
 from eelbrain._data_obj import Dataset, Factor, Interaction, Var
 from eelbrain._experiment.configuration import Configuration, ConfigurationError, find_dependent_epochs, find_epoch_vars, find_epochs_vars, sequence_arg
 from eelbrain._experiment.derivative_cache import DerivativeRegistry
+from eelbrain._experiment.groups import Group, SubGroup, assemble_groups
+from eelbrain._experiment.pipeline import Pipeline
 from eelbrain._experiment.preprocessing import RawApplyICA, RawFilter, RawICA, RawMaxwell, RawPipeGraph, RawReReference, RawSource, assemble_raw_pipes
+from eelbrain._experiment.source import MinimumNormInverseSolution
 from eelbrain._experiment.statistics import config as test_def
 from eelbrain._experiment.variable_def import EvalVar, GroupVar, LabelVar, Variables, _find_unresolvable_columns
 from eelbrain.testing import TempDir
 
 
 class ExampleConfiguration(Configuration):
-    DICT_ATTRS = ('a', 'b')
+    CACHE_ATTRS = ('a', 'b')
 
     def __init__(self, a, b):
         self.a = a
@@ -21,15 +24,15 @@ class ExampleConfiguration(Configuration):
 
 
 class ExampleSequenceConfiguration(Configuration):
-    DICT_ATTRS = ('items',)
+    CACHE_ATTRS = ('items',)
 
     def __init__(self, items):
         self.items = sequence_arg('items', items, str, sequence_type=list)
 
 
 class ExampleDefaultConfiguration(Configuration):
-    DICT_ATTRS = ('a', 'b')
-    DICT_DEFAULTS = {'b': False}
+    CACHE_ATTRS = ('a', 'b')
+    CACHE_DEFAULTS = {'b': False}
 
     def __init__(self, a, b=False):
         self.a = a
@@ -65,6 +68,10 @@ def test_sequence_arg():
     assert sequence_arg('sequence', ('a', 'b'), str) == ('a', 'b')
     assert sequence_arg('sequence', [1, 2], int) == (1, 2)
     assert sequence_arg('sequence', (1, 2), int) == (1, 2)
+    # unordered input is sorted
+    assert sequence_arg('sequence', {'b', 'a'}) == ('a', 'b')
+    assert sequence_arg('sequence', frozenset({2, 1}), int, sequence_type=list) == [1, 2]
+    assert sequence_arg('sequence', {'b', 'a'}, sequence_type=frozenset) == frozenset({'a', 'b'})
     # wrong type
     with pytest.raises(TypeError):
         sequence_arg('sequence', 1.5, int)
@@ -72,34 +79,33 @@ def test_sequence_arg():
         sequence_arg('sequence', ['a', 2], str)
     with pytest.raises(TypeError):
         sequence_arg('sequence', (1, 'b'), int)
+    with pytest.raises(TypeError):  # a mapping is not a sequence
+        sequence_arg('sequence', {'a': 1})
 
 
 def test_config_base():
     config = ExampleConfiguration('x', 1)
-    assert config._as_dict() == {'type': 'ExampleConfiguration', 'a': 'x', 'b': 1}
-    assert config == ExampleConfiguration('x', 1)
-    assert config != ExampleConfiguration('x', 2)
-    assert config == {'type': 'ExampleConfiguration', 'a': 'x', 'b': 1}
+    assert config._cache_form_() == {'type': 'ExampleConfiguration', 'a': 'x', 'b': 1}
+    assert config._cache_form_() == ExampleConfiguration('x', 1)._cache_form_()
+    assert config._cache_form_() != ExampleConfiguration('x', 2)._cache_form_()
 
 
 def test_config_defaults():
-    "DICT_DEFAULTS entries are omitted from _as_dict() so that adding a field does not invalidate caches"
+    "CACHE_DEFAULTS entries are omitted from _cache_form_() so that adding a field does not invalidate caches"
     default = ExampleDefaultConfiguration('x')
-    assert default._as_dict() == {'type': 'ExampleDefaultConfiguration', 'a': 'x'}
-    # a config predating the field compares equal to one that leaves it at its default
-    assert default == {'type': 'ExampleDefaultConfiguration', 'a': 'x'}
-    assert default == ExampleDefaultConfiguration('x', False)
+    assert default._cache_form_() == {'type': 'ExampleDefaultConfiguration', 'a': 'x'}
+    assert default._cache_form_() == ExampleDefaultConfiguration('x', False)._cache_form_()
 
     non_default = ExampleDefaultConfiguration('x', True)
-    assert non_default._as_dict() == {'type': 'ExampleDefaultConfiguration', 'a': 'x', 'b': True}
-    assert non_default != default
+    assert non_default._cache_form_() == {'type': 'ExampleDefaultConfiguration', 'a': 'x', 'b': True}
+    assert non_default._cache_form_() != default._cache_form_()
 
 
 def test_config_normalization():
     config = ExampleSequenceConfiguration('x')
     assert config.items == ['x']
-    assert config._as_dict() == {'type': 'ExampleSequenceConfiguration', 'items': ['x']}
-    assert config == ExampleSequenceConfiguration(['x'])
+    assert config._cache_form_() == {'type': 'ExampleSequenceConfiguration', 'items': ['x']}
+    assert config._cache_form_() == ExampleSequenceConfiguration(['x'])._cache_form_()
 
 
 def test_config_canonicalization_and_variables():
@@ -111,7 +117,7 @@ def test_config_canonicalization_and_variables():
     assert canonical == {'vars': {'x': {'type': 'EvalVar', 'task': 'task-a', 'code': 'a + b'}}}
 
     test = test_def.ANOVA('x*subject', vars={'x': EvalVar('a + b', task='task-a')})
-    canonical_test = registry.canonicalize(test._as_dict())
+    canonical_test = registry.canonicalize(test._cache_form_())
     assert canonical_test['vars'] == {'x': {'type': 'EvalVar', 'task': 'task-a', 'code': 'a + b'}}
 
 
@@ -125,14 +131,125 @@ def test_canonicalize_data_objects():
     assert registry.canonicalize(Interaction([Factor(['a', 'b']), Factor(['x', 'y'])])) == [['a', 'x'], ['b', 'y']]
 
 
+def test_groups(tmp_path):
+    "Groups defined through subject lists and participants.tsv expressions"
+    subjects = {'01', '02', '03', '04'}
+    # no participants.tsv is needed for groups defined through subject lists
+    groups = assemble_groups({'a': ['02', '01'], 'b': SubGroup('a', ['01']), 'c': {'exclude': '04'}}, subjects, tmp_path)
+    assert groups == {'a': ('01', '02'), 'b': ('02',), 'c': ('01', '02', '03'), 'all': ('01', '02', '03', '04')}
+    with pytest.raises(ConfigurationError, match='does not exist'):
+        assemble_groups({'right': Group("hand == 'R'")}, subjects, tmp_path)
+
+    # byte order mark, n/a values, unsorted rows, and a participant that is not an experiment subject
+    rows = [
+        'participant_id\tage\tsex\thand\tpatient',
+        'sub-02\t35\tF\tR\tTrue',
+        'sub-01\t25\tM\tR\tFalse',
+        'sub-03\tn/a\tF\tL\tTrue',
+        'sub-04\t45\tn/a\tn/a\tFalse',
+        'sub-emptyroom\tn/a\tn/a\tn/a\tFalse',
+    ]
+    (tmp_path / 'participants.tsv').write_text('\n'.join(rows) + '\n', encoding='utf-8-sig')
+    groups = assemble_groups({
+        'right': Group("hand == 'R'"),
+        'right-1': SubGroup('right', ['01']),
+        'not-right': "hand != 'R'",
+        'older': "age > 30",
+        'older-female': "(age > 30) & (sex == 'F')",
+        'patient': "patient",
+        'listed': ['03', '01'],
+    }, subjects, tmp_path)
+    assert groups == {
+        'right': ('01', '02'),
+        'right-1': ('02',),
+        'not-right': ('03', '04'),
+        'older': ('02', '04'),
+        'older-female': ('02',),
+        'patient': ('02', '03'),
+        'listed': ('01', '03'),
+        'all': ('01', '02', '03', '04'),
+    }
+    assert repr(Group("hand == 'R'")) == 'Group("hand == \'R\'")'
+
+    # invalid expressions
+    with pytest.raises(ConfigurationError, match="can't evaluate"):
+        assemble_groups({'bad': "handedness == 'R'"}, subjects, tmp_path)
+    with pytest.raises(ConfigurationError, match="boolean"):
+        assemble_groups({'bad': "age"}, subjects, tmp_path)
+    with pytest.raises(ConfigurationError, match=r"Group\(\['01'\]\)"):
+        assemble_groups({'bad': "01"}, subjects, tmp_path)
+    # subject without participants.tsv entry
+    with pytest.raises(ConfigurationError, match="no entry for 05"):
+        assemble_groups({'right': "hand == 'R'"}, {*subjects, '05'}, tmp_path)
+    assert assemble_groups({'listed': ['05']}, {*subjects, '05'}, tmp_path)['listed'] == ('05',)
+
+    # a subject column in participants.tsv is not replaced with the subject names
+    rows = ['participant_id\tsubject', 'sub-01\tx', 'sub-02\ty', 'sub-03\tx', 'sub-04\ty']
+    (tmp_path / 'participants.tsv').write_text('\n'.join(rows) + '\n')
+    assert assemble_groups({'x': "subject == 'x'"}, subjects, tmp_path)['x'] == ('01', '03')
+    # more than one entry for a subject
+    (tmp_path / 'participants.tsv').write_text('\n'.join([*rows, 'sub-03\ty']) + '\n')
+    with pytest.raises(ConfigurationError, match="more than one entry for 03"):
+        assemble_groups({'x': "subject == 'x'"}, subjects, tmp_path)
+
+
 def test_vardef_semantic_identity():
-    assert EvalVar('a + b', task='task-a') != EvalVar('a + b', task='task-b')
-    assert GroupVar(('g1', 'g2'), task='task-a') != GroupVar(('g1', 'g2'), task='task-b')
+    assert EvalVar('a + b', task='task-a')._cache_form_() != EvalVar('a + b', task='task-b')._cache_form_()
+    assert GroupVar(('g1', 'g2'), task='task-a')._cache_form_() != GroupVar(('g1', 'g2'), task='task-b')._cache_form_()
 
     compact = LabelVar('value', {(1, 2): 'target'}, task='task-a')
     expanded = LabelVar('value', {1: 'target', 2: 'target'}, task='task-a')
-    assert compact == expanded
-    assert compact != LabelVar('value', {1: 'target', 2: 'target'}, task='task-b')
+    assert compact._cache_form_() == expanded._cache_form_()
+    assert compact._cache_form_() != LabelVar('value', {1: 'target', 2: 'target'}, task='task-b')._cache_form_()
+
+
+def test_labelvar_key_type():
+    "Keys are matched against the source as the data provides it, numeric or categorial"
+    variables = Variables({
+        'side': LabelVar('value', {(1, 3): 'left', (2, 4): 'right'}),
+        'weight': LabelVar('value', {1: 0.5, '2': 1.5}),
+    })
+    # a 'value' column from a BIDS events file can be a Factor; int keys spell its labels
+    events = Dataset({'value': Factor(['1', '2', '3', 'n/a'])})
+    variables.resolve(events, input_events=True)
+    assert list(events['side']) == ['left', 'right', 'left', '']
+    assert list(events['weight']) == [0.5, 1.5, 0, 0]
+    # ... and str keys match a numeric source
+    events = Dataset({'value': Var([1, 2, 3, 5])})
+    variables.resolve(events, input_events=True)
+    assert list(events['side']) == ['left', 'right', 'left', '']
+    assert list(events['weight']) == [0.5, 1.5, 0, 0]
+    # an integral float key spells the integer label
+    events = Dataset({
+        'value': Factor(['1', '2']),
+        'score': Factor(['1.5', '2']),
+    })
+    Variables({
+        'side': LabelVar('value', {1.: 'left'}),
+        'high': LabelVar('score', {1.5: 'no', 2: 'yes'}),
+    }).resolve(events, input_events=True)
+    assert list(events['side']) == ['left', '']
+    assert list(events['high']) == ['no', 'yes']
+    # missing values (n/a) in a numeric source are NaN
+    events = Dataset({
+        'value': Var([1, float('nan')]),
+    })
+    Variables({
+        'side': LabelVar('value', {1: 'left', 'nan': 'n/a'}),
+        'weight': LabelVar('value', {float('nan'): -1.}),
+    }).resolve(events, input_events=True)
+    assert list(events['side']) == ['left', 'n/a']
+    assert list(events['weight']) == [0, -1]
+    # keys that collide once converted to the source's type are rejected, even with the same target
+    with pytest.raises(ConfigurationError, match="label '1'"):
+        Variables({'side': LabelVar('value', {1: 'left', '1': 'left'})}).resolve(Dataset({'value': Factor(['1', '2'])}), input_events=True)
+    with pytest.raises(ConfigurationError, match="value 1.0"):
+        Variables({'side': LabelVar('value', {1: 'left', '1': 'right'})}).resolve(Dataset({'value': Var([1, 2])}), input_events=True)
+    with pytest.raises(ConfigurationError, match="value nan"):
+        Variables({'weight': LabelVar('value', {float('nan'): -1., 'nan': -1.})}).resolve(Dataset({'value': Var([1, 2])}), input_events=True)
+    # a key that can not be a number is reported rather than silently falling through to the default
+    with pytest.raises(ConfigurationError, match="'left'"):
+        Variables({'side': LabelVar('value', {'left': 'l'})}).resolve(Dataset({'value': Var([1, 2])}), input_events=True)
 
 
 def test_reserved_variable_names():
@@ -336,7 +453,7 @@ def test_resolve_task():
 
 def test_raw_pipe_semantic_dict():
     pipe = RawFilter('raw', 1, 40, n_jobs=2, method='iir')
-    assert pipe._as_dict() == {
+    assert pipe._cache_form_() == {
         'type': 'RawFilter',
         'source': 'raw',
         'l_freq': 1,
@@ -344,11 +461,14 @@ def test_raw_pipe_semantic_dict():
         'n_jobs': 2,
         'kwargs': {'method': 'iir'},
     }
-    assert 'name' not in pipe._as_dict()
+    assert 'name' not in pipe._cache_form_()
 
     ica = RawICA('raw', 'task-a')
     assert ica.task == ('task-a',)
-    assert ica._as_dict()['task'] == ('task-a',)
+    assert ica._cache_form_()['task'] == ('task-a',)
+    # the per_task default is omitted, so that existing ICA manifests stay valid
+    assert 'per_task' not in ica._cache_form_()
+    assert RawICA('raw', per_task=True)._cache_form_()['per_task'] is True
 
     reref = RawReReference('raw', ['A1', 'A2'], add='EXG1', drop='EXG8')
     assert reref.reference == ['A1', 'A2']
@@ -361,12 +481,12 @@ def test_epoch_rejection_semantic_dict():
     rej = ManualRejection(interpolation=False)
     assert isinstance(rej, EpochRejection)
     assert rej.interpolation is False
-    assert rej._as_dict() == {'type': 'ManualRejection', 'interpolation': False}
+    assert rej._cache_form_() == {'type': 'ManualRejection', 'interpolation': False}
     assert ManualRejection().interpolation is True
 
     auto = ChannelModelRejection(max_interpolate=3, score_threshold=1e-4, raw='1-40')
     assert isinstance(auto, EpochRejection)
-    assert auto._as_dict() == {
+    assert auto._cache_form_() == {
         'type': 'ChannelModelRejection', 'interpolation': True, 'fit_threshold': 50e-6,
         'score_threshold': 1e-4, 'max_interpolate': 3, 'raw': '1-40', 'continuous': 5.,
         'window': 1.0, 'hop': 0.5, 'min_duration': 0.1, 'merge_gap': None,
@@ -382,7 +502,7 @@ def test_reference_prepare_source_data():
     from eelbrain._experiment.preprocessing import Reference
     mne.set_log_level('ERROR')
 
-    montage = mne.channels.make_standard_montage('standard_1020')
+    montage = mne.channels.make_standard_montage('colin27_1020')
     info = mne.create_info(['Fz', 'Pz', 'C3', 'C4'], 200., 'eeg')  # Cz absent
     raw = mne.io.RawArray(np.zeros((4, 200)), info)
     raw.set_montage(montage)
@@ -467,3 +587,35 @@ def test_raw_configurations():
     }, ('sample1', 'sample2'))
     assert raw['ica'].task == ('sample1',)
     assert raw['ica']._concatenate_runs is True
+
+    # per_task: one ICA per task, so multiple tasks need no RawMaxwell step; runs follow the usual rule
+    raw = assemble_raw_pipes({
+        'raw': RawSource(),
+        'ica': RawICA('raw', per_task=True),
+    }, ('sample1', 'sample2'))
+    assert raw['ica'].task == ('sample1', 'sample2')
+    assert raw['ica']._concatenate_runs is False
+    assert raw['ica'].ica_key_fields() == ('subject', 'session', 'task', 'acquisition', 'run')
+    raw = assemble_raw_pipes({
+        'raw': RawSource(),
+        'maxwell': RawMaxwell('raw'),
+        'ica': RawICA('maxwell', per_task=True),
+    }, ('sample1', 'sample2'))
+    assert raw['ica']._concatenate_runs is True
+    assert raw['ica'].ica_key_fields() == ('subject', 'session', 'task', 'acquisition')
+    # per_task decomposes every task separately, so it can not be combined with a task selection
+    with pytest.raises(ConfigurationError, match='per_task'):
+        RawICA('raw', 'sample1', per_task=True)
+
+
+def test_inv_str():
+    "The inv string always includes the depth; an omitted depth is parsed as 0"
+    assert Pipeline.inv_str('fixed', 6, 'MNE') == 'fixed-6-MNE-0'
+    assert Pipeline.inv_str('fixed', 6, 'MNE', depth=0.8) == 'fixed-6-MNE-0.8'
+    assert Pipeline.inv_str('free', 0, 'dSPM', depth=1, pick_normal=True) == 'free-dSPM-1-pick_normal'
+    assert Pipeline.inv_str(0.2, 3, 'sLORETA', depth=0.5) == 'loose.2-3-sLORETA-0.5'
+    for inv in ['fixed-6-MNE-0', 'fixed-6-MNE-0.8', 'vec-3-dSPM-0.2', 'free-dSPM-1-pick_normal', 'loose.2-3-sLORETA-0.5']:
+        assert Pipeline._eval_inv(inv) == inv
+    assert Pipeline._eval_inv('fixed-6-MNE') == 'fixed-6-MNE-0'
+    assert MinimumNormInverseSolution._from_string('fixed-6-MNE-0.8').depth == 0.8
+    assert MinimumNormInverseSolution._from_string('fixed-6-MNE').depth == 0

@@ -63,9 +63,6 @@ class EelbrainWindow:
     def OnUpdateUISaveAs(self, event: wx.UpdateUIEvent) -> None:
         event.Enable(False)
 
-    def OnUpdateUISetLayout(self, event: wx.UpdateUIEvent) -> None:
-        event.Enable(False)
-
     def OnUpdateUISetMarkedChannels(self, event: wx.UpdateUIEvent) -> None:
         event.Enable(False)
 
@@ -131,9 +128,6 @@ class NavigableFrame:
     def OnUpdateUIForward(self, event: wx.UpdateUIEvent) -> None:
         event.Enable(self.CanForward())
 
-    def OnUpdateUISetLayout(self, event: wx.UpdateUIEvent) -> None:
-        event.Enable(True)
-
     def OnUpdateUISetVLim(self, event: wx.UpdateUIEvent) -> None:
         event.Enable(True)
 
@@ -187,9 +181,6 @@ class EelbrainFrame(wx.Frame, EelbrainWindow):
         raise RuntimeError(str(self))
 
     def OnSetVLim(self, event: wx.CommandEvent) -> None:
-        raise RuntimeError(str(self))
-
-    def OnSetLayout(self, event: wx.CommandEvent) -> None:
         raise RuntimeError(str(self))
 
     def OnSetMarkedChannels(self, event: wx.CommandEvent) -> None:

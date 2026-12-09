@@ -1,17 +1,20 @@
 # Author: Christian Brodbeck <christianbrodbeck@nyu.edu>
 from os.path import join
+from unittest.mock import patch
 
 import mne
 from numpy.testing import assert_array_equal
 import numpy as np
 import pytest
+import wx
 
 from eelbrain import gui, load, save, set_log_level
 from eelbrain._data_obj import Dataset, Datalist, Var
 from eelbrain._info import INTERPOLATE_WINDOWS
 from eelbrain._meeg import BadChannelWindow
 from eelbrain.testing import TempDir, gui_test, requires_mne_testing_data
-from eelbrain._wxgui.select_epochs import Document, Model
+from eelbrain._wxgui._ch_types import ch_type_scale
+from eelbrain._wxgui.select_epochs import Document, LayoutDialog, LongLayoutDialog, Model
 
 
 @gui_test
@@ -133,12 +136,39 @@ def test_select_epochs():
     epoch_h = frame._case_axes[0].get_position().height
     topo_h = frame._topo_axes[0].get_position().height
     assert abs(topo_h - epoch_h) < 0.02  # topomap as tall as an epoch cell
-    background = frame.canvas._background
+    blitter = frame.figure._eelbrain_blitter
+    background = blitter._background
     frame.OnForward(None)
-    assert frame.canvas._background is not background
-    background = frame.canvas._background
+    assert blitter._background is not background
+    background = blitter._background
     frame.SetVLim(1e-12)
-    assert frame.canvas._background is not background
+    assert blitter._background is not background
+
+    # one dialog for the page layout and the y-axis limits; it starts from the current limit
+    ch_type = frame.doc.ch_type_names[0]
+    scale = ch_type_scale(ch_type)[1]
+
+    def show_modal(dlg):
+        assert dlg.vlim_sizer.GetVLims() == {ch_type: pytest.approx(1e-12)}
+        dlg.vlim_sizer._rows[0][1].SetValue(f'{2e-12 * scale:g}')
+        dlg.OnOk(wx.CommandEvent(wx.wxEVT_BUTTON, wx.ID_OK))
+        return wx.ID_OK
+
+    with patch.object(LayoutDialog, 'ShowModal', show_modal):
+        frame.OnSetVLim(None)
+    assert frame._case_plots[0].ax.get_ylim() == pytest.approx((-2e-12, 2e-12))
+    assert frame._current_page_i == 1  # same layout: stay on the page
+
+    def show_modal(dlg):
+        dlg.text.SetValue('2 3')
+        dlg.OnOk(wx.CommandEvent(wx.wxEVT_BUTTON, wx.ID_OK))
+        return wx.ID_OK
+
+    with patch.object(LayoutDialog, 'ShowModal', show_modal):
+        frame.OnSetVLim(None)
+    assert (frame._rows, frame._columns) == (2, 3)
+    assert frame._current_page_i == 0  # new layout: back to the first page
+    assert frame._case_plots[0].ax.get_ylim() == pytest.approx((-2e-12, 2e-12))
 
     # read-only mode
     ro_path = join(tempdir, 'rej_ro.pickle')
@@ -164,7 +194,7 @@ def _variable_length_ds():
         info = mne.create_info(ch_names, sfreq, 'eeg')
         data = rng.standard_normal((1, len(ch_names), n_times)) * 1e-5
         epochs = mne.EpochsArray(data, info, tmin=-0.1, verbose='error')
-        epochs.set_montage('standard_1020')
+        epochs.set_montage('colin27_1020')
         return epochs
 
     epochs_list = [make_epoch(300), make_epoch(400)]  # 3 s and 4 s
@@ -253,3 +283,35 @@ def test_select_epochs_long():
 
     frame.OnForward(None)
     assert frame.CanBackward()
+
+    # one dialog for the page layout and the y-axis limits
+    def show_modal(dlg):
+        assert not dlg.vlim_sizer.auto_ctrl.IsShown()  # single channel type: fixed limits only
+        dlg.vlim_sizer._rows[0][1].SetValue('20')
+        dlg.OnOk(wx.CommandEvent(wx.wxEVT_BUTTON, wx.ID_OK))
+        return wx.ID_OK
+
+    with patch.object(LongLayoutDialog, 'ShowModal', show_modal):
+        frame.OnSetVLim(None)
+    assert frame._type_display_vlims == {'eeg': pytest.approx(2e-5)}
+    assert frame._case_plots[0].ax.get_ylim() == pytest.approx((-2e-5, 2e-5))
+    assert frame._current_page_i == 1  # same layout: stay on the page
+
+    def show_modal(dlg):
+        dlg.seconds_ctrl.SetValue('2')
+        dlg.OnOk(wx.CommandEvent(wx.wxEVT_BUTTON, wx.ID_OK))
+        return wx.ID_OK
+
+    with patch.object(LongLayoutDialog, 'ShowModal', show_modal):
+        frame.OnSetVLim(None)
+    assert frame._seconds_per_row == 2
+    assert frame._current_page_i == 0  # new layout: back to the first page
+    assert frame._type_display_vlims == {'eeg': pytest.approx(2e-5)}
+
+    # multiple channel types: limits can be automatic
+    type_scales = {ch_type: ch_type_scale(ch_type) for ch_type in ('mag', 'grad')}
+    dlg = LayoutDialog(frame, 5, 7, True, type_scales, {'mag': 1e-12, 'grad': 2e-11}, True)
+    assert dlg.vlim_sizer.auto_ctrl.IsShown()
+    assert dlg.vlim_sizer.GetAuto()
+    assert dlg.vlim_sizer.GetVLims() == {'mag': pytest.approx(1e-12), 'grad': pytest.approx(2e-11)}
+    dlg.Destroy()

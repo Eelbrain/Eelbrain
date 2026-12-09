@@ -30,15 +30,15 @@ import pandas as pd
 from ..._exceptions import DataError
 from ..derivative_cache import (
     ALLOW_PROTECTED_OVERWRITE, ArtifactManifest, CachePolicy, Dependency, Derivative, UncachedDerivative,
-    JobProvenance, Request, Input, MANIFEST_SCHEMA_VERSION, ProtectedArtifactError, UnverifiableArtifactError,
-    compare_manifests, file_fingerprint,
+    JobProvenance, Request, Input, ProtectedArtifactError, UnverifiableArtifactError,
+    compare_manifests, dependency_difference, file_fingerprint,
 )
 from ..logging import find_difference, format_difference_path
 from ..exceptions import FileMissingError, ICAMissingError
 from ..pathing import bids_path, DERIV_DIR
 from .job import ICAJob
 from .config import (
-    MNE_VERBOSITY, RawPipeGraph, RawSource, CachedRawPipe, RawICA, RawApplyICA, RawMaxwell, find_chpi,
+    LEGACY_MONTAGE_NAMES, MNE_VERBOSITY, RawPipeGraph, RawSource, CachedRawPipe, RawICA, RawApplyICA, RawMaxwell, find_chpi,
     raw_node_name, raw_bad_channels_input_name, raw_input_name, ica_input_name,
 )
 
@@ -414,6 +414,11 @@ class RawSourceInput(Input[mne.io.BaseRaw]):
                 fp['coordsystem'] = file_fingerprint(ctx.root, coord_path)
         return fp
 
+    def normalize_stored_fingerprint(self, fingerprint: dict[str, Any]) -> None:
+        montage = fingerprint['pipe']['montage']  # None, a montage name, or a Sensor form for a DigMontage
+        if isinstance(montage, str) and montage in LEGACY_MONTAGE_NAMES:  # recorded before the configuration was updated for MNE 1.13
+            fingerprint['pipe']['montage'] = LEGACY_MONTAGE_NAMES[montage]
+
     def load(self, ctx: Request) -> mne.io.BaseRaw:
         return self._load_raw(ctx, ctx.view_options['preload'])
 
@@ -609,7 +614,6 @@ class ICAInput(Input[mne.preprocessing.ICA]):
     # cache only mirrors a provenance manifest for it and never overwrites it silently.
     cache_policy = CachePolicy.EXTERNAL
     cache_log_level = logging.INFO
-    key_fields = ('subject', 'session', 'acquisition', 'run')
     version = 1
 
     def __init__(
@@ -625,10 +629,9 @@ class ICAInput(Input[mne.preprocessing.ICA]):
         self.pipe = pipe
         self._recordings = recordings
         self._runs = runs or ['']
-        # When runs are concatenated, the ICA spans every run, so it is cached
-        # per subject/session/acquisition rather than per run.
-        if pipe._concatenate_runs:
-            self.key_fields = ('subject', 'session', 'acquisition')
+        # One ICA per task with per_task; when runs are concatenated, the ICA spans
+        # every run, so it is cached per subject/session/acquisition rather than per run.
+        self.key_fields = pipe.ica_key_fields()
 
     def path(self, ctx: Request) -> Path:
         return self.pipe.path(ctx)
@@ -636,13 +639,17 @@ class ICAInput(Input[mne.preprocessing.ICA]):
     def _load_value(self, ctx: Request) -> mne.preprocessing.ICA:
         return self.pipe._load_ica(ctx)
 
-    def _source_states(self, ctx: Request, tasks: Sequence[str]) -> list[dict[str, str]]:
+    def _source_states(self, ctx: Request, tasks: Sequence[str] = None) -> list[dict[str, str]]:
         """Existing source ``{'task', 'run'}`` states for the current subject/session/acquisition.
 
         Runs are included only when the ICA step concatenates runs (after
         :class:`RawMaxwell`); otherwise the current run is used. Combinations
         without a recording for the current subject/session/acquisition are skipped.
+        ``tasks`` defaults to the tasks the ICA is estimated from
+        (:meth:`RawICA.fit_tasks`: the current task with ``per_task``).
         """
+        if tasks is None:
+            tasks = self.pipe.fit_tasks(ctx)
         subject = ctx.state['subject']
         session = ctx.state.get('session') or ''
         acquisition = ctx.state.get('acquisition') or ''
@@ -662,14 +669,14 @@ class ICAInput(Input[mne.preprocessing.ICA]):
     def _load_bad_channels(self, ctx: Request) -> list[str]:
         bads = set()
         source_raw = raw_node_name(self.pipe.source)
-        for state in self._source_states(ctx, self.pipe.task):
+        for state in self._source_states(ctx):
             bads.update(ctx.load(source_raw, state=state, options={'noise': False}, view='bads'))
         return sorted(bads)
 
     def load_concatenated_source_raw(
             self,
             ctx: Request,
-            tasks: tuple[str, ...],
+            tasks: Sequence[str] = None,
             preload: bool = True,
     ) -> mne.io.BaseRaw:
         """Load the source recordings of ``tasks`` concatenated into one raw
@@ -679,7 +686,8 @@ class ICAInput(Input[mne.preprocessing.ICA]):
         ctx
             Resolved request for this ICA.
         tasks
-            Tasks whose recordings to concatenate.
+            Tasks whose recordings to concatenate (default: the tasks the ICA
+            is estimated from, see :meth:`RawICA.fit_tasks`).
         preload
             Load the data into memory. With ``False``, cached recordings stay
             file-backed, so that a consumer that decimates (e.g. the component
@@ -718,7 +726,7 @@ class ICAInput(Input[mne.preprocessing.ICA]):
             field = self._format_pipe_setting(path)
             return f"The ICA step {self.raw_name!r} changed ({field}: {old!r} -> {new!r})."
 
-        diff = find_difference(previous.dependencies, current.dependencies, strip_quick=True)
+        diff = dependency_difference(previous.dependencies, current.dependencies)
         if diff is not None:
             path, old, new = diff
             dep = path[0]
@@ -787,35 +795,6 @@ class ICAInput(Input[mne.preprocessing.ICA]):
             parts = parts[1:] or [parts[0]]
         return format_difference_path(tuple(parts))
 
-    def _build_manifest(
-            self,
-            ctx: Request,
-            dependencies: dict[str, Any],
-            fingerprint: dict[str, Any] | None = None,
-    ) -> ArtifactManifest:
-        """Manifest for this request with the given fingerprints.
-
-        Validity checks pass the current dependency fingerprints
-        (``ctx.dependency_fingerprints()``) to compare against the stored
-        manifest; :meth:`save_result` passes the :meth:`JobSpec.make_job`
-        snapshot so the result is filed under the inputs it was computed from.
-        The node ``fingerprint`` defaults to the current one, with the same
-        snapshot override for :meth:`save_result`.
-        """
-        resolve_state, resolve_options = ctx._resolve_context()
-        return ArtifactManifest(
-            schema_version=MANIFEST_SCHEMA_VERSION,
-            derivative=self.name,
-            derivative_version=self.version,
-            key=ctx.key(),
-            fingerprint=ctx.registry.canonicalize(self.fingerprint(ctx)) if fingerprint is None else fingerprint,
-            dependencies=dependencies,
-            cache_policy=self.cache_policy.value,
-            software={'eelbrain_cache_schema': str(MANIFEST_SCHEMA_VERSION), 'mne': mne.__version__},
-            resolve_state=resolve_state,
-            resolve_options=resolve_options,
-        )
-
     def _manifests(self, ctx: Request) -> tuple[ArtifactManifest | None, ArtifactManifest]:
         """The manifest stored for this ICA file, and the one the current inputs describe.
 
@@ -825,7 +804,8 @@ class ICAInput(Input[mne.preprocessing.ICA]):
             Resolved request for this ICA.
         """
         previous = ctx._manifest()
-        return previous, self._build_manifest(ctx, ctx.dependency_fingerprints(previous.dependencies if previous else None))
+        dependencies = ctx.dependency_fingerprints(previous.dependencies if previous else None)
+        return previous, ctx._current_manifest(ctx.current_fingerprint(), dependencies)
 
     def is_valid(self, ctx: Request) -> bool:
         if not self.path(ctx).exists():
@@ -834,7 +814,7 @@ class ICAInput(Input[mne.preprocessing.ICA]):
 
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
         deps = []
-        for i, state in enumerate(self._source_states(ctx, self.pipe.task)):
+        for i, state in enumerate(self._source_states(ctx)):
             deps.append(Dependency(
                 raw_node_name(self.pipe.source),
                 label=f'source-{i}:raw',
@@ -891,7 +871,7 @@ class ICAInput(Input[mne.preprocessing.ICA]):
         if view == 'status':
             if self.path(ctx).exists():
                 return 'ok'
-            if self._source_states(ctx, self.pipe.task):
+            if self._source_states(ctx):
                 return 'missing-ica'
             return 'missing-raw'
         return super().load_view(ctx, view)
@@ -930,7 +910,7 @@ class ICAInput(Input[mne.preprocessing.ICA]):
             Resolved request for this ICA.
         """
         self._check_protected(ctx)
-        raw = self.load_concatenated_source_raw(ctx, self.pipe.task)
+        raw = self.load_concatenated_source_raw(ctx)
         kwargs, fit_kwargs = self.pipe._ica_kwargs()
         return ICAJob(raw, kwargs, fit_kwargs)
 
@@ -951,9 +931,9 @@ class ICAInput(Input[mne.preprocessing.ICA]):
         path.parent.mkdir(parents=True, exist_ok=True)
         result.save(path, overwrite=True)
         # The fit ran on the snapshot inputs, so the manifest records the snapshot
-        # fingerprint; 'exists' describes the artifact itself, just written.
+        # fingerprint and dependencies; 'exists' describes the artifact itself, just written.
         fingerprint = {**provenance.fingerprint, 'exists': True}
-        ctx.registry.write_manifest(ctx.manifest_path, self._build_manifest(ctx, provenance.dependencies, fingerprint))
+        ctx.registry.write_manifest(ctx.manifest_path, ctx._current_manifest(fingerprint, provenance.dependencies))
         # Reload without the validity check of load(): when the inputs changed during
         # the fit, the manifest just written is deliberately stale by current inputs.
         return self._load_value(ctx)
@@ -1010,7 +990,7 @@ class RawDerivative(Derivative[mne.io.BaseRaw]):
                     options={'noise': True},
                     label=f'{source_node}:noise_bads',
                 ))
-            elif ctx.state['task'] not in self.pipe.task:
+            elif ctx.state['task'] not in self.pipe.fit_tasks(ctx):
                 deps.append(Dependency(source_node, view='bads', label=f'{source_node}:task_bads'))
         elif isinstance(self.pipe, RawApplyICA):
             ica_name = self.pipes.ica_name(self.raw_name)
@@ -1084,7 +1064,7 @@ class RawDerivative(Derivative[mne.io.BaseRaw]):
                 bads = set(ctx.load(f'{ica_node}:bads'))
                 if ctx.options['noise']:
                     bads.update(ctx.load(f'{source_node}:noise_bads'))
-                elif ctx.state['task'] not in self.pipe.task:
+                elif ctx.state['task'] not in self.pipe.fit_tasks(ctx):
                     bads.update(ctx.load(f'{source_node}:task_bads'))
                 bad_channels = sorted(bads)
             else:

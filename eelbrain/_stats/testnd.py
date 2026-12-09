@@ -27,7 +27,6 @@ from math import ceil
 from multiprocessing.shared_memory import SharedMemory
 import logging
 import operator
-import os
 import re
 import socket
 from threading import Thread
@@ -42,7 +41,7 @@ from scipy import ndimage
 from .. import fmtxt, _info, _text
 from ..fmtxt import FMText, FMTextLike
 from .._celltable import Celltable
-from .._config import CONFIG, mpc, tqdm_disable
+from .._config import CONFIG, init_worker, mpc, tqdm_disable
 from .._data_obj import (
     CategorialArg, CellArg, IndexArg, ModelArg, NDVarArg, VarArg,
     Dataset, Var, Factor, Interaction, NestedEffect,
@@ -50,7 +49,7 @@ from .._data_obj import (
     ascategorial, asmodel, asndvar, asvar, assub,
     cellname, combine, dataobj_repr, longname)
 from .._exceptions import OldVersionError, WrongDimensionError, ZeroVarianceError
-from .._utils import deprecate_ds_arg, user_activity, restore_main_spec
+from .._utils import user_activity, restore_main_spec
 from .._utils.numpy_utils import FULL_AXIS_SLICE
 from .._utils.notebooks import trange
 from . import opt, stats, vector
@@ -539,7 +538,6 @@ class TContrastRelated(NDTest):
     _statistic = 't'
 
     @user_activity
-    @deprecate_ds_arg
     def __init__(
             self,
             y: NDVarArg,
@@ -700,7 +698,6 @@ class Correlation(NDTest):
     _statistic = 'r'
 
     @user_activity
-    @deprecate_ds_arg
     def __init__(
             self,
             y: NDVarArg,
@@ -960,7 +957,6 @@ class TTestOneSample(NDDifferenceTest):
     _statistic = 't'
 
     @user_activity
-    @deprecate_ds_arg
     def __init__(
             self,
             y: NDVarArg,
@@ -1180,7 +1176,6 @@ class TTestIndependent(NDDifferenceTest):
     _statistic = 't'
 
     @user_activity
-    @deprecate_ds_arg
     def __init__(
             self,
             y: NDVarArg,
@@ -1422,7 +1417,6 @@ class TTestRelated(NDMaskedC1Mixin, NDDifferenceTest):
     _statistic = 't'
 
     @user_activity
-    @deprecate_ds_arg
     def __init__(
             self,
             y: NDVarArg,
@@ -1855,7 +1849,6 @@ class ANOVA(MultiEffectNDTest):
     _statistic_tail = 1
 
     @user_activity
-    @deprecate_ds_arg
     def __init__(
             self,
             y: NDVarArg,
@@ -2152,7 +2145,6 @@ class Vector(NDDifferenceTest):
     _state_specific = ('difference', 'n', '_v_dim', 't2')
 
     @user_activity
-    @deprecate_ds_arg
     def __init__(
             self,
             y: NDVarArg,
@@ -2330,7 +2322,6 @@ class VectorDifferenceIndependent(Vector):
     _statistic = 'norm'
 
     @user_activity
-    @deprecate_ds_arg
     def __init__(
             self,
             y: NDVarArg,
@@ -2502,7 +2493,6 @@ class VectorDifferenceRelated(NDMaskedC1Mixin, Vector):
     _state_specific = ('x', 'c1', 'c0', 'difference', 'c1_mean', 'c0_mean', 'n', '_v_dim', 't2')
 
     @user_activity
-    @deprecate_ds_arg
     def __init__(
             self,
             y: NDVarArg,
@@ -3844,8 +3834,7 @@ def distribution_worker(dist, in_queue, kill_beacon):
 
 def permutation_worker(in_queue, out_queue, memory_name, y_flat_shape, stat_map_shape, test_func, args, map_args, kill_beacon):
     "Worker function for permutation test"
-    if CONFIG['nice']:
-        os.nice(CONFIG['nice'])
+    init_worker()
 
     shared_memory = SharedMemory(memory_name)
     y = np.ndarray(y_flat_shape, np.float64, buffer=shared_memory.buf)
@@ -4010,8 +3999,7 @@ def setup_workers_me(test_func, dists, thresholds):
 
 
 def permutation_worker_me(in_queue, out_queue, memory_name, y_flat_shape, stat_map_shape, test, map_args, thresholds, kill_beacon):
-    if CONFIG['nice']:
-        os.nice(CONFIG['nice'])
+    init_worker()
 
     shared_memory = SharedMemory(memory_name)
     y = np.ndarray(y_flat_shape, np.float64, buffer=shared_memory.buf)

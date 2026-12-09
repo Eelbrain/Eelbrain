@@ -37,6 +37,9 @@ from .config import ResolvedTestNDSpec, Test
 
 T = TypeVar('T')
 USE_CTX = object()
+# False and None both mean no source-space baseline correction; normalize to None so that both share one cached artifact
+SRC_BASELINE_OPTION = OptionSpec(None, normalize=lambda src_baseline: src_baseline or None)
+
 RESULT_OPTION_DEFAULTS = {
     'samples': None,
     # normalize so that a request reconstructed from a manifest (offline
@@ -47,7 +50,7 @@ RESULT_OPTION_DEFAULTS = {
     'tstop': None,
     'pmin': None,
     'baseline': None,
-    'src_baseline': None,
+    'src_baseline': SRC_BASELINE_OPTION,
     'smooth': None,
     'samplingrate': None,
     'decim': None,
@@ -69,13 +72,13 @@ _RESULT_COMMON_KEY_FIELDS = (
 RESULT_SENSOR_GROUP_KEY_FIELDS = (
     'group', *_RESULT_COMMON_KEY_FIELDS, 'reference',
 )
+# Group-level artifacts key on 'mri' but not on 'mrisubject': each subject's MRI
+# follows from ('mri', 'subject') and is pinned on the per-subject dependency
+# edge, whereas the 'mrisubject' state at group level is that of whichever
+# subject happens to be current.
 RESULT_SOURCE_GROUP_KEY_FIELDS = (
     'group', *_RESULT_COMMON_KEY_FIELDS, 'cov', 'inv', 'src', 'mri',
-    'mrisubject', 'parc', 'common_brain', 'adjacency',
-)
-RESULT_SOURCE_SUBJECT_KEY_FIELDS = (
-    'subject', *_RESULT_COMMON_KEY_FIELDS, 'cov', 'inv', 'src', 'mri',
-    'mrisubject', 'parc', 'common_brain', 'adjacency',
+    'parc', 'common_brain', 'adjacency',
 )
 
 
@@ -283,7 +286,7 @@ class ResultOutputDerivative(Derivative[T]):
 
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
         out = {
-            'test': self.tests[ctx.options['test']]._as_dict_without_vars(),
+            'test': self.tests[ctx.options['test']]._cache_form_without_vars(),
             'epoch': self.epochs[ctx.state['epoch']],
             'single_subject': self.single_subject,
         }
@@ -339,7 +342,7 @@ class EvokedTestDataDerivative(UncachedDerivative[Dataset | ROIData]):
         'data': OptionSpec(DataSpec('source'), DataSpec),
         'test': None,
         'baseline': None,
-        'src_baseline': None,
+        'src_baseline': SRC_BASELINE_OPTION,
         'samplingrate': None,
         'decim': None,
         'smooth': None,
@@ -365,7 +368,7 @@ class EvokedTestDataDerivative(UncachedDerivative[Dataset | ROIData]):
         fields = ('group', 'epoch', 'raw', 'session', 'acquisition', 'epoch_rejection', 'equalize_evoked_count')
         data = ctx.options['data']
         if data.source:
-            fields += ('mri', 'cov', 'inv', 'src', 'parc', 'mrisubject', 'common_brain', 'adjacency')
+            fields += ('mri', 'cov', 'inv', 'src', 'parc', 'common_brain', 'adjacency')  # see RESULT_SOURCE_GROUP_KEY_FIELDS
         else:
             fields += ('reference',)
         return fields
@@ -381,7 +384,7 @@ class EvokedTestDataDerivative(UncachedDerivative[Dataset | ROIData]):
         self.groups = groups
 
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
-        return {'test': self.tests[ctx.options['test']]._as_dict_without_vars()}
+        return {'test': self.tests[ctx.options['test']]._cache_form_without_vars()}
 
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
         data = ctx.options['data']
