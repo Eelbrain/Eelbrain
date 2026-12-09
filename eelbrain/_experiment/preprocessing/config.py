@@ -936,9 +936,7 @@ class RawMaxwell(CachedRawPipe):
     """
 
     _bad_chs_affect_cache = True
-    # Incremented when the filter computes different output for the same configuration, so that caches built with the previous computation are invalidated (2: an interim version used the device origin for all recordings, rather than only for those whose head shape does not support the automatic origin fit)
-    algorithm_version = 2
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('bad_condition', 'h_freq', 'flat_duration', 'head_pos', 'filter_chpi', 'rotation_velocity_limit', 'translation_velocity_limit', 'mean_distance_limit', 'kwargs', 'algorithm_version')
+    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('bad_condition', 'h_freq', 'flat_duration', 'head_pos', 'filter_chpi', 'rotation_velocity_limit', 'translation_velocity_limit', 'mean_distance_limit', 'kwargs')
     DICT_DEFAULTS = {
         'h_freq': 40.,
         'flat_duration': 0.03,
