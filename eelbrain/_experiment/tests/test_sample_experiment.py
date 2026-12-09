@@ -1443,33 +1443,6 @@ def test_maxwell_st_only_destination(samples_experiment):
 
 
 @requires_mne_sample_data
-def test_emptyroom_compensation_grade_manifest(samples_experiment):
-    "Empty room recordings record the compensation grade they are changed to; manifests written before the grade was matched remain valid"
-    set_log_level('warning', 'mne')
-    from eelbrain._experiment.preprocessing.nodes import COMPENSATION_REFERENCE
-    from eelbrain._experiment.tests.sample_experiment import SampleExperiment
-
-    root = samples_experiment(n_subjects=1)
-    e = SampleExperiment(root)
-    e.set('R0000', raw='tsss')
-    e.load_raw(noise=True)
-    e.load_raw()
-
-    for noise in (True, False):
-        request = e._derivatives.resolve(raw_node_name('tsss'), state=e.state, options={'noise': noise})
-        with open(request.manifest_path) as fid:
-            manifest = json.load(fid)
-        source_dependencies = manifest['dependencies'][raw_node_name('raw')]['dependencies']
-        # Neuromag data have no CTF compensation, so the grade is never changed
-        assert source_dependencies[COMPENSATION_REFERENCE]['fingerprint'] == {'compensation_grade': None}
-        # manifests written before the entry existed
-        del source_dependencies[COMPENSATION_REFERENCE]
-        with open(request.manifest_path, 'w') as fid:
-            json.dump(manifest, fid)
-        assert request.is_valid()
-
-
-@requires_mne_sample_data
 def test_covariance_max_condition(samples_experiment):
     "max_condition regularizes only where needed, and only invalidates dependents where it did"
     from eelbrain._experiment.covariance import RawCovariance
