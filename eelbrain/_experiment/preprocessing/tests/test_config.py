@@ -346,10 +346,21 @@ def test_raw_notch_filter():
     assert pipe._cache_form_() == {
         'type': 'RawNotchFilter',
         'source': 'raw',
-        'freqs': (60, 120),
+        'freqs': (60.0, 120.0),
         'n_jobs': 1,
         'kwargs': {'method': 'iir'},
     }
+    # equivalent definitions share one cache fingerprint
+    assert RawNotchFilter('raw', 60)._cache_form_() == RawNotchFilter('raw', (60,))._cache_form_() == RawNotchFilter('raw', [60.])._cache_form_()
+    assert RawNotchFilter('raw', [60, 120])._cache_form_() == RawNotchFilter('raw', (60, 120))._cache_form_()
+    assert RawNotchFilter('raw', np.int64(60))._cache_form_() == RawNotchFilter('raw', 60)._cache_form_()
+    assert RawNotchFilter('raw', np.arange(60, 181, 60)).freqs == (60.0, 120.0, 180.0)
+    with pytest.raises(ConfigurationError):
+        RawNotchFilter('raw', '60')
+    with pytest.raises(ConfigurationError):
+        RawNotchFilter('raw', [60, 'x'])
+    with pytest.raises(ConfigurationError):
+        RawNotchFilter('raw', None)
 
     # 10 Hz signal with 60 and 120 Hz line noise
     sfreq = 1000.
@@ -359,13 +370,13 @@ def test_raw_notch_filter():
     raw = mne.io.RawArray(np.vstack([signal_10 + noise] * 2), mne.create_info(['EEG 001', 'EEG 002'], sfreq, 'eeg'))
     path = SimpleNamespace(fpath='sub-01_task-sample_eeg.fif')
     out = RawNotchFilter('raw', (60, 120))._make(raw, path=path, raw_name='notch')
-    # power at each frequency, ignoring filter edge effects
+    # amplitude at each frequency, ignoring filter edge effects
     data = out.get_data()[0, 2000:-2000]
     spectrum = np.abs(np.fft.rfft(data))
     freqs = np.fft.rfftfreq(len(data), 1 / sfreq)
-    power = {f: spectrum[np.argmin(np.abs(freqs - f))] for f in (10, 60, 120)}
-    assert power[60] < 0.01 * power[10]
-    assert power[120] < 0.01 * power[10]
+    amplitude = {f: spectrum[np.argmin(np.abs(freqs - f))] for f in (10, 60, 120)}
+    assert amplitude[60] < 0.01 * amplitude[10]
+    assert amplitude[120] < 0.01 * amplitude[10]
     np.testing.assert_allclose(data, signal_10[2000:-2000], atol=0.05)
 
     # predictors are only filtered by RawFilter pipes

@@ -11,6 +11,7 @@ concrete artifacts from these configurations live in
 from __future__ import annotations
 import fnmatch
 import logging
+import numbers
 from pathlib import Path
 from typing import Any
 import warnings
@@ -268,9 +269,13 @@ class RawNotchFilter(CachedRawPipe):
     n_jobs
         Number of parallel jobs passed to
         :meth:`mne.io.Raw.notch_filter`.
-    **kwargs
-        Additional parameters passed to
-        :meth:`mne.io.Raw.notch_filter`.
+    ...
+        :meth:`mne.io.Raw.notch_filter` parameters.
+
+    Notes
+    -----
+    Unlike :class:`RawFilter`, this filter is not applied to predictors when
+    using ``filter_x`` in TRF analyses.
     """
 
     CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('freqs', 'n_jobs', 'kwargs')
@@ -284,7 +289,15 @@ class RawNotchFilter(CachedRawPipe):
             **kwargs,
     ):
         CachedRawPipe.__init__(self, source, cache)
-        self.freqs = freqs
+        # normalize so that equivalent definitions share one cache fingerprint
+        if isinstance(freqs, numbers.Real):  # includes numpy scalars
+            freqs = (freqs,)
+        elif isinstance(freqs, str):
+            raise ConfigurationError(f"RawNotchFilter: {freqs=}; needs to be a number or a sequence of numbers (in Hz)")
+        try:
+            self.freqs = tuple(float(f) for f in freqs)
+        except (TypeError, ValueError):
+            raise ConfigurationError(f"RawNotchFilter: {freqs=}; needs to be a number or a sequence of numbers (in Hz)")
         self.n_jobs = n_jobs
         self.kwargs = kwargs
 
