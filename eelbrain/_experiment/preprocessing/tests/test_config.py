@@ -270,7 +270,7 @@ def test_maxwell_flat_segments():
 
 @requires_mne_testing_data
 def test_maxwell_ill_conditioned_context():
-    "The error for an ill-conditioned SSS basis reports where it occurred"
+    "The error for an ill-conditioned SSS basis reports where it occurred; the device origin replaces origin='auto' only when the head shape does not support the automatic fit"
     sss_dir = mne.datasets.testing.data_path(download=False) / 'SSS'
     raw = mne.io.read_raw_fif(sss_dir / 'test_move_anon_raw.fif', allow_maxshield='yes', verbose=False).crop(0, 2).load_data()
     path = SimpleNamespace(fpath='test_move_anon_raw.fif', find_empty_room=lambda: SimpleNamespace(fpath='test_move_anon_raw.fif'))
@@ -292,6 +292,9 @@ def test_maxwell_ill_conditioned_context():
         with pytest.raises(DataError, match="in the Maxwell filter, after bad channel detection.*digitization") as exc_info:
             RawMaxwell('raw', flat_duration=None)._make(raw.copy(), path=path)
         assert 'Bad MEG channels' not in str(exc_info.value)
+        # the head shape supports the automatic origin fit
+        for function in heavy.values():
+            assert 'origin' not in function.call_args.kwargs
 
         # before any interval was processed
         heavy['find_bad_channels_maxwell'].side_effect = detector_log()
@@ -316,6 +319,32 @@ def test_maxwell_ill_conditioned_context():
         with pytest.raises(DataError, match=r"after excluding 2 noisy channels .* 1 MEG sensor located inside the head sphere .*: MEG0113\. Mark") as exc_info:
             RawMaxwell('raw', flat_duration=None)._make(raw_misplaced, path=path)
         assert 'Excluding many channels' not in str(exc_info.value)
+
+        # without head shape digitization, the device origin is used, and the error points to it
+        heavy['find_bad_channels_maxwell'].side_effect = None
+        raw_no_dig = raw.copy()
+        with raw_no_dig.info._unlock():
+            raw_no_dig.info['dig'] = None
+        log = MagicMock()
+        with pytest.raises(DataError, match=r"This usually indicates an SSS origin far from the center of the head.*the origin of the device coordinate frame was used instead"):
+            RawMaxwell('raw', flat_duration=None)._make(raw_no_dig.copy(), path=path, raw_name='raw', log=log)
+        for function in heavy.values():
+            assert_array_equal(function.call_args.kwargs['origin'], raw.info['dev_head_t']['trans'][:3, 3])
+        assert any('using the device origin instead' in call.args[0] for call in log.warning.call_args_list)
+
+        # a user-specified origin is never overridden; without digitization, the sensor positions cannot be checked
+        with pytest.raises(DataError, match=r"misplace the automatically fitted origin.*MEG sensor positions could not be checked against the head sphere"):
+            RawMaxwell('raw', flat_duration=None, origin=(0., 0., 0.04))._make(raw_no_dig.copy(), path=path)
+        for function in heavy.values():
+            assert function.call_args.kwargs['origin'] == (0., 0., 0.04)
+
+        # without a device-to-head transform, there is no fallback
+        heavy['maxwell_filter'].side_effect = None
+        with raw_no_dig.info._unlock():
+            raw_no_dig.info['dev_head_t'] = None
+        RawMaxwell('raw', flat_duration=None)._make(raw_no_dig, path=path)
+        for function in heavy.values():
+            assert 'origin' not in function.call_args.kwargs
 
 
 def test_raw_filter_predictor_nyquist():
