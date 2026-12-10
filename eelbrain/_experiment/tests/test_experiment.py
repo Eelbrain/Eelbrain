@@ -116,3 +116,5 @@ def test_slave_tree():
     assert list(tree.iter(('b', 'a'))) == list(product(b_seq, a_seq))
     assert list(tree.iter(('a', 'b'), values={'b': ''})) == [(a, '') for a in a_seq]
     assert list(tree.iter(('a', 'b'), b='')) == [(a, '') for a in a_seq]
+    # values of a dependent field that resolve to the same state are visited once
+    assert list(tree.iter(('c', 's_a'))) == [('c1', 'a1'), ('c2', 'a2')]

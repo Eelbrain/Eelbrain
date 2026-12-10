@@ -58,6 +58,21 @@ def test_recordings_preserve_runless_recording_alongside_numbered_runs(tmp_path)
     assert experiment._runs_for[('02', '', 'test', '')] == ['']
 
 
+def test_iter_runs_that_vary_by_subject(tmp_path):
+    """Iterating over runs visits each subject's own runs once (a subject with a single run is not repeated for every run in the dataset)"""
+    _write_dataset_description(tmp_path, 'varying-runs-test')
+    for subject, run in [('01', '1'), ('02', '1'), ('02', '2'), ('03', '2')]:
+        meg_dir = tmp_path / f'sub-{subject}' / 'meg'
+        meg_dir.mkdir(parents=True, exist_ok=True)
+        (meg_dir / f'sub-{subject}_task-test_run-{run}_meg.fif').touch()
+
+    class VaryingRunExperiment(Pipeline):
+        stim_channel = 'STI 014'
+
+    experiment = VaryingRunExperiment(tmp_path)
+    assert list(experiment.iter(('subject', 'run'))) == [('01', '1'), ('02', '1'), ('02', '2'), ('03', '2')]
+
+
 def test_pinned_run_without_runs(tmp_path):
     """An epoch pinned to a run is rejected when the dataset has no run entity"""
     _write_dataset_description(tmp_path, 'no-runs-test')

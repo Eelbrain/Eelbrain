@@ -427,14 +427,20 @@ class StateModel:
             else:
                 disable = True
             # iteration
+            # A field that depends on other fields can resolve to a different value than the one requested (e.g., the run of a subject with a single run)
+            seen = set()
             with self._temporary_state:
                 for v_list in tqdm(product(*v_lists), progress_bar, n, disable=disable):
                     self._restore_state(discard_tip=False)
                     self.set(**dict(zip(iter_fields, v_list)))
+                    key = tuple([self.get(f) for f in fields])
+                    if key in seen:
+                        continue
+                    seen.add(key)
                     if yield_str:
-                        yield self.get(fields[0])
+                        yield key[0]
                     else:
-                        yield tuple([self.get(f) for f in fields])
+                        yield key
         else:
             yield ()
 
