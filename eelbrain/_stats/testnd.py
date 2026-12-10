@@ -349,8 +349,7 @@ class NDTest:
         if cdist.kind == 'raw':
             l.add_item("Based on maximum statistic")
         elif cdist.kind == 'tfce':
-            l.add_item("Based on maximum statistic with threshold-"
-                       "free cluster enhancement (Smith & Nichols, 2009)")
+            l.add_item("Based on maximum statistic with threshold-free cluster enhancement (Smith & Nichols, 2009)")
         elif cdist.kind == 'cluster':
             l.add_item("Based on maximum cluster mass statistic")
             sl = l.add_sublist("Cluster criteria:")
