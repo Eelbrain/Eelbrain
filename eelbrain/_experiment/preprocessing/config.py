@@ -1014,6 +1014,41 @@ class RawMaxwell(CachedRawPipe):
             raise ConfigurationError("RawMaxwell: origin_fallback=True has no effect when origin is specified")
         self.origin_fallback = origin_fallback
 
+    def _resolve_origin(self, info: mne.Info) -> tuple[numpy.ndarray | None, Exception | None]:
+        """Resolve the origin of the SSS expansion, as passed to MNE (in m, in the head frame)
+
+        Parameters
+        ----------
+        info
+            Measurement info of the task recording (for empty room recordings,
+            the task recording whose digitization and device-to-head transform
+            they take on).
+
+        Returns
+        -------
+        origin
+            The specified origin; for ``origin='auto'``, the center of the
+            sphere fit to the head shape, or the device origin when the fit
+            fails and ``origin_fallback=True``; ``None`` when the origin can
+            not be resolved.
+        fit_error
+            The error of the head shape fit, if it failed (``origin`` is then
+            the device origin or ``None``).
+        """
+        origin = self.kwargs.get('origin', 'auto')
+        if not isinstance(origin, str):  # 'auto' is the only string origin MNE accepts
+            return numpy.asarray(origin, float), None
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')  # MNE warns about the head shape, e.g. an unusual radius, when it fits the origin itself
+                return mne.bem.fit_sphere_to_headshape(info, units='m', verbose=False)[1], None
+        except (RuntimeError, ValueError) as error:
+            # Insufficient digitization can be a data conversion error that the user can fix, so the fallback is opt-in
+            if self.origin_fallback and info['dev_head_t'] is not None:
+                # The device origin is also MNE's default origin in the 'meg' coordinate frame
+                return info['dev_head_t']['trans'][:3, 3].copy(), error
+            return None, error
+
     def _make(
             self,
             raw: mne.io.BaseRaw,
@@ -1046,25 +1081,18 @@ class RawMaxwell(CachedRawPipe):
 
         shared_kwargs = {key: value for key, value in self.kwargs.items() if key in self._shared_kwargs}
         shared_kwargs.update(calibration=calibration, cross_talk=cross_talk, bad_condition=self.bad_condition, coord_frame='head', head_pos=head_pos)
-        # Fit the head sphere once: the same fit determines the origin for origin='auto', and serves to check sensor positions if the SSS basis is ill-conditioned
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter('ignore')  # MNE repeats these warnings when it fits the origin itself
-                head_radius, head_center = mne.bem.fit_sphere_to_headshape(raw.info, units='m', verbose=False)[:2]
-            fit_error = None
-        except (RuntimeError, ValueError) as error:
-            fit_error = error
-        # The fallback replaces origin='auto' (the default, and the only string origin MNE accepts); without a device-to-head transform, there is no fallback; leave it to MNE to report the problem
-        auto_origin = isinstance(shared_kwargs.get('origin', 'auto'), str)
-        may_fallback_to_device_origin = fit_error is not None and auto_origin and raw.info['dev_head_t'] is not None
-        if may_fallback_to_device_origin:
-            # Insufficient digitization can be a data conversion error that the user can fix, so the fallback is opt-in
+        # The resolved origin is passed to MNE instead of 'auto' (which performs the same fit), so that the cache records the origin that was used (see RawDerivative.fingerprint)
+        origin, fit_error = self._resolve_origin(raw.info)
+        if origin is None:
             if not self.origin_fallback:
-                raise DataError(f"{fpath}: the head shape digitization is insufficient for fitting the SSS origin ({fit_error}). Check whether the digitization was lost in data conversion; alternatively, set the origin explicitly, or use RawMaxwell(origin_fallback=True) to use the origin of the device coordinate frame instead.") from fit_error
-            # The device origin is also MNE's default origin in the 'meg' coordinate frame
-            device_origin = raw.info['dev_head_t']['trans'][:3, 3].copy()
-            logger.warning("Raw %s: the head shape digitization is insufficient for fitting the SSS origin; using the device origin instead (%s mm in the head frame)", raw_name, ', '.join(f'{o * 1000:.1f}' for o in device_origin))
-            shared_kwargs['origin'] = device_origin
+                fallback_hint = ", or use RawMaxwell(origin_fallback=True) to use the origin of the device coordinate frame instead"
+            else:
+                fallback_hint = " (the origin of the device coordinate frame is not available as a fallback, because the recording has no device-to-head transform)"
+            raise DataError(f"{fpath}: the head shape digitization is insufficient for fitting the SSS origin ({fit_error}). Check whether the digitization was lost in data conversion; alternatively, set the origin explicitly{fallback_hint}.") from fit_error
+        device_origin = fit_error is not None
+        if device_origin:
+            logger.warning("Raw %s: the head shape digitization is insufficient for fitting the SSS origin; using the device origin instead (%s mm in the head frame)", raw_name, ', '.join(f'{o * 1000:.1f}' for o in origin))
+        shared_kwargs['origin'] = origin
         # Preprocess by annotating saturated channels
         if self.flat_duration is not None:
             annotations, flat_bads = mne.preprocessing.annotate_amplitude(raw, flat=self._flat_limits, bad_percent=self._flat_bad_percent, min_duration=self.flat_duration, picks='meg', verbose=False)
@@ -1120,11 +1148,12 @@ class RawMaxwell(CachedRawPipe):
                 context = f"The error occurred during bad channel detection, while preparing the SSS basis for the whole recording with the initial sensor geometry, before any interval was processed{flat_context}."
             # A sensor with a wrong location close to the origin dominates the internal basis; MNE does not check sensor positions, so list the MEG sensors inside the head sphere
             if fit_error is None:
-                origin = shared_kwargs.get('origin', 'auto')
-                if isinstance(origin, str):
-                    origin = head_center
-                else:
-                    origin = numpy.asarray(origin, float)
+                # The radius of the head sphere (resolving the origin keeps only the center, and does not fit the sphere for a specified origin)
+                try:
+                    head_radius = mne.bem.fit_sphere_to_headshape(raw.info, units='m', verbose=False)[0]
+                except (RuntimeError, ValueError) as sphere_error:
+                    fit_error = sphere_error
+            if fit_error is None:
                 picks = mne.pick_types(raw.info, meg=True, ref_meg=False, exclude='bads')
                 sensor_locs = mne.transforms.apply_trans(raw.info['dev_head_t'], numpy.array([raw.info['chs'][i]['loc'][:3] for i in picks]))
                 misplaced = [raw.ch_names[i] for i, distance in zip(picks, numpy.linalg.norm(sensor_locs - origin, axis=1)) if distance < head_radius]
@@ -1132,7 +1161,7 @@ class RawMaxwell(CachedRawPipe):
             else:
                 misplaced = []
                 sensor_check = f" MEG sensor positions could not be checked against the head sphere: {fit_error}"
-            if may_fallback_to_device_origin:
+            if device_origin:
                 generic_hint = "an SSS origin far from the center of the head, or too many bad channels. The head shape digitization is insufficient for fitting the origin, so the origin of the device coordinate frame was used instead. Set the origin explicitly to the center of the head (in m, in the head frame) or add the head shape digitization; alternatively, lower int_order, or use RawMaxwell(bad_condition='warning') to proceed anyway."
             else:
                 generic_hint = "an inaccurate head digitization or device-to-head transform, which misplace the automatically fitted origin, or too many bad channels. Check the recording's digitization and head position; alternatively, set the origin explicitly, lower int_order, or use RawMaxwell(bad_condition='warning') to proceed anyway."
