@@ -910,6 +910,14 @@ class RawMaxwell(CachedRawPipe):
         :func:`mne.preprocessing.maxwell_filter`). With ``st_only=True``,
         the data keep their original head position instead of being moved to the
         canonical head position.
+    origin_fallback
+        For recordings whose head shape digitization is insufficient for fitting
+        the SSS origin (``origin='auto'``), use the origin of the device
+        coordinate frame instead (default ``False``, which raises an error for
+        those recordings). The digitization may have been lost in data
+        conversion, which is better fixed in the data; use this option only
+        when the digitization is not available. Has no effect when ``origin``
+        is specified.
     ...
         Supported :func:`mne.preprocessing.maxwell_filter` parameters are
         ``origin``, ``int_order``, ``ext_order``, ``regularize``,
@@ -927,7 +935,7 @@ class RawMaxwell(CachedRawPipe):
     Notes
     -----
     Empty room recordings are prepared with :func:`mne.preprocessing.maxwell_filter_prepare_emptyroom` before filtering: the device-to-head transform, digitization and bad channels of the task recording are injected, so that the empty room is filtered in the same coordinate frame, with the same origin and destination, and retains the same SSS components as the task recording (the ``'in'`` regularization selects components from the sensor geometry alone). The noise covariance therefore spans the same subspace as the data. Bad channels are the union of the task recording's and the empty room's own.
-    Unless ``origin`` is specified, the SSS origin is fit to the head shape digitization (``origin='auto'``). For recordings whose digitization is insufficient for that fit, the origin of the device coordinate frame is used instead (with a warning).
+    Unless ``origin`` is specified, the SSS origin is fit to the head shape digitization (``origin='auto'``). For recordings whose digitization is insufficient for that fit, an error is raised; with ``origin_fallback=True``, the origin of the device coordinate frame is used instead (with a warning).
     Flat channels are automatically marked as bad by :func:`mne.preprocessing.find_bad_channels_maxwell`.
     Segments in which channels are temporarily flat are annotated and skipped (see ``flat_duration``),
     and the ``BAD_flat`` annotations are stored with the filtered data.
@@ -936,7 +944,7 @@ class RawMaxwell(CachedRawPipe):
     """
 
     _bad_chs_affect_cache = True
-    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('bad_condition', 'h_freq', 'flat_duration', 'head_pos', 'filter_chpi', 'rotation_velocity_limit', 'translation_velocity_limit', 'mean_distance_limit', 'kwargs')
+    DICT_ATTRS = CachedRawPipe.DICT_ATTRS + ('bad_condition', 'h_freq', 'flat_duration', 'head_pos', 'filter_chpi', 'rotation_velocity_limit', 'translation_velocity_limit', 'mean_distance_limit', 'origin_fallback', 'kwargs')
     DICT_DEFAULTS = {
         'h_freq': 40.,
         'flat_duration': 0.03,
@@ -945,6 +953,7 @@ class RawMaxwell(CachedRawPipe):
         'rotation_velocity_limit': None,
         'translation_velocity_limit': None,
         'mean_distance_limit': None,
+        'origin_fallback': False,
     }
     _shared_kwargs = frozenset((
         'origin', 'int_order', 'ext_order', 'regularize', 'ignore_ref',
@@ -973,6 +982,7 @@ class RawMaxwell(CachedRawPipe):
         translation_velocity_limit: float | None = None,
         mean_distance_limit: float | None = None,
         st_only: bool = False,
+        origin_fallback: bool = False,
         **kwargs,
     ):
         CachedRawPipe.__init__(self, source, cache)
@@ -999,6 +1009,10 @@ class RawMaxwell(CachedRawPipe):
         self.rotation_velocity_limit = rotation_velocity_limit
         self.translation_velocity_limit = translation_velocity_limit
         self.mean_distance_limit = mean_distance_limit
+        # 'auto' is the only string origin MNE accepts
+        if origin_fallback and not isinstance(kwargs.get('origin', 'auto'), str):
+            raise ConfigurationError("RawMaxwell: origin_fallback=True has no effect when origin is specified")
+        self.origin_fallback = origin_fallback
 
     def _make(
             self,
@@ -1032,6 +1046,25 @@ class RawMaxwell(CachedRawPipe):
 
         shared_kwargs = {key: value for key, value in self.kwargs.items() if key in self._shared_kwargs}
         shared_kwargs.update(calibration=calibration, cross_talk=cross_talk, bad_condition=self.bad_condition, coord_frame='head', head_pos=head_pos)
+        # Fit the head sphere once: the same fit determines the origin for origin='auto', and serves to check sensor positions if the SSS basis is ill-conditioned
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')  # MNE repeats these warnings when it fits the origin itself
+                head_radius, head_center = mne.bem.fit_sphere_to_headshape(raw.info, units='m', verbose=False)[:2]
+            fit_error = None
+        except (RuntimeError, ValueError) as error:
+            fit_error = error
+        # The fallback replaces origin='auto' (the default, and the only string origin MNE accepts); without a device-to-head transform, there is no fallback; leave it to MNE to report the problem
+        auto_origin = isinstance(shared_kwargs.get('origin', 'auto'), str)
+        may_fallback_to_device_origin = fit_error is not None and auto_origin and raw.info['dev_head_t'] is not None
+        if may_fallback_to_device_origin:
+            # Insufficient digitization can be a data conversion error that the user can fix, so the fallback is opt-in
+            if not self.origin_fallback:
+                raise DataError(f"{fpath}: the head shape digitization is insufficient for fitting the SSS origin ({fit_error}). Check whether the digitization was lost in data conversion; alternatively, set the origin explicitly, or use RawMaxwell(origin_fallback=True) to use the origin of the device coordinate frame instead.") from fit_error
+            # The device origin is also MNE's default origin in the 'meg' coordinate frame
+            device_origin = raw.info['dev_head_t']['trans'][:3, 3].copy()
+            logger.warning("Raw %s: the head shape digitization is insufficient for fitting the SSS origin; using the device origin instead (%s mm in the head frame)", raw_name, ', '.join(f'{o * 1000:.1f}' for o in device_origin))
+            shared_kwargs['origin'] = device_origin
         # Preprocess by annotating saturated channels
         if self.flat_duration is not None:
             annotations, flat_bads = mne.preprocessing.annotate_amplitude(raw, flat=self._flat_limits, bad_percent=self._flat_bad_percent, min_duration=self.flat_duration, picks='meg', verbose=False)
@@ -1049,21 +1082,7 @@ class RawMaxwell(CachedRawPipe):
         mne_log = _MNELogFilter(logger, raw_name)
         logging.getLogger('mne').addFilter(mne_log)
         phase = 'detection'
-        fallback_origin = False
         try:
-            # Without a device-to-head transform, there is no fallback; leave it to MNE to report the problem
-            if 'origin' not in shared_kwargs and raw.info['dev_head_t'] is not None:
-                try:
-                    # The same fit that origin='auto' performs; suppress its warnings, which MNE repeats when it fits the origin itself
-                    with warnings.catch_warnings():
-                        warnings.simplefilter('ignore')
-                        mne.bem.fit_sphere_to_headshape(raw.info, units='m', verbose=False)
-                except (RuntimeError, ValueError):
-                    # The device origin is also MNE's default origin in the 'meg' coordinate frame
-                    origin = raw.info['dev_head_t']['trans'][:3, 3].copy()
-                    logger.warning("Raw %s: the head shape digitization is insufficient for fitting the SSS origin; using the device origin instead (%s mm in the head frame)", raw_name, ', '.join(f'{o * 1000:.1f}' for o in origin))
-                    shared_kwargs['origin'] = origin
-                    fallback_origin = True
             # find bad channels
             detector_kwargs = {key: value for key, value in self.kwargs.items() if key in self._detector_only_kwargs}
             noisy_chs, flat_chs = mne.preprocessing.find_bad_channels_maxwell(raw, h_freq=self.h_freq, verbose='DEBUG', **shared_kwargs, **detector_kwargs)
@@ -1100,26 +1119,25 @@ class RawMaxwell(CachedRawPipe):
             else:
                 context = f"The error occurred during bad channel detection, while preparing the SSS basis for the whole recording with the initial sensor geometry, before any interval was processed{flat_context}."
             # A sensor with a wrong location close to the origin dominates the internal basis; MNE does not check sensor positions, so list the MEG sensors inside the head sphere
-            misplaced = []
-            sensor_check = ''
-            if fallback_origin:
-                # The head sphere fit already failed when choosing the origin
-                generic_hint = "an SSS origin far from the center of the head, or too many bad channels. The head shape digitization is insufficient for fitting the origin, so the origin of the device coordinate frame was used instead, and MEG sensor positions could not be checked against the head sphere. Set the origin explicitly to the center of the head (in m, in the head frame) or add the head shape digitization; alternatively, lower int_order, or use RawMaxwell(bad_condition='warning') to proceed anyway."
+            if fit_error is None:
+                origin = shared_kwargs.get('origin', 'auto')
+                if isinstance(origin, str):
+                    origin = head_center
+                else:
+                    origin = numpy.asarray(origin, float)
+                picks = mne.pick_types(raw.info, meg=True, ref_meg=False, exclude='bads')
+                sensor_locs = mne.transforms.apply_trans(raw.info['dev_head_t'], numpy.array([raw.info['chs'][i]['loc'][:3] for i in picks]))
+                misplaced = [raw.ch_names[i] for i, distance in zip(picks, numpy.linalg.norm(sensor_locs - origin, axis=1)) if distance < head_radius]
+                sensor_check = ''
+            else:
+                misplaced = []
+                sensor_check = f" MEG sensor positions could not be checked against the head sphere: {fit_error}"
+            if may_fallback_to_device_origin:
+                generic_hint = "an SSS origin far from the center of the head, or too many bad channels. The head shape digitization is insufficient for fitting the origin, so the origin of the device coordinate frame was used instead. Set the origin explicitly to the center of the head (in m, in the head frame) or add the head shape digitization; alternatively, lower int_order, or use RawMaxwell(bad_condition='warning') to proceed anyway."
             else:
                 generic_hint = "an inaccurate head digitization or device-to-head transform, which misplace the automatically fitted origin, or too many bad channels. Check the recording's digitization and head position; alternatively, set the origin explicitly, lower int_order, or use RawMaxwell(bad_condition='warning') to proceed anyway."
-                try:
-                    radius, origin = mne.bem.fit_sphere_to_headshape(raw.info, units='m', verbose=False)[:2]
-                except (RuntimeError, ValueError) as fit_error:
-                    # No or too few digitization points, with an origin specified explicitly
-                    sensor_check = f" MEG sensor positions could not be checked against the head sphere: {fit_error}"
-                else:
-                    if not isinstance(shared_kwargs.get('origin', 'auto'), str):
-                        origin = numpy.asarray(shared_kwargs['origin'], float)
-                    picks = mne.pick_types(raw.info, meg=True, ref_meg=False, exclude='bads')
-                    sensor_locs = mne.transforms.apply_trans(raw.info['dev_head_t'], numpy.array([raw.info['chs'][i]['loc'][:3] for i in picks]))
-                    misplaced = [raw.ch_names[i] for i, distance in zip(picks, numpy.linalg.norm(sensor_locs - origin, axis=1)) if distance < radius]
             if misplaced:
-                hint = f"{n_of(len(misplaced), 'MEG sensor')} located inside the head sphere (radius {radius * 1000:.0f} mm), indicating wrong channel positions: {', '.join(misplaced)}. Mark these channels as bad or fix their positions."
+                hint = f"{n_of(len(misplaced), 'MEG sensor')} located inside the head sphere (radius {head_radius * 1000:.0f} mm), indicating wrong channel positions: {', '.join(misplaced)}. Mark these channels as bad or fix their positions."
             elif phase == 'detection' and mne_log.excluded:
                 if self.flat_duration is None:
                     flat_hint = "Set flat_duration to annotate and skip segments in which channels are flat"
