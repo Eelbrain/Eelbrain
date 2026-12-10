@@ -225,12 +225,6 @@ def test_match_compensation_grade(tmp_path):
                 raw_er = node._load_raw(ctx, preload=preload)
                 assert raw_er.compensation_grade == grade
                 np.testing.assert_allclose(raw_er.get_data(), expected, rtol=1e-12, atol=0)
-            # the fingerprint only records a change, so that it stays the same for data sets that do not need it
-            fingerprint = node.fingerprint(ctx)
-            if grade:
-                assert fingerprint['compensation_grade'] == grade
-            else:
-                assert 'compensation_grade' not in fingerprint
         # task recordings are read as stored
         assert node._load_raw(SimpleNamespace(root=tmp_path, options={'noise': False}), preload=False).compensation_grade == 0
         # without compensation matrices, the grade is not changed

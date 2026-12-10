@@ -421,11 +421,6 @@ class RawSourceInput(Input[mne.io.BaseRaw]):
                 elec_path, coord_path = elec_pair
                 fp['electrodes'] = file_fingerprint(ctx.root, elec_path)
                 fp['coordsystem'] = file_fingerprint(ctx.root, coord_path)
-        if ctx.options['noise'] and path.fpath.exists():
-            # Only recorded when the grade is changed, so that the fingerprint of data sets that do not need it stays the same
-            grade = self._reference_compensation_grade(ctx, self._read_raw(path.fpath, preload=False))
-            if grade is not None:
-                fp['compensation_grade'] = grade
         return fp
 
     def normalize_stored_fingerprint(self, fingerprint: dict[str, Any]) -> None:
