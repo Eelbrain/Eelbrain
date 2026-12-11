@@ -539,8 +539,8 @@ Plotting Brains
 
 The :mod:`plot.brain` module contains specialized functions to plot
 :class:`NDVar` objects containing source space data.
-For this it uses a subclass of `PySurfer's
-<https://pysurfer.github.io/#>`_ :class:`surfer.Brain` class.
+For this it uses a subclass of MNE-Python's :class:`mne.viz.Brain` class,
+rendered off-screen with `PyVista <https://pyvista.org>`_.
 The functions below allow quick plotting.
 More specific control over the plots can be achieved through the
 :class:`~plot._brain_object.Brain` object that is returned.

@@ -2243,13 +2243,14 @@ class Pipeline(StateModel):
 
         Examples
         --------
-        Plot a volume source space with :mod:`mayavi`::
+        Plot a volume source space with :mod:`pyvista`::
 
-            from mayavi import mlab
+            import pyvista
 
             src = e.load_src(mrisubject='fsaverage', src='vol-7', ndvar=True)
-            mlab.points3d(*src.coordinates.T)
-            mlab.show()
+            plotter = pyvista.Plotter()
+            plotter.add_points(src.coordinates, render_points_as_spheres=True)
+            plotter.show()
         """
         self.set(**state)
         src_spaces = self._load_derivative('src', show_dependencies=show_dependencies)
@@ -2996,7 +2997,7 @@ class Pipeline(StateModel):
             Which hemispheres to plot (default includes hemisphere with more
             than one label in the annot file).
         borders
-            Show only label borders (PySurfer Brain.add_annotation() argument).
+            Show only label borders (:meth:`mne.viz.Brain.add_annotation` argument).
         alpha
             Alpha of the annotation (1=opaque, 0=transparent, default 0.7).
         axw
@@ -3013,7 +3014,7 @@ class Pipeline(StateModel):
         Returns
         -------
         brain : Brain
-            PySurfer Brain with the parcellation plot.
+            Brain with the parcellation plot.
         legend : ColorList
             ColorList figure with the legend.
         """
@@ -3038,19 +3039,14 @@ class Pipeline(StateModel):
         if (not plot_on_scaled_common_brain) and is_fake_mri(self.root / mri_dir(state_)):
             subject = self.get('common_brain')
 
-        kwa = self._surfer_plot_kwargs(surf, views, foreground, background, None, hemi)
+        kwa = self._brain_plot_kwargs(surf, views, foreground, background, None, hemi)
         brain = plot.brain.annot(parc_name, subject, borders=borders, alpha=alpha, w=w, h=h, axw=axw, axh=axh, subjects_dir=subjects_dir, **kwa)
         if seeds:
-            from mayavi import mlab
-
             seeds = parc._seeds_for_subject(subject)
-            seed_points = {hemi: [np.atleast_2d(coords) for name, coords in seeds.items() if name.endswith(hemi)] for hemi in ('lh', 'rh')}
-            plot_points = {hemi: np.vstack(points).T if len(points) else None for hemi, points in seed_points.items()}
-            for hemisphere in brain.brains:
-                if plot_points[hemisphere.hemi] is None:
-                    continue
-                x, y, z = plot_points[hemisphere.hemi]
-                mlab.points3d(x, y, z, figure=hemisphere._f, color=(1, 0, 0), scale_factor=10)
+            for hemisphere in ('lh', 'rh'):
+                points = [np.atleast_2d(coords) for name, coords in seeds.items() if name.endswith(hemisphere)]
+                if points and brain.hemi in (hemisphere, 'both', 'split'):
+                    brain.add_foci(np.vstack(points), hemi=hemisphere, color='red', scale_factor=1)
             brain.set_parallel_view(scale=True)
 
         return brain
@@ -3075,7 +3071,7 @@ class Pipeline(StateModel):
         """
         from ..plot._brain_object import Brain
 
-        brain_args = self._surfer_plot_kwargs(hemi=hemi)
+        brain_args = self._brain_plot_kwargs(hemi=hemi)
         brain_args.update(brain_kwargs)
         state_ = self._fields
         brain_args['subjects_dir'] = str(self.root / MRI_SDIR)
@@ -3299,7 +3295,7 @@ class Pipeline(StateModel):
             label = self.load_label(label)
         title = label.name
         hemi = 'split' if isinstance(label, mne.BiHemiLabel) else label.hemi
-        kwargs = self._surfer_plot_kwargs(surf, views)
+        kwargs = self._brain_plot_kwargs(surf, views)
         brain = self.plot_brain(hemi=hemi, title=title, w=w, **kwargs)
         brain.add_label(label, alpha=0.75)
         return brain
@@ -4383,7 +4379,7 @@ class Pipeline(StateModel):
         else:
             return ds.as_table(midrule=True, count=True)
 
-    def _surfer_plot_kwargs(
+    def _brain_plot_kwargs(
             self,
             surf: str | None = None,
             views: str | tuple[str, ...] | None = None,

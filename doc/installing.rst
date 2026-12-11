@@ -98,7 +98,7 @@ Alternatively, Eelbrain is also hosted on the Python Package Index (`PyPI <https
 
     $ pip install eelbrain
 
-The default PYPI installation omits optional dependencies required for using the GUIs and for creating `PySurfer <https://pysurfer.github.io>`_/`Mayavi <http://docs.enthought.com/mayavi/mayavi/>`_ based anatomical plots. In order to install these dependencies as well, use one of:
+The default PYPI installation omits optional dependencies required for using the GUIs and for creating `PyVista <https://pyvista.org>`_ based anatomical plots. In order to install these dependencies as well, use one of:
 
 .. code-block:: bash
 

@@ -1682,7 +1682,7 @@ def stc_ndvar(
         The source estimate object(s) or a path to an stc file. Volum and vector
         source estimates are supported.
     subject
-        MRI subject (used for loading MRI in PySurfer plotting)
+        MRI subject (used for loading the MRI for brain plots)
     src
         The kind of source space used (e.g., 'ico-4').
     subjects_dir
