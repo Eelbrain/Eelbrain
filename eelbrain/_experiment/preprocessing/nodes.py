@@ -489,6 +489,7 @@ class RawSourceInput(Input[mne.io.BaseRaw]):
         """
         if not raw.info['comps']:
             return None
+        # Deliberately not tracked by the cache (neither a dependency nor in the fingerprint, which would mean reading the header on every cache check): task recordings are source data that should not change grade; caches made before the grade was matched need to be deleted once
         reference_path = resolve_raw_bids_path(ctx, self.extension, require=True, noise=False)
         grade = self._read_raw(reference_path.fpath, preload=False).compensation_grade
         if grade == raw.compensation_grade:
