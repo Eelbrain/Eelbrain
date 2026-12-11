@@ -77,7 +77,6 @@ import numpy as np
 
 from ..._data_obj import Factor, Interaction, NDVar, Var
 from ..._utils import user_activity
-from ..configuration import Configuration
 from ..logging import CacheInvalidation, diff_invalidation, find_difference
 from ..pathing import CACHE_DIR, DERIV_DIR, LOG_DIR
 from .dependency_tree import DependencyTree, DependencyTreeNode
@@ -2578,7 +2577,7 @@ class DerivativeRegistry:
     def write_manifest(self, path: str | Path, manifest: ArtifactManifest) -> None:
         manifest_path = Path(path)
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_text(manifest_path, json.dumps(manifest.to_dict(), sort_keys=True, indent=2))
+        _atomic_write_text(manifest_path, json.dumps(manifest.to_dict(), sort_keys=True, separators=(',', ':')))
         if (cache := self._description_cache.get()) is not None:
             cache.clear()
 
@@ -2611,13 +2610,13 @@ class DerivativeRegistry:
 
         Domain-specific types handled here (:class:`~eelbrain.Var`,
         :class:`~eelbrain.NDVar`, :class:`~eelbrain.Factor`,
-        :class:`~eelbrain.Interaction`, :class:`Configuration`) are an
+        :class:`~eelbrain.Interaction`) are an
         intentional coupling between the cache
         kernel and the Eelbrain data model; they allow fingerprints and keys to
         contain arbitrary data objects without callers having to pre-serialize
         them.
 
-        Other rich objects can participate by defining ``_cache_form_()``,
+        Other rich objects (such as :class:`~eelbrain._experiment.configuration.Configuration`) participate by defining ``_cache_form_()``,
         returning a simple (canonicalizable) representation of the object's
         identity. For objects used as key-tier option values, the owning node
         should declare the option with an :class:`OptionSpec` whose
@@ -2636,8 +2635,6 @@ class DerivativeRegistry:
             return {'name': value.name, 'dims': [repr(dim) for dim in value.dims], 'x': DerivativeRegistry.canonicalize(value.x)}
         if isinstance(value, (Factor, Interaction)):
             return DerivativeRegistry.canonicalize(list(value))
-        if isinstance(value, Configuration):
-            return DerivativeRegistry.canonicalize(value._as_dict())
         if isinstance(value, np.ndarray):
             return DerivativeRegistry.canonicalize(value.tolist())
         if isinstance(value, dict):

@@ -286,7 +286,7 @@ class ResultOutputDerivative(Derivative[T]):
 
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
         out = {
-            'test': self.tests[ctx.options['test']]._as_dict_without_vars(),
+            'test': self.tests[ctx.options['test']]._cache_form_without_vars(),
             'epoch': self.epochs[ctx.state['epoch']],
             'single_subject': self.single_subject,
         }
@@ -384,7 +384,7 @@ class EvokedTestDataDerivative(UncachedDerivative[Dataset | ROIData]):
         self.groups = groups
 
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
-        return {'test': self.tests[ctx.options['test']]._as_dict_without_vars()}
+        return {'test': self.tests[ctx.options['test']]._cache_form_without_vars()}
 
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
         data = ctx.options['data']

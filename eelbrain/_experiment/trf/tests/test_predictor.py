@@ -39,7 +39,7 @@ def test_predictor_filter_pad():
     "filter_pad only enters the TRF fingerprint with filter_x; 'edge' is omitted to match TRFs from before the parameter existed"
     predictors = {'env': UTSPredictor(), 'envseq': SubjectUTSPredictor(filter_pad='edge'), 'word': NUTSPredictor(filter_pad='reflect')}
     for predictor in predictors.values():
-        assert 'filter_pad' not in predictor._as_dict()
+        assert 'filter_pad' not in predictor._cache_form_()
     assert repr(predictors['envseq']) == "SubjectUTSPredictor(filter_pad='edge')"
     with pytest.raises(ValueError, match='filter_pad'):
         UTSPredictor(filter_pad='zeros')
@@ -92,7 +92,7 @@ def test_subject_uts_predictor_identity():
     p = SubjectUTSPredictor()
     assert p.per_event is False
     assert p._key_fields == ('subject', 'session', 'task', 'acquisition', 'run')
-    assert p._as_dict() == {'type': 'SubjectUTSPredictor', 'resample': None, 'sampling': 'continuous', 'per_event': False}
+    assert p._cache_form_() == {'type': 'SubjectUTSPredictor', 'resample': None, 'sampling': 'continuous', 'per_event': False}
     term = parse_term('envseq')
     state = {'subject': 'R0001', 'session': '', 'task': 'sample', 'acquisition': '', 'run': ''}
     assert p._path(term, state, Path('/root')) == Path('/root/derivatives/subject-predictors/sub-R0001/sub-R0001_task-sample_desc-envseq.pickle')

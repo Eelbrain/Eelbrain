@@ -88,7 +88,7 @@ class InverseSolution(Configuration):
 class MinimumNormInverseSolution(InverseSolution):
     """Normalized minimum-norm inverse configuration."""
 
-    DICT_ATTRS = ('kind', 'ori', 'snr', 'method', 'depth', 'pick_normal')
+    CACHE_ATTRS = ('kind', 'ori', 'snr', 'method', 'depth', 'pick_normal')
 
     def __init__(
             self,

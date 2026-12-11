@@ -30,7 +30,7 @@ def arctanh(r: NDVar | float) -> NDVar | float:
 
 class Estimator(Configuration):
     """Base class for TRF estimators"""
-    # Subclasses select a fitting algorithm and declare its parameters through ``DICT_ATTRS``.
+    # Subclasses select a fitting algorithm and declare its parameters through ``CACHE_ATTRS``.
     # The cross-validation parameters are those of :func:`eelbrain.split_data`; each estimator owns their defaults and validation, because the constraints differ between algorithms.
 
     # Dependencies (registered derivative names) that :meth:`_fit` needs beyond
@@ -202,7 +202,7 @@ class Boosting(Estimator):
         Fit a backward model (predict the stimulus from the response). Only
         valid with a single-term model.
     """
-    DICT_ATTRS = ('basis', 'basis_window', 'error', 'delta', 'mindelta', 'selective_stopping', 'scale_data', 'partitions', 'split', 'scheme', 'validate', 'test', 'min_section', 'partition_results', 'backward')
+    CACHE_ATTRS = ('basis', 'basis_window', 'error', 'delta', 'mindelta', 'selective_stopping', 'scale_data', 'partitions', 'split', 'scheme', 'validate', 'test', 'min_section', 'partition_results', 'backward')
 
     def __init__(
             self,
@@ -393,8 +393,8 @@ class NCRF(Estimator):
     extra_inputs = ('fwd', 'cov')
     extra_input_fields = ('cov', 'mrisubject', 'src')
     requires_sensor_space = True
-    DICT_ATTRS = ('mu', 'basis_stride', 'n_iter', 'n_iterc', 'n_iterf', 'partitions', 'split', 'scheme', 'validate', 'min_section', 'tol', 'use_ES', 'basis_std')
-    DICT_DEFAULTS = {'solver_args': None, 'fit_args': None, 'version': None}
+    CACHE_ATTRS = ('mu', 'basis_stride', 'n_iter', 'n_iterc', 'n_iterf', 'partitions', 'split', 'scheme', 'validate', 'min_section', 'tol', 'use_ES', 'basis_std')
+    CACHE_DEFAULTS = {'solver_args': None, 'fit_args': None, 'version': None}
     metric_keys = ('mu', 'explained_variance', 'l2_error', 'cross_fit', 'weighted_l2_error')
 
     def __init__(
