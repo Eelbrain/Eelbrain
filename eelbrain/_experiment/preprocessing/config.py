@@ -11,6 +11,7 @@ concrete artifacts from these configurations live in
 from __future__ import annotations
 import fnmatch
 import logging
+import numbers
 from pathlib import Path
 from typing import Any
 import warnings
@@ -251,6 +252,80 @@ class CachedRawPipe(RawPipe):
             noise: bool = False,
     ) -> list[str]:
         return ctx.load(raw_node_name(self.source), options={'noise': noise}, view='bads')
+
+
+class RawNotchFilter(CachedRawPipe):
+    """Apply a notch filter to continuous raw data.
+
+    Parameters
+    ----------
+    source
+        Name of the raw pipe to use as input.
+    freqs
+        Frequencies to remove, in Hz. For example, ``60`` or
+        ``(60, 120, 180)``.
+    cache
+        Cache the resulting raw file.
+    n_jobs
+        Number of parallel jobs passed to
+        :meth:`mne.io.Raw.notch_filter`.
+    ...
+        :meth:`mne.io.Raw.notch_filter` parameters.
+
+    Notes
+    -----
+    Unlike :class:`RawFilter`, this filter is not applied to predictors when
+    using ``filter_x`` in TRF analyses.
+    """
+
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('freqs', 'n_jobs', 'kwargs')
+
+    def __init__(
+            self,
+            source: str,
+            freqs: float | Sequence[float],
+            cache: bool = True,
+            n_jobs: str | int | None = 1,
+            **kwargs,
+    ):
+        CachedRawPipe.__init__(self, source, cache)
+        # normalize so that equivalent definitions share one cache fingerprint
+        if isinstance(freqs, numbers.Real):  # includes numpy scalars
+            freqs = (freqs,)
+        elif isinstance(freqs, str):
+            raise ConfigurationError(f"RawNotchFilter: {freqs=}; needs to be a number or a sequence of numbers (in Hz)")
+        try:
+            self.freqs = tuple(float(f) for f in freqs)
+        except (TypeError, ValueError):
+            raise ConfigurationError(f"RawNotchFilter: {freqs=}; needs to be a number or a sequence of numbers (in Hz)")
+        self.n_jobs = n_jobs
+        self.kwargs = kwargs
+
+    def _make(
+            self,
+            raw: mne.io.BaseRaw,
+            *,
+            path: BIDSPath,
+            noise: bool = False,
+            raw_name: str = None,
+            log: logging.Logger | None = None,
+            source_pipe: RawSource | None = None,
+    ) -> mne.io.BaseRaw:
+        logger = log or LOG
+        logger.info(
+            "Raw %s: notch filtering %s Hz for %s...",
+            raw_name,
+            self.freqs,
+            path.fpath if not noise else path.find_empty_room().fpath,
+        )
+
+        raw.notch_filter(
+            freqs=self.freqs,
+            n_jobs=self.n_jobs,
+            verbose=MNE_VERBOSITY,
+            **self.kwargs,
+        )
+        return raw
 
 
 class RawFilter(CachedRawPipe):
