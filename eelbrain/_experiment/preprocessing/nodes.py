@@ -1013,17 +1013,45 @@ class RawDerivative(Derivative[mne.io.BaseRaw]):
                 deps.append(Dependency('raw-head-position'))
         return tuple(deps)
 
+    def _pipe_fingerprint(self) -> CachedRawPipe | dict[str, Any]:
+        if isinstance(self.pipe, RawMaxwell):
+            # origin_fallback only matters for recordings that use the device origin, for which the fingerprint records the origin instead (see fingerprint())
+            return {key: value for key, value in self.pipe._cache_form_().items() if key != 'origin_fallback'}
+        return self.pipe
+
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
-        fingerprint = {'pipe': self.pipe, 'raw': self.raw_name}
-        if ctx.options['noise'] and isinstance(self.pipe, RawMaxwell):
-            fingerprint['empty_room'] = 'head'  # filtered in the task recording's head frame (previously the device frame)
+        fingerprint = {'pipe': self._pipe_fingerprint(), 'raw': self.raw_name}
+        if isinstance(self.pipe, RawMaxwell):
+            if ctx.options['noise']:
+                fingerprint['empty_room'] = 'head'  # filtered in the task recording's head frame (previously the device frame)
+            # Like Covariance(max_condition), origin_fallback enters the fingerprint only through its effect, so that it does not invalidate recordings whose head shape can be fit: only a recording that uses the device origin records it. Rounded to 0.1 mm, so that numerical differences across versions do not invalidate the cache
+            if self.pipe.origin_fallback:
+                origin, fit_error = self.pipe._resolve_origin(self._task_info(ctx))
+                if fit_error is not None:
+                    if origin is None:
+                        fingerprint['origin'] = None  # building the recording raises an error
+                    else:
+                        fingerprint['origin'] = [round(float(coordinate), 4) for coordinate in origin]
         return fingerprint
+
+    def _task_info(self, ctx: Request) -> mne.Info:
+        """Info of the task recording, whose digitization and device-to-head transform determine the SSS origin (empty room recordings take them on)
+
+        The task recording is a declared dependency, so its info needs no edge of its own, which would invalidate existing caches.
+        """
+        if ctx.options['noise']:
+            # The 'reference' edge is the task recording without its data; loading a dependency by its label requires the build-deps context, which is re-entrant, so this is safe both from validity checks and from saving a built artifact (already inside it)
+            with ctx._build_deps_context():
+                return ctx.load('reference').info
+        # The source edge loads the full data, so read only the info, without the declared-dependency check (which applies when fingerprint() runs while saving a built artifact)
+        source = raw_node_name(self.pipe.source)
+        return ctx.registry.resolve(source, state={**ctx._state, 'raw': self.pipe.source}, options={'noise': False}).load(view='info')
 
     def dependency_fingerprint(self, ctx: Request, view: str | None = None) -> dict[str, Any]:
         if view == 'bads':
             return {
                 'raw': self.raw_name,
-                'pipe': self.pipe,
+                'pipe': self._pipe_fingerprint(),
                 'bads': self.pipe._collect_bads(ctx, noise=ctx.options['noise']),
             }
         return super().dependency_fingerprint(ctx, view)

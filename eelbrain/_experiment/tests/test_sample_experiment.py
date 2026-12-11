@@ -1443,6 +1443,50 @@ def test_maxwell_st_only_destination(samples_experiment):
 
 
 @requires_mne_sample_data
+def test_maxwell_origin_fingerprint(samples_experiment):
+    "Like Covariance(max_condition), origin_fallback enters the fingerprint only for recordings that use the device origin, so that it does not invalidate other caches"
+    set_log_level('warning', 'mne')
+    from eelbrain._experiment.tests.sample_experiment import SampleExperiment
+
+    root = samples_experiment(n_subjects=1)
+
+    def experiment(**kwargs):
+        class Experiment(SampleExperiment):
+            raw = {**SampleExperiment.raw, 'tsss': RawMaxwell('raw', st_duration=10., ignore_ref=True, st_correlation=.9, st_only=True, st_overlap=False, **kwargs)}
+        e = Experiment(root)
+        e.set('R0000', raw='1-40')
+        return e
+
+    def request(e, raw, noise=False):
+        return e._derivatives.resolve(raw_node_name(raw), state={**e.state, 'raw': raw}, options={'noise': noise})
+
+    e = experiment()
+    e.load_raw()
+    e.load_raw(noise=True)
+    assert 'origin' not in request(e, 'tsss').current_fingerprint()
+
+    # the sample data's head shape can be fit, so origin_fallback does not change the origin, and the caches stay valid
+    e_fallback = experiment(origin_fallback=True)
+    for noise in (False, True):
+        assert 'origin' not in request(e_fallback, 'tsss', noise).current_fingerprint()
+        assert request(e_fallback, 'tsss', noise).is_valid()
+        assert request(e_fallback, '1-40', noise).is_valid()
+
+    # a recording that uses the device origin records it, for the task and the empty room recording alike; the fingerprint is also computed while saving the built artifact
+    device_origin = np.array([0.001, -0.002, 0.05])
+    with patch.object(RawMaxwell, '_resolve_origin', return_value=(device_origin, RuntimeError("Cannot fit headshape"))):
+        for noise in (False, True):
+            assert request(e_fallback, 'tsss', noise).current_fingerprint()['origin'] == [0.001, -0.002, 0.05]
+            assert not request(e_fallback, 'tsss', noise).is_valid()
+        e_fallback.load_raw()
+        e_fallback.load_raw(noise=True)
+        assert request(e_fallback, 'tsss').is_valid()
+        # without origin_fallback, such a recording records nothing; its fallback cache is stale, and rebuilding it raises the error
+        assert 'origin' not in request(e, 'tsss').current_fingerprint()
+        assert not request(e, 'tsss').is_valid()
+
+
+@requires_mne_sample_data
 def test_covariance_max_condition(samples_experiment):
     "max_condition regularizes only where needed, and only invalidates dependents where it did"
     from eelbrain._experiment.covariance import RawCovariance

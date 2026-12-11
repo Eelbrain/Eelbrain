@@ -78,6 +78,11 @@ New in 0.43
     an ill-conditioned SSS basis now reports whether it occurred during bad
     channel detection (and which channels had been excluded from the interval)
     or in the filter proper.
+  - :class:`pipeline.RawMaxwell`: recordings whose head shape digitization is
+    insufficient for fitting the SSS origin now raise an informative error;
+    with ``origin_fallback=True``, the origin of the device coordinate frame is
+    used instead. Changing ``origin_fallback`` only invalidates the cache of
+    recordings that use the device origin.
   - New :attr:`pipeline.Pipeline.event_factors` attribute to read numeric
     ``events.tsv`` columns as categorial (:class:`Factor`).
   - The ``load_...`` methods accept ``show_dependencies=True`` to return the
