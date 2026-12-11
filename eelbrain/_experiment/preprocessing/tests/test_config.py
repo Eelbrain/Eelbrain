@@ -88,8 +88,8 @@ def test_maxwell_head_pos_semantic_dict():
         RawMaxwell('raw', st_duration=10., h_freq=None, filter_chpi=True)
     # origin_fallback is off by default, and omitted from the fingerprint at its default
     assert maxwell.origin_fallback is False
-    assert RawMaxwell('raw', st_duration=10., origin_fallback=False)._as_dict() == maxwell._as_dict()
-    assert RawMaxwell('raw', st_duration=10., origin_fallback=True)._as_dict() == {**maxwell._as_dict(), 'origin_fallback': True}
+    assert RawMaxwell('raw', st_duration=10., origin_fallback=False)._cache_form_() == maxwell._cache_form_()
+    assert RawMaxwell('raw', st_duration=10., origin_fallback=True)._cache_form_() == {**maxwell._cache_form_(), 'origin_fallback': True}
     # a user-specified origin is never replaced, but origin='auto' is
     with pytest.raises(ConfigurationError, match='origin_fallback=True has no effect'):
         RawMaxwell('raw', origin=(0., 0., 0.04), origin_fallback=True)

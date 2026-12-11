@@ -1016,7 +1016,7 @@ class RawDerivative(Derivative[mne.io.BaseRaw]):
     def _pipe_fingerprint(self) -> CachedRawPipe | dict[str, Any]:
         if isinstance(self.pipe, RawMaxwell):
             # origin_fallback only matters for recordings that use the device origin, for which the fingerprint records the origin instead (see fingerprint())
-            return {key: value for key, value in self.pipe._as_dict().items() if key != 'origin_fallback'}
+            return {key: value for key, value in self.pipe._cache_form_().items() if key != 'origin_fallback'}
         return self.pipe
 
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
