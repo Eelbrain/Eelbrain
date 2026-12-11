@@ -72,7 +72,12 @@ BIDS_TO_MNE_CHANNEL_TYPES = {
 }
 
 
-def resolve_raw_bids_path(ctx: Request, extension: str, require: bool = False) -> BIDSPath:
+def resolve_raw_bids_path(
+        ctx: Request,
+        extension: str,
+        require: bool = False,
+        noise: bool | None = None,
+) -> BIDSPath:
     """Locate the raw recording file described by ``ctx``.
 
     Parameters
@@ -84,8 +89,12 @@ def resolve_raw_bids_path(ctx: Request, extension: str, require: bool = False) -
     require
         Raise :exc:`FileMissingError` when no file exists at the expected location
         (by default, the expected location is returned even when it does not exist).
+    noise
+        Locate the empty room recording instead of the task recording (default: the ``noise`` option of ``ctx``).
     """
-    bids_path_ = bids_path(ctx.root, ctx.state, extension, datatype=ctx.datatype, noise=ctx.options['noise'])
+    if noise is None:
+        noise = ctx.options['noise']
+    bids_path_ = bids_path(ctx.root, ctx.state, extension, datatype=ctx.datatype, noise=noise)
     if bids_path_.fpath.exists():
         return bids_path_
     # Alternative path: split files
@@ -440,6 +449,10 @@ class RawSourceInput(Input[mne.io.BaseRaw]):
         """
         path = resolve_raw_bids_path(ctx, self.extension, require=True)
         raw = self._read_raw(path.fpath, preload=preload)
+        if ctx.options['noise']:
+            grade = self._reference_compensation_grade(ctx, raw)
+            if grade is not None:
+                raw.apply_gradient_compensation(grade, verbose=MNE_VERBOSITY)
         self._apply_bids_channels(path, raw)
         self._apply_bids_line_freq(path, raw)
         if self.pipe.montage:
@@ -447,6 +460,41 @@ class RawSourceInput(Input[mne.io.BaseRaw]):
         elif path.datatype == 'eeg':
             self._apply_bids_electrodes(path, raw)
         return raw
+
+    def _reference_compensation_grade(
+            self,
+            ctx: Request,
+            raw: mne.io.BaseRaw,
+    ) -> int | None:
+        """CTF compensation grade an empty room recording takes on from the task recording
+
+        Empty room recordings may be stored with a different grade than the
+        task recordings (e.g., in BIDS, empty room data with grade 0 alongside
+        task data with grade 3); ICA and noise covariance need the grade of the
+        task data.
+
+        Parameters
+        ----------
+        ctx
+            Request for the empty room recording.
+        raw
+            The empty room recording (the data need not be loaded).
+
+        Returns
+        -------
+        grade
+            The grade of the task recording, or ``None`` if the empty room
+            recording already has it, or has no compensation matrices to
+            change it (e.g., for data other than CTF).
+        """
+        if not raw.info['comps']:
+            return None
+        # Deliberately not tracked by the cache (neither a dependency nor in the fingerprint, which would mean reading the header on every cache check): task recordings are source data that should not change grade; caches made before the grade was matched need to be deleted once
+        reference_path = resolve_raw_bids_path(ctx, self.extension, require=True, noise=False)
+        grade = self._read_raw(reference_path.fpath, preload=False).compensation_grade
+        if grade == raw.compensation_grade:
+            return None
+        return grade
 
     @staticmethod
     def _find_bids_channels(path: BIDSPath) -> Path | None:
