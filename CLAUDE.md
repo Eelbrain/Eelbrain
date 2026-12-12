@@ -18,6 +18,10 @@ Never:
   - Avoid heavily nested one-liners
   - Use meaningful variable names
 
+# Cache fingerprints
+
+- When adding a parameter to a `Configuration` subclass, or when a wrapped function (e.g., in MNE) announces a default change, follow the rule at `Configuration.CACHE_DEFAULTS` in `eelbrain/_experiment/configuration.py`.
+
 # Environment
 
 The development and testing environment is `env-dev.yml`.
