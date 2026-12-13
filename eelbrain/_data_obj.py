@@ -1922,7 +1922,11 @@ class Var(Named):
         args = op_name(self, 'diff(', name=name)
         if len(self) == 0:
             return Var(np.empty(0), *args)
-        return Var(np.ediff1d(self.x, to_end, to_begin), *args)
+        x = self.x
+        # np.ediff1d does not cast integer data to accommodate float values
+        if x.dtype.kind != 'f' and not all(value is None or isinstance(value, Integral) for value in (to_begin, to_end)):
+            x = x.astype(float)
+        return Var(np.ediff1d(x, to_end, to_begin), *args)
 
     # def difference(self, x, v1, v2, match):
     #     """

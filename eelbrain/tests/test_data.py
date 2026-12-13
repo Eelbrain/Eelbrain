@@ -1943,6 +1943,10 @@ def test_var():
     assert_dataobj_equal(w.log(10), Var(np.log10(w.x), 'v', {**info, 'longname': 'log10(abs(v))'}))
     assert_dataobj_equal(w.log(42), Var(np.log(w.x) / log(42), 'v', {**info, 'longname': 'log42(abs(v))'}))
 
+    # diff: to_begin and to_end are added to the differences (and can change the dtype)
+    assert_array_equal(Var([1, 2, 4]).diff(), [1, 2])
+    assert_array_equal(Var([1, 2, 4]).diff(to_begin=-1, to_end=np.inf), [-1, 1, 2, np.inf])
+
     # assignment
     tgt1 = np.arange(10)
     tgt2 = np.tile(np.arange(5), 2)

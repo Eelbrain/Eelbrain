@@ -43,6 +43,11 @@ def test_prepare_continuous_epoch_dataset():
     assert list(ds[0, 'events']['epoch_time']) == pytest.approx([0.0, 0.1, 0.2])
     assert list(ds[1, 'events']['epoch_time']) == pytest.approx([1.0, 1.1])
 
+    # onsets read from events.tsv are integers when they fall on whole seconds
+    ds = Dataset({'onset': Var([0, 1, 2, 10, 11]), 'sample': Var([0, 1000, 2000, 10000, 11000])}, info={'raw.samplingrate': 1000})
+    ds = ContinuousEpoch('task', split=5)._prepare_selected_events(ds, 'R0001', options)
+    assert list(ds['epoch_time']) == [0, 10]
+
 
 def test_combine_event_dataset_bids_entities():
     "Varying BIDS entities become columns; invariant entities remain in info"
