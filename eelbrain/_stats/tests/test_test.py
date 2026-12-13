@@ -101,6 +101,7 @@ def test_mcp_adjust():
     # Hochberg step-up and Bonferroni
     assert_allclose(_test.mcp_adjust([0.04, 0.001, 0.2, 0.01], 'hochberg'), [0.08, 0.004, 0.2, 0.03])
     assert_allclose(_test.mcp_adjust([0.001, 0.01, 0.04, 0.2], 'bonferroni'), [0.004, 0.04, 0.16, 0.8])
+    assert_allclose(_test.mcp_adjust([0.4, 0.05, 0.6], 'bonferroni'), [1.0, 0.15, 1.0])
 
 
 def test_ttest():

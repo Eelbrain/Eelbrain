@@ -258,7 +258,7 @@ def mcp_adjust(ps: Sequence[float], method: Literal['hochberg', 'bonferroni', 'h
         return ps
     method_ = method.lower()
     if method_ == 'bonferroni':
-        ps_adjusted = [p * n for p in ps]
+        ps_adjusted = [min(p * n, 1.0) for p in ps]
     elif method_ in ('hochberg', 'holm'):
         ascsort = np.argsort(ps)
         ps_asc = np.array(ps)[ascsort]
