@@ -702,7 +702,8 @@ class ContinuousEpoch(EpochBase):
         ds = super()._prepare_selected_events(ds, subject, options)
 
         split_threshold = self.split + self.pad_start + self.pad_end
-        onsets = np.flatnonzero(ds['onset'].diff(to_begin=split_threshold + 1) >= split_threshold)
+        # onsets: locations (event index) at which to split the continuous epoch
+        onsets = np.flatnonzero(ds['onset'].diff(to_begin=np.inf) >= split_threshold)
         illegal = {'epoch_time', 'events', 'tmax'}.intersection(ds)
         if illegal:
             raise RuntimeError(f"Events contain variables with reserved names: {', '.join(illegal)}")
