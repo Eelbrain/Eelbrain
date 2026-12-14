@@ -98,10 +98,15 @@ def test_mcp_adjust():
     assert_allclose(_test.mcp_adjust([0.6, 0.04, 0.35, 0.001], 'holm'), [0.7, 0.12, 0.7, 0.004])
     # Cap at 1.0 when (n - i) * p > 1
     assert_allclose(_test.mcp_adjust([0.4, 0.5, 0.6], 'holm'), [1.0, 1.0, 1.0])
-    # Hochberg step-up and Bonferroni
-    assert_allclose(_test.mcp_adjust([0.04, 0.001, 0.2, 0.01], 'hochberg'), [0.08, 0.004, 0.2, 0.03])
+    # Hochberg step-up: same input as Holm monotonicity, but the two largest are 0.6 instead of 0.7
+    assert_allclose(_test.mcp_adjust([0.6, 0.04, 0.35, 0.001], 'hochberg'), [0.6, 0.12, 0.6, 0.004])
+    # Bonferroni
     assert_allclose(_test.mcp_adjust([0.001, 0.01, 0.04, 0.2], 'bonferroni'), [0.004, 0.04, 0.16, 0.8])
     assert_allclose(_test.mcp_adjust([0.4, 0.05, 0.6], 'bonferroni'), [1.0, 0.15, 1.0])
+    # NaN stays NaN without affecting the other p-values
+    assert_allclose(_test.mcp_adjust([0.001, np.nan, 0.3], 'holm'), [0.003, np.nan, 0.6])
+    assert_allclose(_test.mcp_adjust([0.001, np.nan, 0.3], 'hochberg'), [0.003, np.nan, 0.6])
+    assert_allclose(_test.mcp_adjust([0.001, np.nan, 0.3], 'bonferroni'), [0.003, np.nan, 0.9])
 
 
 def test_ttest():
