@@ -197,27 +197,25 @@ def test_head_position_ctf():
 
 
 @requires_mne_testing_data
-def test_match_compensation_grade(tmp_path):
+def test_match_compensation_grade_ctf(tmp_path):
     "Empty room recordings take on the CTF compensation grade of the task recording"
     ctf_path = mne.datasets.testing.data_path(download=False) / 'CTF' / 'testdata_ctf.ds'
     raw_ctf = mne.io.read_raw_ctf(ctf_path, verbose=False).crop(0, 1)
     assert raw_ctf.compensation_grade == 0
     # empty room stored without compensation (grade 0), task data stored with compensation, as in some BIDS data sets
-    paths = {
-        noise: BIDSPath(root=tmp_path, subject=subject, task=task, datatype='meg', suffix='meg', extension='.fif')
-        for noise, subject, task in ((False, '01', 'test'), (True, 'emptyroom', 'noise'))
-    }
+    paths = {noise: BIDSPath(root=tmp_path, subject='01', task=task, datatype='meg', suffix='meg', extension='.fif') for noise, task in ((False, 'test'), (True, 'noise'))}
     paths[True].fpath.parent.mkdir(parents=True)
     raw_ctf.save(paths[True].fpath, verbose=False)
-    paths[False].fpath.parent.mkdir(parents=True)
 
-    def resolve(ctx, extension, require=False, noise=None):
-        return paths[ctx.options['noise'] if noise is None else noise]
+    def make_ctx(noise: bool):
+        def load(name, options):
+            return node._load_raw(make_ctx(options['noise']), preload=options['preload'])
+        return SimpleNamespace(root=tmp_path, options={'noise': noise}, load=load)
 
     node = RawSourceInput('raw', RawSource(), '.fif')
-    ctx = SimpleNamespace(root=tmp_path, options={'noise': True})
-    with patch('eelbrain._experiment.preprocessing.nodes.resolve_raw_bids_path', resolve):
-        for grade in (3, 0):
+    ctx = make_ctx(True)
+    with patch('eelbrain._experiment.preprocessing.nodes.resolve_raw_bids_path', lambda ctx, extension, require=False: paths[ctx.options['noise']]):
+        for grade in (0, 3):
             raw_ctf.copy().apply_gradient_compensation(grade).save(paths[False].fpath, overwrite=True, verbose=False)
             # compensated with the matrices stored in the empty room file (the FIFF round trip rounds them to single precision, so the task data compensated from the CTF original differ slightly)
             expected = mne.io.read_raw_fif(paths[True].fpath, preload=True, verbose=False).apply_gradient_compensation(grade).get_data()
@@ -226,13 +224,12 @@ def test_match_compensation_grade(tmp_path):
                 assert raw_er.compensation_grade == grade
                 np.testing.assert_allclose(raw_er.get_data(), expected, rtol=1e-12, atol=0)
         # task recordings are read as stored
-        assert node._load_raw(SimpleNamespace(root=tmp_path, options={'noise': False}), preload=False).compensation_grade == 0
+        assert node._load_raw(make_ctx(False), preload=False).compensation_grade == 3
         # without compensation matrices, the grade is not changed
-        raw_ctf.copy().apply_gradient_compensation(3).save(paths[False].fpath, overwrite=True, verbose=False)
-        raw_er = mne.io.read_raw_fif(paths[True].fpath, verbose=False)
-        with raw_er.info._unlock():
-            raw_er.info['comps'] = []
-        assert node._reference_compensation_grade(ctx, raw_er) is None
+        with raw_ctf.info._unlock():
+            raw_ctf.info['comps'] = []
+        raw_ctf.save(paths[True].fpath, overwrite=True, verbose=False)
+        assert node._load_raw(ctx, preload=False).compensation_grade == 0
 
 
 @requires_mne_testing_data
