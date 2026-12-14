@@ -341,12 +341,14 @@ def test_raw_filter_predictor_nyquist():
 
 
 def test_raw_notch_filter():
-    "RawNotchFilter removes line noise from the raw data, but is not applied to predictors"
+    "RawNotchFilter removes line noise from the raw data, with notch widths that do not depend on the MNE default; it is not applied to predictors"
+    # the fingerprint stores freqs as floats, and the notch width ratio
     pipe = RawNotchFilter('raw', (60, 120), method='iir')
     assert pipe._cache_form_() == {
         'type': 'RawNotchFilter',
         'source': 'raw',
         'freqs': (60.0, 120.0),
+        'notch_width_ratio': 0.01,
         'n_jobs': 1,
         'kwargs': {'method': 'iir'},
     }
@@ -355,12 +357,23 @@ def test_raw_notch_filter():
     assert RawNotchFilter('raw', [60, 120])._cache_form_() == RawNotchFilter('raw', (60, 120))._cache_form_()
     assert RawNotchFilter('raw', np.int64(60))._cache_form_() == RawNotchFilter('raw', 60)._cache_form_()
     assert RawNotchFilter('raw', np.arange(60, 181, 60)).freqs == (60.0, 120.0, 180.0)
+    # invalid frequencies are rejected when the pipe is defined, before any data are loaded
     with pytest.raises(ConfigurationError):
         RawNotchFilter('raw', '60')
     with pytest.raises(ConfigurationError):
         RawNotchFilter('raw', [60, 'x'])
     with pytest.raises(ConfigurationError):
         RawNotchFilter('raw', None)
+    for invalid_freqs in ([], 0, -60, [60, np.inf], [60, np.nan]):
+        with pytest.raises(ConfigurationError):
+            RawNotchFilter('raw', invalid_freqs)
+    # a notch width of 0 would remove nothing
+    with pytest.raises(ConfigurationError):
+        RawNotchFilter('raw', 60, notch_width_ratio=0)
+    # notch_widths=None is the default; explicit notch_widths and notch_width_ratio are part of the fingerprint
+    assert RawNotchFilter('raw', 60, notch_widths=None)._cache_form_() == RawNotchFilter('raw', 60)._cache_form_()
+    assert RawNotchFilter('raw', 60, notch_widths=1.)._cache_form_() != RawNotchFilter('raw', 60)._cache_form_()
+    assert RawNotchFilter('raw', 60, notch_width_ratio=1 / 50)._cache_form_() != RawNotchFilter('raw', 60)._cache_form_()
 
     # 10 Hz signal with 60 and 120 Hz line noise
     sfreq = 1000.
@@ -369,6 +382,11 @@ def test_raw_notch_filter():
     noise = np.sin(2 * np.pi * 60 * times) + 0.5 * np.sin(2 * np.pi * 120 * times)
     raw = mne.io.RawArray(np.vstack([signal_10 + noise] * 2), mne.create_info(['EEG 001', 'EEG 002'], sfreq, 'eeg'))
     path = SimpleNamespace(fpath='sub-01_task-sample_eeg.fif')
+    # notch_widths are derived from notch_width_ratio, independent of the MNE default
+    out = RawNotchFilter('raw', (60, 120), notch_width_ratio=1 / 50)._make(raw.copy(), path=path, raw_name='notch')
+    expected = raw.copy().notch_filter((60, 120), notch_widths=np.array([1.2, 2.4]), verbose=False)
+    np.testing.assert_allclose(out.get_data(), expected.get_data())
+    # with the default width, line noise is removed and the 10 Hz signal is kept
     out = RawNotchFilter('raw', (60, 120))._make(raw, path=path, raw_name='notch')
     # amplitude at each frequency, ignoring filter edge effects
     data = out.get_data()[0, 2000:-2000]

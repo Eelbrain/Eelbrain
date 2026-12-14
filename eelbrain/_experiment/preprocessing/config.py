@@ -11,6 +11,7 @@ concrete artifacts from these configurations live in
 from __future__ import annotations
 import fnmatch
 import logging
+import math
 import numbers
 from pathlib import Path
 from typing import Any
@@ -269,6 +270,11 @@ class RawNotchFilter(CachedRawPipe):
     n_jobs
         Number of parallel jobs passed to
         :meth:`mne.io.Raw.notch_filter`.
+    notch_width_ratio
+        Width of each stop band relative to its frequency (e.g., the default
+        ``1 / 100`` removes a 0.6 Hz wide band around 60 Hz). Used to set
+        ``notch_widths`` explicitly, so that the filter does not depend on the
+        MNE default. Ignored when ``notch_widths`` is specified.
     ...
         :meth:`mne.io.Raw.notch_filter` parameters.
 
@@ -278,7 +284,7 @@ class RawNotchFilter(CachedRawPipe):
     using ``filter_x`` in TRF analyses.
     """
 
-    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('freqs', 'n_jobs', 'kwargs')
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('freqs', 'notch_width_ratio', 'n_jobs', 'kwargs')
 
     def __init__(
             self,
@@ -286,6 +292,7 @@ class RawNotchFilter(CachedRawPipe):
             freqs: float | Sequence[float],
             cache: bool = True,
             n_jobs: str | int | None = 1,
+            notch_width_ratio: float = 1 / 100,
             **kwargs,
     ):
         CachedRawPipe.__init__(self, source, cache)
@@ -295,9 +302,18 @@ class RawNotchFilter(CachedRawPipe):
         elif isinstance(freqs, str):
             raise ConfigurationError(f"RawNotchFilter: {freqs=}; needs to be a number or a sequence of numbers (in Hz)")
         try:
-            self.freqs = tuple(float(f) for f in freqs)
+            freqs = tuple(float(f) for f in freqs)
         except (TypeError, ValueError):
             raise ConfigurationError(f"RawNotchFilter: {freqs=}; needs to be a number or a sequence of numbers (in Hz)")
+        if not freqs or not all(math.isfinite(f) and f > 0 for f in freqs):
+            raise ConfigurationError(f"RawNotchFilter: {freqs=}; needs at least one frequency, and all frequencies need to be finite and positive")
+        if not isinstance(notch_width_ratio, numbers.Real) or not math.isfinite(notch_width_ratio) or notch_width_ratio <= 0:
+            raise ConfigurationError(f"RawNotchFilter: {notch_width_ratio=}; needs to be a finite, positive number")
+        # notch_widths=None means the default, derived from notch_width_ratio
+        if 'notch_widths' in kwargs and kwargs['notch_widths'] is None:
+            del kwargs['notch_widths']
+        self.freqs = freqs
+        self.notch_width_ratio = float(notch_width_ratio)
         self.n_jobs = n_jobs
         self.kwargs = kwargs
 
@@ -319,11 +335,15 @@ class RawNotchFilter(CachedRawPipe):
             path.fpath if not noise else path.find_empty_room().fpath,
         )
 
+        # set notch_widths explicitly, so that the filter does not depend on the MNE default
+        notch_kwargs = self.kwargs
+        if 'notch_widths' not in notch_kwargs:
+            notch_kwargs = {**notch_kwargs, 'notch_widths': numpy.array(self.freqs) * self.notch_width_ratio}
         raw.notch_filter(
             freqs=self.freqs,
             n_jobs=self.n_jobs,
             verbose=MNE_VERBOSITY,
-            **self.kwargs,
+            **notch_kwargs,
         )
         return raw
 
