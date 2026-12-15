@@ -16,7 +16,7 @@ from ..pathing import MRI_SDIR
 from ..source import ROIData, roi_data_from_dataset
 from ..source.nodes import _subject_state
 from .config import ResolvedTestNDSpec, Test, TwoStageTest
-from .nodes import RESULT_OPTION_DEFAULTS, RESULT_SOURCE_GROUP_KEY_FIELDS, ROITestResult, ResultOutputDerivative
+from .nodes import RESULT_OPTION_DEFAULTS, RESULT_SOURCE_GROUP_KEY_FIELDS, GroupTestResultDerivative, ROITestResult
 
 
 class ROI2StageResult(ROITestResult):
@@ -223,14 +223,10 @@ class TwoStageLevel1Derivative(Derivative[Any]):
         save.pickle(value, path)
 
 
-class TwoStageLevel2Derivative(ResultOutputDerivative):
+class TwoStageLevel2Derivative(GroupTestResultDerivative):
     """Cached second-stage group result for two-stage tests."""
     name = 'two-stage-level-2'
     key_fields = RESULT_SOURCE_GROUP_KEY_FIELDS
-    cache_suffix = '.pickle'
-    path = Derivative.path
-    key_options = {**RESULT_OPTION_DEFAULTS, 'disconnect_labels': False}
-    view_options = {}
 
     def __init__(
             self,
@@ -242,9 +238,6 @@ class TwoStageLevel2Derivative(ResultOutputDerivative):
     ):
         super().__init__(tests, epochs, parcs, groups)
         self.mri_subjects = mri_subjects
-
-    def cache_label(self, ctx: Request) -> str:
-        return self._path_stem(ctx) if ctx.options['samples'] is None else f"{self._path_stem(ctx)}_samples-{ctx.options['samples']}"
 
     def validate_options(self, ctx: Request) -> None:
         _validate_two_stage_options(self.name, self.tests[ctx.options['test']], ctx.options['data'])
@@ -280,12 +273,3 @@ class TwoStageLevel2Derivative(ResultOutputDerivative):
         }
         n_trials_ds = combine([subject_result.n_trials_ds for subject_result in subject_results], incomplete='drop')
         return ROI2StageResult(subjects, ctx.options['samples'], n_trials_ds, None, results)
-
-    def load(self, ctx: Request, path: Path):
-        res = load.unpickle(path)
-        if ctx.options['data'].source:
-            update_subjects_dir(res, ctx.root / MRI_SDIR, 2)
-        return res
-
-    def save(self, ctx: Request, path: Path, value) -> None:
-        save.pickle(value, path)

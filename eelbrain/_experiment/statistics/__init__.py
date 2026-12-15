@@ -21,8 +21,8 @@ from .config import (
 )
 from .nodes import (
     EvokedTestDataDerivative,
+    GroupTestResultDerivative,
     ROITestResult,
-    ResultOutputDerivative,
     TestResultDerivative,
 )
 from .two_stage_nodes import (
