@@ -367,7 +367,7 @@ class RawFilter(CachedRawPipe):
     --------
     Pipeline.raw
     """
-    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('l_freq', 'h_freq', 'n_jobs', 'kwargs')
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('l_freq', 'h_freq', 'kwargs')  # not n_jobs: it does not affect the result
 
     def __init__(
             self,
