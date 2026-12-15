@@ -491,13 +491,11 @@ class ResolvedTestNDSpec:
 
     def make_result(
             self,
-            node: Any,
             y: str | Var | NDVar | list[NDVar],
             ds: Dataset,
-            test: Test,
+            test_obj: Test,
             force_permutation: bool = False,
     ) -> Any:
-        test_obj = test if isinstance(test, Test) else node.tests[test]
         if isinstance(y, str):
             y = ds.eval(y)
         if isinstance(y, Var):

@@ -1013,7 +1013,7 @@ class TRFModelTestDerivative(Derivative[Any]):
     def build(self, ctx: Request) -> Any:
         ds, y, test_obj = self._test_data(ctx)
         test_spec = ResolvedTestNDSpec.from_request(ctx, time=False)
-        return test_spec.make_result(self, y, ds, test_obj)
+        return test_spec.make_result(y, ds, test_obj)
 
     def apply_view_options(self, ctx: Request, value: Any) -> Any:
         if not ctx.view_options['return_data']:

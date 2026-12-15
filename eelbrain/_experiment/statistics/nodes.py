@@ -14,7 +14,7 @@ from __future__ import annotations
 from inspect import getfullargspec
 import logging
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 from ... import load
 from ... import save
@@ -25,18 +25,10 @@ from ..._text import enumeration
 from ..._stats.testnd import _MergedTemporalClusterDist
 from ..data import DataSpec
 from ..derivative_cache import Dependency, Derivative, OptionSpec, Request, UncachedDerivative
-from ..pathing import (
-    MRI_SDIR,
-    join_stem_parts,
-    report_export_path,
-    test_basename,
-    time_window_str,
-)
+from ..pathing import MRI_SDIR, join_stem_parts, time_window_str
 from ..source import ROIData
 from .config import ResolvedTestNDSpec, Test
 
-T = TypeVar('T')
-USE_CTX = object()
 # False and None both mean no source-space baseline correction; normalize to None so that both share one cached artifact
 SRC_BASELINE_OPTION = OptionSpec(None, normalize=lambda src_baseline: src_baseline or None)
 
@@ -82,30 +74,6 @@ RESULT_SOURCE_GROUP_KEY_FIELDS = (
 )
 
 
-def _test_result_options(
-        ctx: Request,
-        *,
-        data: DataSpec | object = USE_CTX,
-) -> dict[str, Any]:
-    if data is USE_CTX:
-        data = ctx.options['data']
-    out = {
-        'data': data,
-        'samples': ctx.options['samples'],
-        'test': ctx.options['test'],
-        'tstart': ctx.options['tstart'],
-        'tstop': ctx.options['tstop'],
-        'pmin': ctx.options['pmin'],
-        'baseline': ctx.options['baseline'],
-        'src_baseline': ctx.options['src_baseline'],
-        'smooth': ctx.options['smooth'],
-        'samplingrate': ctx.options['samplingrate'],
-    }
-    if 'disconnect_labels' in ctx.options:
-        out['disconnect_labels'] = ctx.options['disconnect_labels']
-    return out
-
-
 def _validate_post_aggregation_test_vars(test_obj: Test):
     """Make sure user is not trying to base aggregation on test-specific vars"""
     model_vars = set(filter(None, (test_obj.model or '').split('%')))
@@ -113,13 +81,6 @@ def _validate_post_aggregation_test_vars(test_obj: Test):
     if missing_model_vars:
         vars_desc = enumeration(sorted(missing_model_vars))
         raise ConfigurationError(f"For evoked tests, Test.vars are computed after averaging. Model variable {vars_desc} can not be provided through Test.vars. Use TwoStageTest or Pipeline.variables instead.")
-
-
-def sampled_artifact_path(path: str | Path, samples: int | None) -> Path:
-    path = Path(path)
-    if samples is None:
-        return path
-    return path.with_name(f"{path.stem}_samples-{samples}{path.suffix}")
 
 
 class ROITestResult:
@@ -156,31 +117,13 @@ class ROITestResult:
         self.__init__(**state)
 
 
-class ResultOutputDerivative(Derivative[T]):
-    """Shared base for cached result/report/movie outputs.
+class GroupTestResultDerivative(Derivative[Any]):
+    """Shared base for cached group-level test results.
 
-    This is a :class:`~eelbrain._experiment.derivative_cache.Derivative`
-    subclass with a fixed pattern:
-
-    - Subclasses declare their cache identity through ``key_fields`` and
-      ``key_options``.
-    - :meth:`fingerprint` records configured test/epoch/parc definitions.
-    - :meth:`path` chooses a user-facing export path, with optional
-      ``samples``-specific disambiguation.
-    - :meth:`load` returns that path, and :meth:`save` is a no-op, because
-      subclasses normally create the final output file directly in
-      :meth:`build` rather than serializing a separate in-memory artifact.
-
-    Subclasses usually extend this template by overriding:
-
-    - :meth:`dependencies` and :meth:`build` as ordinary derivative hooks
-    - :meth:`_path_stem` or :meth:`_default_output_path` to customize export
-      naming
+    Subclasses define the key fields, :meth:`dependencies` and :meth:`build`.
 
     Options
     -------
-    dst
-        Optional explicit output path.
     samples
         Permutation/sample count stored in the cache identity.
     data
@@ -204,10 +147,8 @@ class ResultOutputDerivative(Derivative[T]):
         Optional source-space smoothing.
     """
     cache_log_level = logging.INFO
-    single_subject = False
-    sampled_path = False
-    key_options = RESULT_OPTION_DEFAULTS
-    view_options = {'dst': None}
+    cache_suffix = '.pickle'
+    key_options = {**RESULT_OPTION_DEFAULTS, 'disconnect_labels': False}
 
     def __init__(
             self,
@@ -221,104 +162,40 @@ class ResultOutputDerivative(Derivative[T]):
         self.parcs = parcs
         self.groups = groups
 
-    def _result_model(self, ctx: Request) -> str:
-        """Model that groups trials for this result; derived from the test definition by default."""
-        return self.tests[ctx.options['test']].model or ''
-
-    def _path_context_parts(self, ctx: Request) -> list[str]:
-        """Path-stem parts derived from analysis context/state."""
-        data = ctx.options['data']
-        parts = [f'data-{data.string}', f'raw-{ctx.state["raw"]}', f'rej-{ctx.state["epoch_rejection"]}']
-        model = self._result_model(ctx)
-        if model:
-            parts.append(f'model-{model}')
-        if ctx.state['equalize_evoked_count']:
-            parts.append(f'count-{ctx.state["equalize_evoked_count"]}')
-        if data.source:
-            parts.extend((f'cov-{ctx.state["cov"]}', f'src-{ctx.state["src"]}', f'inv-{ctx.state["inv"]}', f'parc-{ctx.state["parc"]}'))
-        return parts
-
-    def _path_option_parts(self, ctx: Request) -> list[str]:
-        """Path-stem parts derived from analysis options."""
-        parts = []
-        baseline = ctx.options['baseline']
-        src_baseline = ctx.options['src_baseline']
-        pmin = ctx.options['pmin']
-        samplingrate = ctx.options['samplingrate']
-        smooth = ctx.options['smooth']
-        if baseline is False:
-            parts.append('nobl')
-        elif baseline not in (None, True):
-            parts.append(f'bl-{time_window_str(baseline)}')
-        if src_baseline is True:
-            parts.append('srcbl')
-        elif src_baseline not in (None, False):
-            parts.append(f'srcbl-{time_window_str(src_baseline)}')
-        if ctx.options.get('disconnect_labels', False):
-            parts.append('disconnect-labels')
-        if pmin == 'tfce':
+    def cache_label(self, ctx: Request) -> str:
+        options = ctx.options
+        parts = [f'test-{options["test"]}', f'epoch-{ctx.state["epoch"]}', f'data-{options["data"].string}']
+        if options['pmin'] == 'tfce':
             parts.append('tfce')
-        elif pmin is not None:
-            parts.append(f'p-{pmin}')
-        if pmin is not None and ctx.options['data'].source and ctx.state['adjacency']:
-            parts.append(f'adj-{ctx.state["adjacency"]}')
-        if ctx.options['tstart'] is not None or ctx.options['tstop'] is not None:
-            parts.append(f'tw-{time_window_str((ctx.options["tstart"], ctx.options["tstop"]))}')
-        if samplingrate is not None:
-            parts.append(f'sr-{samplingrate:g}Hz')
-        if smooth:
-            parts.append(f'sm-{int(round(smooth * 1000))}mm')
-        return parts
-
-    def _path_stem(self, ctx: Request) -> str:
-        """Default export stem used by :meth:`path`."""
-        return join_stem_parts(
-            test_basename(ctx.state, datatype=ctx.datatype),
-            f'epoch-{ctx.state["epoch"]}',
-            f'test-{ctx.options["test"]}',
-            self._path_context_parts(ctx),
-            self._path_option_parts(ctx),
-        )
-
-    def _default_output_path(self, ctx: Request) -> Path:
-        """Default user-facing export path used when ``dst`` is not set."""
-        return ctx.root / report_export_path(ctx.state, self.name, self._path_stem(ctx), self.single_subject)
+        elif options['pmin'] is not None:
+            parts.append(f'p-{options["pmin"]}')
+        if options['tstart'] is not None or options['tstop'] is not None:
+            parts.append(f'tw-{time_window_str((options["tstart"], options["tstop"]))}')
+        if options['samples'] is not None:
+            parts.append(f'samples-{options["samples"]}')
+        return join_stem_parts(parts)
 
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
         out = {
             'test': self.tests[ctx.options['test']]._cache_form_without_vars(),
             'epoch': self.epochs[ctx.state['epoch']],
-            'single_subject': self.single_subject,
+            'subjects': self.groups[ctx.state['group']],
         }
-        if not self.single_subject:
-            out['subjects'] = self.groups[ctx.state['group']]
         if ctx.options['data'].source and ctx.state['parc'] in self.parcs:
             out['parc'] = self.parcs[ctx.state['parc']]
         return out
 
-    def path(
-            self,
-            ctx: Request,
-    ) -> Path:
-        dst = ctx.view_options['dst']
-        path = Path(dst) if dst else self._default_output_path(ctx)
-        if self.sampled_path:
-            path = sampled_artifact_path(path, ctx.options['samples'])
-        return path
+    def normalize_stored_fingerprint(self, fingerprint: dict[str, Any]) -> None:
+        fingerprint.pop('single_subject', None)  # constant entry in fingerprints stored before its removal
 
-    def load(
-            self,
-            ctx: Request,
-            path: Path) -> T:
-        return path
+    def load(self, ctx: Request, path: Path) -> Any:
+        res = load.unpickle(path)
+        if ctx.options['data'].source:
+            update_subjects_dir(res, ctx.root / MRI_SDIR, 2)
+        return res
 
-    def save(
-            self,
-            ctx: Request,
-            path: Path,
-            value: T,
-    ) -> None:
-        return
+    def save(self, ctx: Request, path: Path, value: Any) -> None:
+        save.pickle(value, path)
 
 
 class EvokedTestDataDerivative(UncachedDerivative[Dataset | ROIData]):
@@ -440,17 +317,9 @@ class EvokedTestDataDerivative(UncachedDerivative[Dataset | ROIData]):
         return ds
 
 
-class TestResultDerivative(ResultOutputDerivative):
-    """Cached statistical test result.
-
-    Uses the shared result-output options from
-    :class:`ResultOutputDerivative`.
-    """
+class TestResultDerivative(GroupTestResultDerivative):
+    """Cached statistical test result (options: see :class:`GroupTestResultDerivative`)."""
     name = 'test-result'
-    cache_suffix = '.pickle'
-    path = Derivative.path
-    key_options = {**RESULT_OPTION_DEFAULTS, 'disconnect_labels': False}
-    view_options = {}
 
     def override_key_fields(self, ctx: Request) -> tuple[str, ...]:
         data = ctx.options['data']
@@ -459,9 +328,6 @@ class TestResultDerivative(ResultOutputDerivative):
         if data.source:
             return RESULT_SOURCE_GROUP_KEY_FIELDS
         return RESULT_SENSOR_GROUP_KEY_FIELDS
-
-    def cache_label(self, ctx: Request) -> str:
-        return join_stem_parts(self._path_stem(ctx), f'samples-{ctx.options["samples"]}') if ctx.options['samples'] is not None else self._path_stem(ctx)
 
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
         return (Dependency('evoked-test-data', options=ctx.options_for('evoked-test-data', *TEST_DATA_OPTION_NAMES)),)
@@ -476,7 +342,7 @@ class TestResultDerivative(ResultOutputDerivative):
             n_per_label = {label: len(ds['subject'].cells) for label, ds in data_value.label_data.items()}
             do_mcc = len(data_value.label_data) > 1 and ctx.options['pmin'] not in (None, 'tfce') and len(set(n_per_label.values())) == 1
             label_results = {
-                label: test_spec.make_result(self, 'label_tc', ds, test_obj, do_mcc)
+                label: test_spec.make_result('label_tc', ds, test_obj, do_mcc)
                 for label, ds in data_value.label_data.items()
             }
             merged_dist = _MergedTemporalClusterDist([res._cdist for res in label_results.values()]) if do_mcc else None
@@ -484,21 +350,4 @@ class TestResultDerivative(ResultOutputDerivative):
         if data.sensor and len(data_value.info['sensor_types']) > 1:
             desc = ', '.join(data_value.info['sensor_types'])
             raise RuntimeError(f"Data contains more than one sensor type ({desc}). Mass-univariate tests are not designed for multiple sensor types. Use the data argument to perform test on one sensor type.")
-        return test_spec.make_result(self, test_spec.data.response_key(data_value), data_value, test_obj)
-
-    def load(
-            self,
-            ctx: Request,
-            path: Path):
-        res = load.unpickle(path)
-        if ctx.options['data'].source and not ctx.options['data'].aggregate:
-            update_subjects_dir(res, ctx.root / MRI_SDIR, 2)
-        return res
-
-    def save(
-            self,
-            ctx: Request,
-            path: Path,
-            value,
-    ) -> None:
-        save.pickle(value, path)
+        return test_spec.make_result(test_spec.data.response_key(data_value), data_value, test_obj)

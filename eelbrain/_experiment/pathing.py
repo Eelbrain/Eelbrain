@@ -21,7 +21,6 @@ BIDS_ENTITY_PREFIX_MAP = {
 DERIV_DIR = Path('derivatives')
 CACHE_DIR = DERIV_DIR / 'eelbrain' / 'cache'
 LOG_DIR = DERIV_DIR / 'eelbrain' / 'logs'
-RESULTS_DIR = DERIV_DIR / 'eelbrain' / 'results'
 METHODS_DIR = DERIV_DIR / 'eelbrain' / 'methods'
 MRI_SDIR = DERIV_DIR / 'freesurfer'
 PREDICTOR_DIR = DERIV_DIR / 'predictors'
@@ -182,27 +181,6 @@ def join_stem_parts(*parts: Any) -> str:
         else:
             out.append(_slug(part))
     return '_'.join(out)
-
-
-def report_export_path(
-        state: dict[str, Any],
-        report_kind: str,
-        stem: str,
-        single_subject: bool = False,
-) -> Path:
-    if single_subject:
-        return RESULTS_DIR / report_kind / 'subjects' / _slug(state['subject']) / f'{stem}.html'
-    return RESULTS_DIR / report_kind / 'groups' / _slug(state['group']) / f'{stem}.html'
-
-
-def movie_export_path(
-        state: dict[str, Any],
-        stem: str,
-        single_subject: bool = False,
-) -> Path:
-    if single_subject:
-        return RESULTS_DIR / 'movies' / 'subjects' / _slug(state['subject']) / f'{stem}.mov'
-    return RESULTS_DIR / 'movies' / 'groups' / _slug(state['group']) / f'{stem}.mov'
 
 
 def coreg_report_path(state: dict[str, Any]) -> Path:
