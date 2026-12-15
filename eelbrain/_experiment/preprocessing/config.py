@@ -273,8 +273,12 @@ class RawNotchFilter(CachedRawPipe):
     notch_width_ratio
         Width of each stop band relative to its frequency (e.g., the default
         ``1 / 100`` removes a 0.6 Hz wide band around 60 Hz). Used to set
-        ``notch_widths`` explicitly, so that the filter does not depend on the
-        MNE default. Ignored when ``notch_widths`` is specified.
+        ``notch_widths``, so that the filter does not depend on the MNE
+        default. Ignored when ``notch_widths`` is specified.
+    notch_widths
+        Width of the stop bands in Hz, instead of deriving them from
+        ``notch_width_ratio``: one width for all frequencies, or one width for
+        each frequency. Stored with one width for each frequency.
     ...
         :meth:`mne.io.Raw.notch_filter` parameters.
 
@@ -284,7 +288,7 @@ class RawNotchFilter(CachedRawPipe):
     using ``filter_x`` in TRF analyses.
     """
 
-    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('freqs', 'notch_width_ratio', 'n_jobs', 'kwargs')
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('freqs', 'notch_widths', 'n_jobs', 'kwargs')
 
     def __init__(
             self,
@@ -293,27 +297,26 @@ class RawNotchFilter(CachedRawPipe):
             cache: bool = True,
             n_jobs: str | int | None = 1,
             notch_width_ratio: float = 1 / 100,
+            notch_widths: float | Sequence[float] | None = None,
             **kwargs,
     ):
         CachedRawPipe.__init__(self, source, cache)
         # normalize so that equivalent definitions share one cache fingerprint
-        if isinstance(freqs, numbers.Real):  # includes numpy scalars
-            freqs = (freqs,)
-        elif isinstance(freqs, str):
-            raise ConfigurationError(f"RawNotchFilter: {freqs=}; needs to be a number or a sequence of numbers (in Hz)")
-        try:
-            freqs = tuple(float(f) for f in freqs)
-        except (TypeError, ValueError):
-            raise ConfigurationError(f"RawNotchFilter: {freqs=}; needs to be a number or a sequence of numbers (in Hz)")
+        freqs = sequence_arg('RawNotchFilter.freqs', freqs, float, allow_none=False)
         if not freqs or not all(math.isfinite(f) and f > 0 for f in freqs):
             raise ConfigurationError(f"RawNotchFilter: {freqs=}; needs at least one frequency, and all frequencies need to be finite and positive")
         if not isinstance(notch_width_ratio, numbers.Real) or not math.isfinite(notch_width_ratio) or notch_width_ratio <= 0:
             raise ConfigurationError(f"RawNotchFilter: {notch_width_ratio=}; needs to be a finite, positive number")
-        # notch_widths=None means the default, derived from notch_width_ratio
-        if 'notch_widths' in kwargs and kwargs['notch_widths'] is None:
-            del kwargs['notch_widths']
+        # always store one notch width for each frequency, so that the filter does not depend on the MNE default
+        notch_widths = sequence_arg('RawNotchFilter.notch_widths', notch_widths, float)
+        if notch_widths is None:
+            notch_widths = tuple(freq * float(notch_width_ratio) for freq in freqs)
+        elif len(notch_widths) not in (1, len(freqs)) or not all(math.isfinite(width) and width >= 0 for width in notch_widths):
+            raise ConfigurationError(f"RawNotchFilter: {notch_widths=}; needs one width, or one width for each of the {len(freqs)} frequencies, and all widths need to be finite and non-negative")
+        elif len(notch_widths) == 1:
+            notch_widths = notch_widths * len(freqs)
         self.freqs = freqs
-        self.notch_width_ratio = float(notch_width_ratio)
+        self.notch_widths = notch_widths
         self.n_jobs = n_jobs
         self.kwargs = kwargs
 
@@ -335,15 +338,12 @@ class RawNotchFilter(CachedRawPipe):
             path.fpath if not noise else path.find_empty_room().fpath,
         )
 
-        # set notch_widths explicitly, so that the filter does not depend on the MNE default
-        notch_kwargs = self.kwargs
-        if 'notch_widths' not in notch_kwargs:
-            notch_kwargs = {**notch_kwargs, 'notch_widths': numpy.array(self.freqs) * self.notch_width_ratio}
         raw.notch_filter(
             freqs=self.freqs,
+            notch_widths=numpy.array(self.notch_widths),
             n_jobs=self.n_jobs,
             verbose=MNE_VERBOSITY,
-            **notch_kwargs,
+            **self.kwargs,
         )
         return raw
 

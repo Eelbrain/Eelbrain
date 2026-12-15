@@ -65,7 +65,7 @@ class Configuration:
     def _repr_args(self):
         args = []
         for name, param in inspect.signature(self.__class__).parameters.items():
-            value = getattr(self, name)
+            value = getattr(self, name, param.default)  # a parameter that is consumed by __init__ is not stored
             if param.default is param.empty:
                 args.append(repr(value))
             else:

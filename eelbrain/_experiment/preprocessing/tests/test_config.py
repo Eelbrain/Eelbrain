@@ -342,15 +342,15 @@ def test_raw_filter_predictor_nyquist():
 
 def test_raw_notch_filter():
     "RawNotchFilter removes line noise from the raw data, with notch widths that do not depend on the MNE default; it is not applied to predictors"
-    # the fingerprint stores freqs as floats, and the notch width ratio
-    pipe = RawNotchFilter('raw', (60, 120), method='iir')
+    # the fingerprint stores freqs and the notch widths as floats
+    pipe = RawNotchFilter('raw', (60, 120), method='spectrum_fit')
     assert pipe._cache_form_() == {
         'type': 'RawNotchFilter',
         'source': 'raw',
         'freqs': (60.0, 120.0),
-        'notch_width_ratio': 0.01,
+        'notch_widths': (60 / 100, 120 / 100),
         'n_jobs': 1,
-        'kwargs': {'method': 'iir'},
+        'kwargs': {'method': 'spectrum_fit'},
     }
     # equivalent definitions share one cache fingerprint
     assert RawNotchFilter('raw', 60)._cache_form_() == RawNotchFilter('raw', (60,))._cache_form_() == RawNotchFilter('raw', [60.])._cache_form_()
@@ -358,22 +358,29 @@ def test_raw_notch_filter():
     assert RawNotchFilter('raw', np.int64(60))._cache_form_() == RawNotchFilter('raw', 60)._cache_form_()
     assert RawNotchFilter('raw', np.arange(60, 181, 60)).freqs == (60.0, 120.0, 180.0)
     # invalid frequencies are rejected when the pipe is defined, before any data are loaded
-    with pytest.raises(ConfigurationError):
-        RawNotchFilter('raw', '60')
-    with pytest.raises(ConfigurationError):
-        RawNotchFilter('raw', [60, 'x'])
-    with pytest.raises(ConfigurationError):
-        RawNotchFilter('raw', None)
+    for invalid_freqs in ('60', [60, 'x'], None, True):
+        with pytest.raises(TypeError):
+            RawNotchFilter('raw', invalid_freqs)
     for invalid_freqs in ([], 0, -60, [60, np.inf], [60, np.nan]):
         with pytest.raises(ConfigurationError):
             RawNotchFilter('raw', invalid_freqs)
     # a notch width of 0 would remove nothing
     with pytest.raises(ConfigurationError):
         RawNotchFilter('raw', 60, notch_width_ratio=0)
-    # notch_widths=None is the default; explicit notch_widths and notch_width_ratio are part of the fingerprint
-    assert RawNotchFilter('raw', 60, notch_widths=None)._cache_form_() == RawNotchFilter('raw', 60)._cache_form_()
-    assert RawNotchFilter('raw', 60, notch_widths=1.)._cache_form_() != RawNotchFilter('raw', 60)._cache_form_()
-    assert RawNotchFilter('raw', 60, notch_width_ratio=1 / 50)._cache_form_() != RawNotchFilter('raw', 60)._cache_form_()
+    # notch_width_ratio is only used to derive notch_widths; these are stored as one float for each frequency
+    assert RawNotchFilter('raw', (60, 120), notch_width_ratio=1 / 50).notch_widths == (1.2, 2.4)
+    assert RawNotchFilter('raw', (60, 120), notch_widths=1).notch_widths == (1.0, 1.0)
+    assert RawNotchFilter('raw', (60, 120), notch_widths=[1, 2]).notch_widths == RawNotchFilter('raw', (60, 120), notch_widths=np.array([1., 2.])).notch_widths == (1.0, 2.0)
+    assert RawNotchFilter('raw', (60, 120), notch_widths=[1, 2], notch_width_ratio=1 / 50).notch_widths == (1.0, 2.0)
+    # equivalent definitions share one cache fingerprint
+    assert RawNotchFilter('raw', (60, 120), notch_width_ratio=1 / 50)._cache_form_() == RawNotchFilter('raw', (60, 120), notch_widths=(1.2, 2.4))._cache_form_()
+    assert RawNotchFilter('raw', 60, notch_widths=1)._cache_form_() != RawNotchFilter('raw', 60)._cache_form_()
+    assert repr(RawNotchFilter('raw', 60, notch_width_ratio=1 / 50)).startswith("RawNotchFilter('raw', (60.0,), notch_widths=(1.2,)")
+    with pytest.raises(TypeError):
+        RawNotchFilter('raw', 60, notch_widths='1')
+    for invalid_widths in ([], -1, np.nan, [1, 2]):  # one width, or one for each frequency
+        with pytest.raises(ConfigurationError):
+            RawNotchFilter('raw', 60, notch_widths=invalid_widths)
 
     # 10 Hz signal with 60 and 120 Hz line noise
     sfreq = 1000.
@@ -386,6 +393,12 @@ def test_raw_notch_filter():
     out = RawNotchFilter('raw', (60, 120), notch_width_ratio=1 / 50)._make(raw.copy(), path=path, raw_name='notch')
     expected = raw.copy().notch_filter((60, 120), notch_widths=np.array([1.2, 2.4]), verbose=False)
     np.testing.assert_allclose(out.get_data(), expected.get_data())
+    # explicit notch_widths, as one width for all frequencies or as a sequence
+    out = RawNotchFilter('raw', (60, 120), notch_widths=[1.2, 2.4])._make(raw.copy(), path=path, raw_name='notch')
+    assert_array_equal(out.get_data(), expected.get_data())
+    out = RawNotchFilter('raw', (60, 120), notch_widths=2)._make(raw.copy(), path=path, raw_name='notch')
+    expected = raw.copy().notch_filter((60, 120), notch_widths=2., verbose=False)
+    assert_array_equal(out.get_data(), expected.get_data())
     # with the default width, line noise is removed and the 10 Hz signal is kept
     out = RawNotchFilter('raw', (60, 120))._make(raw, path=path, raw_name='notch')
     # amplitude at each frequency, ignoring filter edge effects
