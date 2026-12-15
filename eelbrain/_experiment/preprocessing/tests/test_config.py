@@ -349,7 +349,6 @@ def test_raw_notch_filter():
         'source': 'raw',
         'freqs': (60.0, 120.0),
         'notch_widths': (60 / 100, 120 / 100),
-        'n_jobs': 1,
         'kwargs': {'method': 'spectrum_fit'},
     }
     # equivalent definitions share one cache fingerprint
