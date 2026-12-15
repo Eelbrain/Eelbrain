@@ -258,20 +258,22 @@ def mcp_adjust(ps: Sequence[float], method: Literal['hochberg', 'bonferroni', 'h
         return ps
     method_ = method.lower()
     if method_ == 'bonferroni':
-        ps_adjusted = [p * n for p in ps]
+        ps_adjusted = [min(p * n, 1.0) for p in ps]
     elif method_ in ('hochberg', 'holm'):
         ascsort = np.argsort(ps)
         ps_asc = np.array(ps)[ascsort]
         iout_asc = np.arange(n)[ascsort]
         ps_adjusted = [-1] * n
-        p_buffer = 1
         if method_ == 'holm':
+            p_buffer = 0.0
             for i in range(n):
                 p = ps_asc[i]
                 p_adj = (n - i) * p
-                p_buffer = max(p_buffer, p_adj)
+                # argument order: min() and max() only propagate NaN (sorted last) from the first argument
+                p_buffer = min(max(p_adj, p_buffer), 1.0)
                 ps_adjusted[iout_asc[i]] = p_buffer
         elif method_ == 'hochberg':
+            p_buffer = 1.0
             for i in range(1, n + 1):
                 p = ps_asc[-i]
                 p_adj = (i) * p
