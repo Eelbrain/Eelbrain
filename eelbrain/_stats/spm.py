@@ -121,6 +121,7 @@ class LM(MultiEffectNDTest):
             coding: Literal['dummy', 'effect'] = 'dummy',
             subject: str = None,
             samples: int = 10000,
+            *,
             pmin: float = None,
             tmin: float = None,
             tfce: float | bool = False,
@@ -459,7 +460,6 @@ class LMGroup:
             term: str,
             return_data: bool = False,
             popmean: float = 0,
-            *args,
             **kwargs,
     ):
         """One-sample t-test on a single model column
@@ -511,7 +511,7 @@ class LMGroup:
         in the population.
         """
         coeff = self.coefficients(term)
-        res = TTestOneSample(coeff, popmean, None, None, None, *args, **kwargs)
+        res = TTestOneSample(coeff, popmean, **kwargs)
         if return_data:
             ds = Dataset({'coeff': coeff})
             ds.update(self.subject_variables)
@@ -536,14 +536,18 @@ class LMGroup:
         table.caption(f"Design matrix for {subject}")
         return table
 
-    def compute_column_ttests(self, *args, **kwargs):
+    def compute_column_ttests(
+            self,
+            popmean: float = 0,
+            **kwargs,
+    ):
         """Compute all tests and store them in :attr:`~testnd.LMGroup.tests`
 
         Parameters like :meth:`.column_ttest`, starting with ``popmean``.
         """
         self.tests = {}
         for term in self.column_names:
-            self.tests[term] = self.column_ttest(term, False, *args, **kwargs)
+            self.tests[term] = self.column_ttest(term, False, popmean, **kwargs)
         self.samples = self.tests[self.column_names[0]].samples
 
     def info_list(self):

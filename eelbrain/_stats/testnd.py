@@ -557,6 +557,7 @@ class TContrastRelated(NDTest):
             data: Dataset = None,
             tail: Literal[-1, 0, 1] = 0,
             samples: int = 10000,
+            *,
             pmin: float = None,
             tmin: float = None,
             tfce: float | bool = False,
@@ -721,6 +722,7 @@ class Correlation(NDTest):
             sub: IndexArg = None,
             data: Dataset = None,
             samples: int = 10000,
+            *,
             pmin: float = None,
             rmin: float = None,
             tfce: float | bool = False,
@@ -987,6 +989,7 @@ class TTestOneSample(NDDifferenceTest):
             data: Dataset = None,
             tail: Literal[-1, 0, 1] = 0,
             samples: int = 10000,
+            *,
             pmin: float = None,
             tmin: float = None,
             tfce: float | bool = False,
@@ -1214,6 +1217,7 @@ class TTestIndependent(NDDifferenceTest):
             data: Dataset = None,
             tail: Literal[-1, 0, 1] = 0,
             samples: int = 10000,
+            *,
             pmin: float = None,
             tmin: float = None,
             tfce: float | bool = False,
@@ -1461,6 +1465,7 @@ class TTestRelated(NDMaskedC1Mixin, NDDifferenceTest):
             data: Dataset = None,
             tail: Literal[-1, 0, 1] = 0,
             samples: int = 10000,
+            *,
             pmin: float = None,
             tmin: float = None,
             tfce: float | bool = False,
@@ -1590,9 +1595,8 @@ class MultiEffectNDTest(NDTest):
             x: str,
             effects: Iterable[str],
             *args,
-            **kwargs,
     ):
-        NDTest.__init__(self, *args, **kwargs)
+        NDTest.__init__(self, *args)
         self.x = x
         self.effects = tuple(effects)
 
@@ -1896,6 +1900,7 @@ class ANOVA(MultiEffectNDTest):
             sub: IndexArg = None,
             data: Dataset = None,
             samples: int = 10000,
+            *,
             pmin: float = None,
             fmin: float = None,
             tfce: float | bool = False,
@@ -2198,6 +2203,7 @@ class Vector(NDDifferenceTest):
             sub: IndexArg = None,
             data: Dataset = None,
             samples: int = 10000,
+            *,
             tmin: float = None,
             tfce: float | bool = False,
             tfce_e: float = 0.5,
@@ -2384,6 +2390,7 @@ class VectorDifferenceIndependent(Vector):
             sub: IndexArg = None,
             data: Dataset = None,
             samples: int = 10000,
+            *,
             tmin: float = None,
             tfce: bool = False,
             tfce_e: float = 0.5,
@@ -2561,6 +2568,7 @@ class VectorDifferenceRelated(NDMaskedC1Mixin, Vector):
             sub: IndexArg = None,
             data: Dataset = None,
             samples: int = 10000,
+            *,
             tmin: float = None,
             tfce: bool = False,
             tfce_e: float = 0.5,
