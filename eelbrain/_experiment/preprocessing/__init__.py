@@ -15,6 +15,7 @@ from .config import (
     RawFilterElliptic,
     RawICA,
     RawMaxwell,
+    RawNotchFilter,
     RawOversampledTemporalProjection,
     RawPipe,
     RawPipeGraph,

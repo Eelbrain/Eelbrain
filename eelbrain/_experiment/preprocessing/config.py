@@ -11,6 +11,8 @@ concrete artifacts from these configurations live in
 from __future__ import annotations
 import fnmatch
 import logging
+import math
+import numbers
 from pathlib import Path
 from typing import Any
 import warnings
@@ -251,6 +253,95 @@ class CachedRawPipe(RawPipe):
             noise: bool = False,
     ) -> list[str]:
         return ctx.load(raw_node_name(self.source), options={'noise': noise}, view='bads')
+
+
+class RawNotchFilter(CachedRawPipe):
+    """Apply a notch filter to continuous raw data.
+
+    Parameters
+    ----------
+    source
+        Name of the raw pipe to use as input.
+    freqs
+        Frequencies to remove, in Hz. For example, ``60`` or
+        ``(60, 120, 180)``.
+    cache
+        Cache the resulting raw file.
+    notch_width_ratio
+        Width of each stop band relative to its frequency (e.g., the default
+        ``1 / 100`` removes a 0.6 Hz wide band around 60 Hz).
+        Ignored when ``notch_widths`` is specified.
+    notch_widths
+        Width of the stop bands in Hz. One width for all frequencies, or one
+        width for each frequency.
+    n_jobs
+        Number of parallel jobs passed to :meth:`mne.io.Raw.notch_filter`.
+    ...
+        :meth:`mne.io.Raw.notch_filter` parameters.
+
+    Notes
+    -----
+    Unlike :class:`RawFilter`, this filter is not applied to predictors when
+    using ``filter_x`` in TRF analyses.
+    """
+
+    CACHE_ATTRS = CachedRawPipe.CACHE_ATTRS + ('freqs', 'notch_widths', 'kwargs')
+
+    def __init__(
+            self,
+            source: str,
+            freqs: float | Sequence[float],
+            cache: bool = True,
+            *,
+            notch_width_ratio: float = 1 / 100,
+            notch_widths: float | Sequence[float] | None = None,
+            n_jobs: str | int | None = 1,
+            **kwargs,
+    ):
+        CachedRawPipe.__init__(self, source, cache)
+        # normalize so that equivalent definitions share one cache fingerprint
+        freqs_ = sequence_arg('RawNotchFilter.freqs', freqs, float, allow_none=False)
+        if not freqs_ or not all(math.isfinite(f) and f > 0 for f in freqs_):
+            raise ConfigurationError(f"RawNotchFilter: {freqs=}; needs at least one frequency, and all frequencies need to be finite and positive")
+        if notch_widths is None:
+            if not isinstance(notch_width_ratio, numbers.Real) or not math.isfinite(notch_width_ratio) or notch_width_ratio <= 0:
+                raise ConfigurationError(f"RawNotchFilter: {notch_width_ratio=}; needs to be a finite, positive number")
+            notch_widths = [freq * notch_width_ratio for freq in freqs_]
+        notch_widths_ = sequence_arg('RawNotchFilter.notch_widths', notch_widths, float)
+        if len(notch_widths_) not in (1, len(freqs_)) or not all(math.isfinite(width) and width >= 0 for width in notch_widths_):
+            raise ConfigurationError(f"RawNotchFilter: {notch_widths=}; needs one width, or one width for each of the {len(freqs_)} frequencies, and all widths need to be finite and non-negative")
+        elif len(notch_widths_) == 1:
+            notch_widths_ = notch_widths_ * len(freqs_)
+        self.freqs = freqs_
+        self.notch_widths = notch_widths_
+        self.kwargs = kwargs
+        self.n_jobs = n_jobs
+
+    def _make(
+            self,
+            raw: mne.io.BaseRaw,
+            *,
+            path: BIDSPath,
+            noise: bool = False,
+            raw_name: str = None,
+            log: logging.Logger | None = None,
+            source_pipe: RawSource | None = None,
+    ) -> mne.io.BaseRaw:
+        logger = log or LOG
+        logger.info(
+            "Raw %s: notch filtering %s Hz for %s...",
+            raw_name,
+            self.freqs,
+            path.fpath if not noise else path.find_empty_room().fpath,
+        )
+        raw.notch_filter(
+            freqs=self.freqs,
+            notch_widths=numpy.array(self.notch_widths),
+            n_jobs=self.n_jobs,
+            verbose=MNE_VERBOSITY,
+            **self.kwargs,
+        )
+        return raw
 
 
 class RawFilter(CachedRawPipe):
