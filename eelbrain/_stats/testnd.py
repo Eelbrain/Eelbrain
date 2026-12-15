@@ -2818,7 +2818,7 @@ def _label_clusters_binary(bin_map, cmap, cmap_flat, adjacency, criteria):
     return cids
 
 
-def tfce(stat_map, tail, adjacency, dh=0.1, e=0.5, h=2.0):
+def tfce(stat_map, tail, adjacency, dh, e, h):
     tfce_im = np.empty(stat_map.shape, np.float64)
     tfce_im_1d = flatten_1d(tfce_im)
     bin_buff = np.empty(stat_map.shape, bool)
@@ -2830,7 +2830,7 @@ def tfce(stat_map, tail, adjacency, dh=0.1, e=0.5, h=2.0):
 
 
 def _tfce(stat_map, tail, conn, out, out_1d, bin_buff, int_buff,
-          int_buff_flat, int_buff_1d, dh=0.1, e=0.5, h=2.0):
+          int_buff_flat, int_buff_1d, dh, e, h):
     "Threshold-free cluster enhancement"
     out.fill(0)
 
@@ -2884,7 +2884,7 @@ class StatMapProcessor:
 
 class TFCEProcessor(StatMapProcessor):
 
-    def __init__(self, tail, max_axes, parc, shape, adjacency, dh, e=0.5, h=2.0):
+    def __init__(self, tail, max_axes, parc, shape, adjacency, dh, e, h):
         StatMapProcessor.__init__(self, tail, max_axes, parc)
         self.shape = shape
         self.adjacency = adjacency

@@ -2,6 +2,7 @@
 from itertools import product
 import pickle
 import logging
+import os
 import pytest
 import sys
 
@@ -573,6 +574,29 @@ def test_tfce_e_h():
     # accepted (and forwarded) by other test classes
     testnd.ANOVA('utsnd', 'A*B', data=ds, tfce=True, tfce_e=0.4, tfce_h=1.5, samples=0)
     testnd.Correlation('utsnd', 'Y', data=ds, tfce=True, tfce_e=0.4, tfce_h=1.5, samples=0)
+
+
+@pytest.mark.parametrize('n_workers', [False, True])
+def test_tfce_e_h_permutation(n_workers, monkeypatch):
+    "Custom tfce_e/tfce_h reach the permutation map processors"
+    if os.getenv("SKIP_N_WORKERS_TESTS") == "1" and n_workers:
+        pytest.skip("Skipping n_workers tests")
+    # with the original order as every permutation, each dist value equals the TFCE map maximum
+    monkeypatch.setattr(eelbrain._stats.permutation, '_YIELD_ORIGINAL', 1)
+    ds = datasets.get_uts(True)
+    configure(n_workers=n_workers)
+    try:
+        # single effect (run_permutation); _YIELD_ORIGINAL only applies to permute_order, not permute_sign_flip
+        res = testnd.TTestIndependent('utsnd', 'A', 'a1', 'a0', data=ds, samples=4, tfce=True, tfce_e=0.4, tfce_h=1.5)
+        assert_array_equal(res._cdist.dist, res._cdist.tfce_map.abs().max())
+        res_default = testnd.TTestIndependent('utsnd', 'A', 'a1', 'a0', data=ds, samples=4, tfce=True)
+        assert not np.array_equal(res._cdist.dist, res_default._cdist.dist)
+        # multiple effects (run_permutation_me)
+        res = testnd.ANOVA('utsnd', 'A*B*rm', data=ds, samples=4, tfce=True, tfce_e=0.4, tfce_h=1.5)
+        for dist in res._cdist:
+            assert_array_equal(dist.dist, dist.tfce_map.abs().max())
+    finally:
+        configure(n_workers=True)
 
 
 def test_ttest_ind():
