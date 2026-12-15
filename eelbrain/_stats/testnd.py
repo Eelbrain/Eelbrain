@@ -3359,7 +3359,7 @@ class NDPermutationDistribution:
         if version < 2:
             state['_vector_ax'] = None
         if version < 3:
-            state['tfce'] = ['kind'] == 'tfce'
+            state['tfce'] = state['kind'] == 'tfce'
         if version < 4:
             state['tfce_e'] = 0.5
             state['tfce_h'] = 2.0
