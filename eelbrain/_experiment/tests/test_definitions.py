@@ -1,6 +1,7 @@
 # Author: Christian Brodbeck <christianbrodbeck@nyu.edu>
 import logging
 
+import numpy as np
 import pytest
 
 from eelbrain._data_obj import Dataset, Factor, Interaction, Var
@@ -68,6 +69,21 @@ def test_sequence_arg():
     assert sequence_arg('sequence', ('a', 'b'), str) == ('a', 'b')
     assert sequence_arg('sequence', [1, 2], int) == (1, 2)
     assert sequence_arg('sequence', (1, 2), int) == (1, 2)
+    # float: any real number is converted to float
+    for arg in (1, 1., np.int64(1), np.float32(1), [1], np.array([1])):
+        result = sequence_arg('sequence', arg, float)
+        assert result == (1.0,)
+        assert type(result[0]) is float
+    assert sequence_arg('sequence', np.arange(3), float) == (0.0, 1.0, 2.0)
+    assert sequence_arg('sequence', {2, 1.5}, float) == (1.5, 2.0)
+    assert sequence_arg('sequence', [], float) == ()
+    for arg in ('1', True, [1, True], ['1'], [[1, 2]], np.ones((2, 2)), np.array([True])):
+        with pytest.raises(TypeError):
+            sequence_arg('sequence', arg, float)
+    # None
+    assert sequence_arg('sequence', None, float) is None
+    with pytest.raises(TypeError):
+        sequence_arg('sequence', None, float, allow_none=False)
     # unordered input is sorted
     assert sequence_arg('sequence', {'b', 'a'}) == ('a', 'b')
     assert sequence_arg('sequence', frozenset({2, 1}), int, sequence_type=list) == [1, 2]

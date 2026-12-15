@@ -1,8 +1,11 @@
 # Author: Christian Brodbeck <christianbrodbeck@nyu.edu>
 import inspect
 import logging
+import numbers
 from typing import Any
 from collections.abc import Sequence, Set
+
+import numpy
 
 from .._exceptions import ConfigurationError, ConfigurationKeyError
 from .._text import enumeration, plural
@@ -282,19 +285,46 @@ def typed_arg(
 
 
 def sequence_arg(
-        name: str,  # for error message
-        arg: Sequence | Set | None,
+        name: str,
+        arg: Any,
         item_type: type = str,
         allow_none: bool = True,
         sequence_type: type = tuple,
 ):
-    if arg is None:
-        if allow_none:
-            return None
-    elif isinstance(arg, item_type):
-        return sequence_type((arg,))
-    elif isinstance(arg, (Sequence, Set)) and all(isinstance(item, item_type) for item in arg):
-        if isinstance(arg, Set):
-            return sequence_type(sorted(arg))  # a stable order
-        return sequence_type(arg)
-    raise TypeError(f"{name}={arg!r}: expected sequence or set of {item_type.__name__}")
+    """Normalize a configuration argument that can be one item or several items.
+
+    Parameters
+    ----------
+    name
+        Name of the argument (for the error message).
+    arg
+        The argument value: a single item, or a sequence or set of items.
+    item_type
+        Required type of the items. With ``float``, any real number other than
+        :class:`bool` is accepted (also in a :class:`numpy.ndarray`) and
+        converted to :class:`float`, so that equivalent values share one cache form.
+    allow_none
+        Pass through ``None`` (for optional arguments).
+    sequence_type
+        Type of the returned collection.
+    """
+    if arg is None and allow_none:
+        return None
+    is_float = item_type is float
+    if is_float:
+        valid_type = numbers.Real
+        if isinstance(arg, numpy.ndarray):
+            arg = arg.tolist()
+    else:
+        valid_type = item_type
+    if isinstance(arg, valid_type):
+        items = [arg]
+    else:
+        items = arg
+    if not isinstance(items, (Sequence, Set)) or not all(isinstance(item, valid_type) and not (is_float and isinstance(item, bool)) for item in items):
+        raise TypeError(f"{name}={arg!r}: expected sequence or set of {item_type.__name__}")
+    if isinstance(items, Set):
+        items = sorted(items)  # a stable order
+    if is_float:
+        items = [float(item) for item in items]
+    return sequence_type(items)
