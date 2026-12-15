@@ -2,6 +2,7 @@
 from itertools import product
 import pickle
 import logging
+import os
 import pytest
 import sys
 
@@ -518,6 +519,84 @@ def test_ttest_1samp():
     # argument length
     with pytest.raises(ValueError):
         testnd.TTestOneSample('utsnd', sub="A[:-1] == 'a0'", data=ds, samples=0)
+
+
+def test_tfce_e_h():
+    "tfce_e/tfce_h let users override the TFCE extent/height exponents"
+    ds = datasets.get_uts(True)
+    dss = ds.sub("A == 'a0'")
+
+    # defaults match Smith & Nichols (2009)
+    res_default = testnd.TTestOneSample('utsnd', data=dss, tfce=True, samples=0)
+    assert res_default.tfce_e == 0.5
+    assert res_default.tfce_h == 2.0
+    assert res_default._cdist.tfce_e == 0.5
+    assert res_default._cdist.tfce_h == 2.0
+    assert repr(res_default) == "<TTestOneSample 'utsnd', samples=0, tfce=True>"
+
+    # custom values are stored and change the resulting map
+    res_custom = testnd.TTestOneSample('utsnd', data=dss, tfce=True, tfce_e=0.4, tfce_h=1.5, samples=0)
+    assert res_custom.tfce_e == 0.4
+    assert res_custom.tfce_h == 1.5
+    assert res_custom._cdist.tfce_e == 0.4
+    assert res_custom._cdist.tfce_h == 1.5
+    assert not np.array_equal(res_default.tfce_map.x, res_custom.tfce_map.x)
+    assert repr(res_custom) == "<TTestOneSample 'utsnd', samples=0, tfce=True, tfce_e=0.4, tfce_h=1.5>"
+
+    # persistence
+    string = pickle.dumps(res_custom, pickle.HIGHEST_PROTOCOL)
+    res_custom_ = pickle.loads(string)
+    assert res_custom_.tfce_e == 0.4
+    assert res_custom_.tfce_h == 1.5
+    assert_array_equal(res_custom_.tfce_map.x, res_custom.tfce_map.x)
+
+    # backwards compatibility: old pickles without tfce_e/tfce_h default to 0.5/2.0
+    state = res_default.__getstate__()
+    del state['tfce_e']
+    del state['tfce_h']
+    cdist_state = state['_cdist'].__getstate__()
+    del cdist_state['tfce_e']
+    del cdist_state['tfce_h']
+    cdist_state['version'] = 3
+    old_cdist = NDPermutationDistribution.__new__(NDPermutationDistribution)
+    old_cdist.__setstate__(cdist_state)
+    state['_cdist'] = old_cdist
+    old_res = testnd.TTestOneSample.__new__(testnd.TTestOneSample)
+    old_res.__setstate__(state)
+    assert old_res.tfce_e == 0.5
+    assert old_res.tfce_h == 2.0
+
+    # non-positive exponents are rejected
+    for kwargs in [{'tfce_e': 0}, {'tfce_h': -1}]:
+        with pytest.raises(ValueError):
+            testnd.TTestOneSample('utsnd', data=dss, tfce=True, samples=0, **kwargs)
+
+    # accepted (and forwarded) by other test classes
+    testnd.ANOVA('utsnd', 'A*B', data=ds, tfce=True, tfce_e=0.4, tfce_h=1.5, samples=0)
+    testnd.Correlation('utsnd', 'Y', data=ds, tfce=True, tfce_e=0.4, tfce_h=1.5, samples=0)
+
+
+@pytest.mark.parametrize('n_workers', [False, True])
+def test_tfce_e_h_permutation(n_workers, monkeypatch):
+    "Custom tfce_e/tfce_h reach the permutation map processors"
+    if os.getenv("SKIP_N_WORKERS_TESTS") == "1" and n_workers:
+        pytest.skip("Skipping n_workers tests")
+    # with the original order as every permutation, each dist value equals the TFCE map maximum
+    monkeypatch.setattr(eelbrain._stats.permutation, '_YIELD_ORIGINAL', 1)
+    ds = datasets.get_uts(True)
+    configure(n_workers=n_workers)
+    try:
+        # single effect (run_permutation); _YIELD_ORIGINAL only applies to permute_order, not permute_sign_flip
+        res = testnd.TTestIndependent('utsnd', 'A', 'a1', 'a0', data=ds, samples=4, tfce=True, tfce_e=0.4, tfce_h=1.5)
+        assert_array_equal(res._cdist.dist, res._cdist.tfce_map.abs().max())
+        res_default = testnd.TTestIndependent('utsnd', 'A', 'a1', 'a0', data=ds, samples=4, tfce=True)
+        assert not np.array_equal(res._cdist.dist, res_default._cdist.dist)
+        # multiple effects (run_permutation_me)
+        res = testnd.ANOVA('utsnd', 'A*B*rm', data=ds, samples=4, tfce=True, tfce_e=0.4, tfce_h=1.5)
+        for dist in res._cdist:
+            assert_array_equal(dist.dist, dist.tfce_map.abs().max())
+    finally:
+        configure(n_workers=True)
 
 
 def test_ttest_ind():
