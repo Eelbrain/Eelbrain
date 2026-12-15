@@ -460,6 +460,7 @@ class LMGroup:
             term: str,
             return_data: bool = False,
             popmean: float = 0,
+            *args,
             **kwargs,
     ):
         """One-sample t-test on a single model column
@@ -490,6 +491,10 @@ class LMGroup:
         tfce : bool
             Use threshold-free cluster enhancement (Smith & Nichols, 2009).
             Default is False.
+        tfce_e : scalar
+            TFCE extent exponent (default 0.5, as in Smith & Nichols, 2009).
+        tfce_h : scalar
+            TFCE height exponent (default 2.0, as in Smith & Nichols, 2009).
         tstart, tstop : scalar
             Restrict time window for permutation cluster test.
         mintime : scalar
@@ -511,7 +516,7 @@ class LMGroup:
         in the population.
         """
         coeff = self.coefficients(term)
-        res = TTestOneSample(coeff, popmean, **kwargs)
+        res = TTestOneSample(coeff, popmean, None, None, None, *args, **kwargs)
         if return_data:
             ds = Dataset({'coeff': coeff})
             ds.update(self.subject_variables)
@@ -536,18 +541,14 @@ class LMGroup:
         table.caption(f"Design matrix for {subject}")
         return table
 
-    def compute_column_ttests(
-            self,
-            popmean: float = 0,
-            **kwargs,
-    ):
+    def compute_column_ttests(self, *args, **kwargs):
         """Compute all tests and store them in :attr:`~testnd.LMGroup.tests`
 
         Parameters like :meth:`.column_ttest`, starting with ``popmean``.
         """
         self.tests = {}
         for term in self.column_names:
-            self.tests[term] = self.column_ttest(term, False, popmean, **kwargs)
+            self.tests[term] = self.column_ttest(term, False, *args, **kwargs)
         self.samples = self.tests[self.column_names[0]].samples
 
     def info_list(self):
