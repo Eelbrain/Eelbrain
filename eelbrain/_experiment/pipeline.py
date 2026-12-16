@@ -635,7 +635,7 @@ class Pipeline(StateModel):
             controls: frozenset[str] | set[str] | tuple[str, ...] = (),
     ) -> Request:
         ctx = self._derivatives.resolve(name, state=self.state, options=options, controls=controls)
-        if 'mrisubject' in ctx.node._get_key_fields(ctx):
+        if 'mrisubject' in ctx.key_fields:
             self._mrisubject()  # raises for a subject the mri mapping omits
         return ctx
 
@@ -1384,7 +1384,7 @@ class Pipeline(StateModel):
             data: str | None,
             samplingrate: int | None,
             filter_x: bool | str,
-            state: dict[str, Any] | None = None,
+            state: dict[str, str] | None = None,
             *,
             comparison: bool = False,
     ) -> dict[str, Any]:

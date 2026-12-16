@@ -59,6 +59,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
+from functools import cached_property
 import hashlib
 import json
 import logging
@@ -202,7 +203,7 @@ class ArtifactManifest:
     # collection). None (as opposed to {}) means the manifest predates these
     # fields and cannot be revalidated offline. Not compared by
     # compare_manifests, so adding them does not invalidate existing caches.
-    resolve_state: dict[str, Any] | None = None
+    resolve_state: dict[str, str] | None = None
     resolve_options: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -274,18 +275,6 @@ class JobInputsChangedError(RuntimeError):
         self.field = field
         detail = f" ({field}: {old!r} -> {new!r})" if field is not None else ""
         super().__init__(f"Inputs for {node!r} changed while its data was being loaded{detail}. The job would compute an artifact from data that is already out of date, so it was not created; request it again to compute from the current data.")
-
-
-def _simple_cache_label(key: dict[str, Any]) -> str | None:
-    parts = []
-    for name, value in key.items():
-        if value in (None, ''):
-            continue
-        if isinstance(value, (str, int, float, bool)):
-            parts.append(f"{name}-{value}")
-    if not parts:
-        return None
-    return '_'.join(parts)
 
 
 def _cache_key_json(key: dict[str, Any]) -> str:
@@ -448,7 +437,7 @@ class Dependency:
 
     name: str
     label: str | None = None
-    state: dict[str, Any] | None = None
+    state: dict[str, str] | None = None
     options: dict[str, Any] | None = None
     view: str | None = None
 
@@ -549,7 +538,7 @@ class DependencyNode(Generic[T]):
     key_fields: tuple[str, ...] = UNSET
     key_options: dict[str, Any] = {}
     view_options: dict[str, Any] = {}
-    fixed_state: dict[str, Any] = {}
+    fixed_state: dict[str, str] = {}
     removed_key_fields: tuple[str, ...] = ()
     cache_policy: CachePolicy = CachePolicy.NEVER
     # Log level for standard cache hit/build messages. Set to None to silence.
@@ -624,15 +613,14 @@ class DependencyNode(Generic[T]):
         example a source/sensor node that only keys on ``src`` when it is
         in source space. Return the field names, or ``None`` to use the static
         :attr:`key_fields`.
+
+        This is the one method that sees the complete state: it is evaluated
+        when the request is created, and the result is stored as
+        :attr:`Request.key_fields`; from then on, ``ctx.state`` is restricted
+        to those fields. The result may not depend on anything that
+        :meth:`validate_options` changes (this is verified for each request).
         """
         return None
-
-    def _get_key_fields(self, ctx: Request) -> tuple[str, ...]:
-        fields = self.override_key_fields(ctx)
-        if fields is None:
-            assert self.key_fields is not UNSET
-            return self.key_fields
-        return fields
 
     def override_key_options(self, ctx: Request) -> tuple[str, ...] | None:
         """Dynamically choose the options that enter the cache key for this request.
@@ -819,8 +807,7 @@ class DependencyNode(Generic[T]):
         which records the fuller set of non-dependency request
         state/options/definitions that make an existing artifact stale.
         """
-        fields = self._get_key_fields(ctx)
-        key = canonical_state_subset(ctx.state, fields)
+        key = dict(ctx.key_state)
         option_names = self.override_key_options(ctx)
         options = ctx.options if option_names is None else {name: ctx.options[name] for name in option_names}
         if options:
@@ -1076,9 +1063,15 @@ class Derivative(DependencyNode[T]):
         fields. The label is only for readability; the hash derived from
         :meth:`key` remains authoritative.
         """
-        fields = self._get_key_fields(ctx)
-        label_key = canonical_state_subset(ctx.state, fields) if fields else ctx.key()
-        return _simple_cache_label(label_key)
+        parts = []
+        for name, value in ctx.key_state.items():
+            if value in (None, ''):
+                continue
+            if isinstance(value, (str, int, float, bool)):
+                parts.append(f"{name}-{value}")
+        if not parts:
+            return None
+        return '_'.join(parts)
 
     def path(self, ctx: Request) -> Path:
         """Return the concrete artifact path for this request.
@@ -1279,7 +1272,7 @@ class _RestrictedStateView(Mapping):
       returns ``default`` for a field that is not declared.
     """
 
-    def __init__(self, state: dict[str, Any], allowed: frozenset[str]):
+    def __init__(self, state: dict[str, str], allowed: frozenset[str]):
         self._state = state
         self._allowed = allowed
 
@@ -1493,7 +1486,7 @@ class Request(Generic[T]):
             self,
             node: DependencyNode[T],
             registry: DerivativeRegistry,
-            state: dict[str, Any],
+            state: dict[str, str],
             options: dict[str, Any],
             view_options: dict[str, Any],
             controls: frozenset[str] | set[str] | tuple[str, ...] = (),
@@ -1503,6 +1496,9 @@ class Request(Generic[T]):
         self.registry = registry
         self.root = registry.root
         self.datatype = registry.datatype
+        for state_field, value in state.items():  # state values are strings by contract: they are stored in manifests and compared to them without canonicalization
+            if not isinstance(value, str):
+                raise TypeError(f"State for {node.name!r}: {state_field}={value!r}; state values have to be strings")
         self._state = state  # full state
         self.state = state  # restricted state view under ._state_check_context()
         self.options = options
@@ -1532,14 +1528,30 @@ class Request(Generic[T]):
         # key_fields. Every node must declare one or the other (an Input with
         # no identity fields declares key_fields=()); a node whose identity
         # fields and fixed_state are both empty is not read-restricted.
-        allowed = frozenset(node._get_key_fields(self)) | frozenset(node.fixed_state)
+        self.key_fields = self._evaluate_key_fields()  # state fields that identify the request; evaluated once, while the state is unrestricted
+        allowed = frozenset(self.key_fields) | frozenset(node.fixed_state)
         self._restricted_state = _RestrictedStateView(state, allowed) if allowed else None
         with self._state_check_context():
             node.validate_options(self)
+        # The key fields determine what validate_options() can read, and validate_options() can canonicalize the options that the key fields are based on. The two are consistent if the canonical options lead to the same key fields.
+        if (key_fields := self._evaluate_key_fields()) != self.key_fields:
+            raise RuntimeError(f"{node.name!r}: validate_options() changed the key fields from {self.key_fields} to {key_fields}; override_key_fields() may not depend on options that validate_options() changes")
         if isinstance(node, Derivative) and node.cache_policy != CachePolicy.NEVER:
             # Resolve up front so that an invalid key fails, and inert options warn, when the request is resolved
             self._resolve_artifact()
             self._warn_inert_key_options()
+
+    def _evaluate_key_fields(self) -> tuple[str, ...]:
+        fields = self.node.override_key_fields(self)
+        if fields is None:
+            assert self.node.key_fields is not UNSET
+            fields = self.node.key_fields
+        return fields
+
+    @cached_property
+    def key_state(self) -> dict[str, str]:
+        """The state fields that identify this request (:attr:`key_fields`)."""
+        return {field: self._state[field] for field in self.key_fields}
 
     def _warn_inert_key_options(self) -> None:
         """Warn if the caller set a key option that is inert for this request.
@@ -1674,10 +1686,7 @@ class Request(Generic[T]):
         :meth:`DerivativeRegistry._check_edge_key_coverage`). ``fixed_state``
         is not stored; :meth:`DerivativeRegistry.resolve` re-applies it.
         """
-        fields = self.node._get_key_fields(self)
-        state = canonical_state_subset(self._state, fields)
-        options = self.registry.canonicalize(self.options)
-        return state, options
+        return self.key_state, self.registry.canonicalize(self.options)
 
     def current_dependency_fingerprint(self, view: str | None = None) -> dict[str, Any]:
         """Return the canonical dependency-facing fingerprint for this request."""
@@ -1928,7 +1937,7 @@ class Request(Generic[T]):
         """
         if self.node.cache_policy is CachePolicy.NEVER:
             content = {
-                'state': canonical_state_subset(self.state, self.node._get_key_fields(self)),
+                'state': self.key_state,
                 'options': self.registry.canonicalize(self.options),
             }
         else:
@@ -2066,7 +2075,7 @@ class Request(Generic[T]):
     def load(
             self,
             name: str | None = None,
-            state: dict[str, Any] | None = None,
+            state: dict[str, str] | None = None,
             options: dict[str, Any] | None = None,
             *,
             view: str | None = None,
@@ -2116,7 +2125,7 @@ class Request(Generic[T]):
     def _resolve_target(
             self,
             name: str,
-            state: dict[str, Any] | None,
+            state: dict[str, str] | None,
             options: dict[str, Any] | None,
             controls: frozenset[str] | set[str] | tuple[str, ...],
             view: str | None,
@@ -2148,7 +2157,7 @@ class Request(Generic[T]):
     def _load(
             self,
             name: str | None = None,
-            state: dict[str, Any] | None = None,
+            state: dict[str, str] | None = None,
             options: dict[str, Any] | None = None,
             *,
             view: str | None = None,
@@ -2176,7 +2185,7 @@ class Request(Generic[T]):
     def ensure(
             self,
             name: str | None = None,
-            state: dict[str, Any] | None = None,
+            state: dict[str, str] | None = None,
             options: dict[str, Any] | None = None,
             *,
             controls: frozenset[str] | set[str] | tuple[str, ...] = (),
@@ -2220,7 +2229,7 @@ class Request(Generic[T]):
     def _ensure(
             self,
             name: str | None = None,
-            state: dict[str, Any] | None = None,
+            state: dict[str, str] | None = None,
             options: dict[str, Any] | None = None,
             *,
             controls: frozenset[str] | set[str] | tuple[str, ...] = (),
@@ -2347,7 +2356,7 @@ class DerivativeRegistry:
     def resolve(
             self,
             name: str,
-            state: dict[str, Any] | None = None,
+            state: dict[str, str] | None = None,
             options: dict[str, Any] | None = None,
             controls: frozenset[str] | set[str] | tuple[str, ...] = (),
     ) -> Request[Any]:
@@ -2404,7 +2413,7 @@ class DerivativeRegistry:
             yield
         if not warning_list:
             return
-        state = json.dumps({key: ctx.state[key] for key in node._get_key_fields(ctx) if key in ctx.state}, default=str)
+        state = json.dumps({key: ctx.state[key] for key in ctx.key_fields if key in ctx.state}, default=str)
         details_path = Path(self.root) / LOG_DIR / f'{node.name}-warnings.toml'
         details_path.parent.mkdir(parents=True, exist_ok=True)
         entries = _read_warning_log(details_path)
@@ -2511,11 +2520,11 @@ class DerivativeRegistry:
         """
         child = dep_ctx.node
         # collect child key fields
-        fields = set(child._get_key_fields(dep_ctx))
+        fields = set(dep_ctx.key_fields)
         # collect parent key fields
         pinned = set(dep.state or ()) | set(child.fixed_state)
         parent = ctx.node
-        parent_fields = parent._get_key_fields(ctx)
+        parent_fields = ctx.key_fields
         coverage = set(parent_fields) | set(parent.fixed_state)
         missing = fields.difference(pinned | coverage)
         if missing:
@@ -2688,13 +2697,3 @@ def file_fingerprint(
         if digest and path.is_file():
             out['digest'] = hashlib.sha1(path.read_bytes()).hexdigest()
     return out
-
-
-def canonical_state_subset(
-        state: dict[str, Any],
-        fields: tuple[str, ...],
-) -> dict[str, Any]:
-    return {
-        key: DerivativeRegistry.canonicalize(state[key])
-        for key in fields
-    }

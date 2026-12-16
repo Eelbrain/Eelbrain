@@ -56,7 +56,7 @@ class AnnotDerivative(ExternalArtifactDerivative[list[mne.Label]]):
             for label in labels
         ]
 
-    def _is_managed_annot(self, state: dict[str, Any], parc_def: Parcellation) -> bool:
+    def _is_managed_annot(self, state: dict[str, str], parc_def: Parcellation) -> bool:
         if isinstance(parc_def, FreeSurferParc):
             return False
         if isinstance(parc_def, FSAverageParc):

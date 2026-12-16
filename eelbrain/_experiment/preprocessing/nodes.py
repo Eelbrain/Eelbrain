@@ -1392,7 +1392,7 @@ def load_raw_dependency(
         *,
         preload: bool = False,
         noise: bool = False,
-        state: dict[str, Any] | None = None,
+        state: dict[str, str] | None = None,
 ) -> mne.io.BaseRaw:
     merged_state = dict(state or ())
     if raw is None:
@@ -1406,7 +1406,7 @@ def load_raw_info_dependency(
         raw: str | None = None,
         *,
         noise: bool = False,
-        state: dict[str, Any] | None = None,
+        state: dict[str, str] | None = None,
 ) -> mne.Info:
     merged_state = dict(state or ())
     if raw is None:

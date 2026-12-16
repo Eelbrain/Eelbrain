@@ -897,6 +897,49 @@ def test_restricted_state_optional_fields():
     assert registry.resolve('optional-field', state=DEFAULT_STATE, options={'use_mode': True}).load() == repr(['default', True, 'fallback', False, True])
 
 
+def test_key_fields_are_evaluated_once():
+    "Key fields are evaluated with the full state when the request is created, and may not depend on what validate_options() changes"
+    root, registry, _ = make_source_registry()
+
+    class ConditionalFieldDerivative(ValueDerivative):
+        name = 'conditional-field'
+
+        def override_key_fields(self, ctx: Request) -> tuple[str, ...]:
+            if ctx.state['mode'] == 'default':  # 'mode' is only a key field when it is not the default
+                return 'subject',
+            return 'subject', 'mode'
+
+        def build(self, ctx: Request) -> str:
+            return ctx.state.get('mode', 'default')
+
+    class InconsistentDerivative(ValueDerivative):
+        name = 'inconsistent'
+        key_options = {'use_mode': 'yes'}
+
+        def override_key_fields(self, ctx: Request) -> tuple[str, ...]:
+            if ctx.options['use_mode']:
+                return 'subject', 'mode'
+            return 'subject',
+
+        def validate_options(self, ctx: Request) -> None:
+            ctx.options['use_mode'] = ctx.options['use_mode'] == 'yes'
+
+    registry.register(ConditionalFieldDerivative(root))
+    registry.register(InconsistentDerivative(root))
+
+    request = registry.resolve('conditional-field', state=DEFAULT_STATE)
+    assert request.key_fields == ('subject',)
+    assert request.key() == {'subject': 's1'}
+    assert request.load() == 'default'
+    request = registry.resolve('conditional-field', state={**DEFAULT_STATE, 'mode': 'a'})
+    assert request.key_fields == ('subject', 'mode')
+    assert request.load() == 'a'
+
+    assert registry.resolve('inconsistent', state=DEFAULT_STATE).key_fields == ('subject', 'mode')
+    with pytest.raises(RuntimeError, match="validate_options\\(\\) changed the key fields"):
+        registry.resolve('inconsistent', state=DEFAULT_STATE, options={'use_mode': 'no'})
+
+
 def test_dependency_key_change_invalidates_parent():
     """A dependency pointing to a different artifact must invalidate the parent.
 

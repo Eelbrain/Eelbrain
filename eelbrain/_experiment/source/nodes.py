@@ -44,7 +44,7 @@ from ..._mne import ensure_mri, find_source_subject, label_from_annot
 from .config import InverseSolution, parse_src
 
 
-def _source_parc(state: dict[str, Any]) -> str | None:
+def _source_parc(state: dict[str, str]) -> str | None:
     if state['src'].startswith('vol'):
         return None
     parc = state['parc']
@@ -480,7 +480,7 @@ def _drop_unknown_labels(y: NDVar):
 
 
 def _subject_state(
-        state: dict[str, Any],
+        state: dict[str, str],
         subject: str,
         mri_subjects: dict[str, dict[str, str]],
 ) -> dict[str, Any]:
