@@ -324,7 +324,7 @@ class FwdDerivative(Derivative[mne.Forward]):
         # The forward solution only needs the raw sensor info (shared across a
         # subject's recordings), so pin a canonical recording rather than key
         # on the ambient task/run.
-        recording = canonical_recording(self._recordings, ctx.state['subject'], ctx.state.get('session'), ctx.state.get('acquisition'))
+        recording = canonical_recording(self._recordings, ctx.state['subject'], ctx.state['session'], ctx.state['acquisition'])
         raw_state = {'task': recording[0], 'run': recording[1]} if recording else None
         deps = [
             Dependency(raw_node_name('raw'), state=raw_state),
@@ -423,7 +423,7 @@ class InvDerivative(Derivative[mne.minimum_norm.InverseOperator]):
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
         # Only the raw sensor info is used (see build), so pin a canonical
         # recording rather than key on the ambient task/run.
-        recording = canonical_recording(self._recordings, ctx.state['subject'], ctx.state.get('session'), ctx.state.get('acquisition'))
+        recording = canonical_recording(self._recordings, ctx.state['subject'], ctx.state['session'], ctx.state['acquisition'])
         raw_state = {'task': recording[0], 'run': recording[1]} if recording else None
         return (
             Dependency(raw_node_name(ctx.state['raw']), label='raw', state=raw_state),

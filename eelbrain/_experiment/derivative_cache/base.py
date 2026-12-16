@@ -1266,11 +1266,17 @@ class _RestrictedStateView(Mapping):
     :attr:`~DependencyNode.fixed_state`.
 
     This is a :class:`~collections.abc.Mapping`, not a :class:`dict`, so that
-    bulk access goes through checked reads. Iteration — and hence ``keys()``,
-    ``**ctx.state``, etc. yields only the declared fields, so ``**ctx.state``
-    means "the state this node may depend on", never the complete pipeline
-    state. Membership tests see the full state, since they do not read a
-    value.
+    bulk access goes through checked reads. The view consists of the declared
+    fields only: iteration — and hence ``keys()``, ``**ctx.state``, etc. —
+    yields only the declared fields, so ``**ctx.state`` means "the state this
+    node may depend on", never the complete pipeline state. Accordingly:
+
+    - ``ctx.state[key]`` is for a field the node always depends on, and raises
+      for a field that is not declared.
+    - ``key in ctx.state`` is whether a field is declared (and set).
+    - ``ctx.state.get(key, default)`` is for a field that is only declared for
+      some requests (see :meth:`~DependencyNode.override_key_fields`), and
+      returns ``default`` for a field that is not declared.
     """
 
     def __init__(self, state: dict[str, Any], allowed: frozenset[str]):
@@ -1288,15 +1294,12 @@ class _RestrictedStateView(Mapping):
         return self._state[key]
 
     def get(self, key: str, default: Any = None) -> Any:
-        # Reading a present field is checked like __getitem__; reading an absent
-        # field stays allowed, matching plain dict semantics.
-        if key in self._state:
-            self._check_allowed(key)
-        return self._state.get(key, default)
+        if key in self:
+            return self._state[key]
+        return default
 
     def __contains__(self, key: object) -> bool:
-        # Membership tests do not read a value, so they stay allowed.
-        return key in self._state
+        return key in self._allowed and key in self._state
 
     def __len__(self) -> int:
         return sum(1 for key in self._state if key in self._allowed)

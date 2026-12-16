@@ -871,30 +871,30 @@ def test_nested_load_reuses_dependency_descriptions():
     assert fourth.build_calls == 2
 
 
-def test_restricted_state_get_is_checked():
+def test_restricted_state_optional_fields():
+    "The restricted state consists of the declared fields: ``in`` and ``.get()`` treat other fields as missing"
     root, registry, _ = make_source_registry()
 
-    class SneakyDerivative(ValueDerivative):
-        name = 'sneaky'
+    class OptionalFieldDerivative(ValueDerivative):
+        name = 'optional-field'
+
+        def override_key_fields(self, ctx: Request) -> tuple[str, ...]:
+            if ctx.options['use_mode']:
+                return 'subject', 'mode'
+            return 'subject',
+
+        key_options = {'use_mode': False}
 
         def build(self, ctx: Request) -> str:
-            return str(ctx.state.get('mode'))
+            values = [ctx.state.get('mode', 'fallback'), 'mode' in ctx.state, ctx.state.get('no-such-field', 'fallback'), 'no-such-field' in ctx.state, 'subject' in ctx.state]
+            if not ctx.options['use_mode']:
+                with pytest.raises(RuntimeError, match="not declared in this node's key_fields"):
+                    ctx.state['mode']
+            return repr(values)
 
-    class AbsentFieldDerivative(ValueDerivative):
-        name = 'absent-field'
-
-        def build(self, ctx: Request) -> str:
-            return str(ctx.state.get('no-such-field', 'fallback'))
-
-    registry.register(SneakyDerivative(root))
-    registry.register(AbsentFieldDerivative(root))
-
-    # .get() of an undeclared state field is checked like item access
-    with pytest.raises(RuntimeError, match="not declared in this node's key_fields"):
-        registry.resolve('sneaky', state=DEFAULT_STATE).load()
-
-    # .get() of a field that is not part of state at all stays allowed
-    assert registry.resolve('absent-field', state=DEFAULT_STATE).load() == 'fallback'
+    registry.register(OptionalFieldDerivative(root))
+    assert registry.resolve('optional-field', state=DEFAULT_STATE).load() == repr(['fallback', False, 'fallback', False, True])
+    assert registry.resolve('optional-field', state=DEFAULT_STATE, options={'use_mode': True}).load() == repr(['default', True, 'fallback', False, True])
 
 
 def test_dependency_key_change_invalidates_parent():

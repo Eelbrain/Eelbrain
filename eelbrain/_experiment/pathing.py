@@ -27,11 +27,6 @@ PREDICTOR_DIR = DERIV_DIR / 'predictors'
 SUBJECT_PREDICTOR_DIR = DERIV_DIR / 'subject-predictors'
 
 
-def _state_value(state: dict[str, Any], key: str) -> str | None:
-    value = state.get(key)
-    return None if value in (None, '') else value
-
-
 def _bids_name(
         state: dict[str, Any],
         entity_keys: tuple[str, ...],
@@ -43,9 +38,8 @@ def _bids_name(
     for key in BIDS_ENTITY_KEYS:
         if key not in entity_keys:
             continue
-        value = _state_value(state, key)
-        if value is not None:
-            parts.append(f"{BIDS_ENTITY_PREFIX_MAP[key]}-{value}")
+        if state[key]:
+            parts.append(f"{BIDS_ENTITY_PREFIX_MAP[key]}-{state[key]}")
     if suffix is None:
         suffix = datatype
     if suffix:
@@ -54,7 +48,7 @@ def _bids_name(
 
 
 def bids_path(root: Path, state: dict[str, Any], extension: str, *, datatype: str, suffix: str = None, noise: bool = False) -> BIDSPath:
-    kwargs = {key: _state_value(state, key) for key in BIDS_ENTITY_KEYS}
+    kwargs = {key: state[key] or None for key in BIDS_ENTITY_KEYS}
     path = BIDSPath(
         root=root,
         suffix=suffix or datatype,
@@ -84,7 +78,7 @@ def test_basename(state: dict[str, Any], *, datatype: str) -> str:
 
 def raw_dir(state: dict[str, Any], *, datatype: str) -> Path:
     path = Path(f"sub-{state['subject']}")
-    if state.get('session'):
+    if state['session']:
         path /= f"ses-{state['session']}"
     return path / datatype
 
@@ -105,7 +99,7 @@ def trans_file_path(state: dict[str, Any], *, datatype: str) -> Path:
     if not mrisubject:
         raise ValueError(f"{mrisubject=}: the trans-file requires an MRI subject")
     basename = mrisubject
-    if session := _state_value(state, 'session'):
+    if session := state['session']:
         basename += f"_ses-{session}"
     return DERIV_DIR / 'mne' / raw_dir(state, datatype=datatype) / f"{basename}_trans.fif"
 
@@ -123,8 +117,8 @@ def subject_predictor_path(
         entity_keys: tuple[str, ...] = BIDS_ENTITY_KEYS,
 ) -> Path:
     path = Path(f"sub-{state['subject']}")
-    if _state_value(state, 'session'):
-        path /= f"ses-{state['session']}"
+    if session := state['session']:
+        path /= f"ses-{session}"
     basename = _bids_name(state, entity_keys, suffix='')
     return SUBJECT_PREDICTOR_DIR / path / f"{basename}_desc-{code}.pickle"
 
