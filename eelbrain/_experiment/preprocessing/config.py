@@ -935,7 +935,6 @@ class RawMaxwell(CachedRawPipe):
     Notes
     -----
     Empty room recordings are prepared with :func:`mne.preprocessing.maxwell_filter_prepare_emptyroom` before filtering: the device-to-head transform, digitization and bad channels of the task recording are injected, so that the empty room is filtered in the same coordinate frame, with the same origin and destination, and retains the same SSS components as the task recording (the ``'in'`` regularization selects components from the sensor geometry alone). The noise covariance therefore spans the same subspace as the data. Bad channels are the union of the task recording's and the empty room's own.
-    Unless ``origin`` is specified, the SSS origin is fit to the head shape digitization (``origin='auto'``). For recordings whose digitization is insufficient for that fit, an error is raised; with ``origin_fallback=True``, the origin of the device coordinate frame is used instead (with a warning).
     Flat channels are automatically marked as bad by :func:`mne.preprocessing.find_bad_channels_maxwell`.
     Segments in which channels are temporarily flat are annotated and skipped (see ``flat_duration``),
     and the ``BAD_flat`` annotations are stored with the filtered data.
