@@ -86,10 +86,9 @@ def test_maxwell_head_pos_semantic_dict():
         RawMaxwell('raw', st_duration=10., h_freq=None, head_pos=True)
     with pytest.raises(ConfigurationError, match='h_freq=None'):
         RawMaxwell('raw', st_duration=10., h_freq=None, filter_chpi=True)
-    # origin_fallback is off by default, and omitted from the fingerprint at its default
+    # origin_fallback is not part of the pipe's fingerprint (RawDerivative records it for the recordings that use the device origin)
     assert maxwell.origin_fallback is False
-    assert RawMaxwell('raw', st_duration=10., origin_fallback=False)._cache_form_() == maxwell._cache_form_()
-    assert RawMaxwell('raw', st_duration=10., origin_fallback=True)._cache_form_() == {**maxwell._cache_form_(), 'origin_fallback': True}
+    assert RawMaxwell('raw', st_duration=10., origin_fallback=True)._cache_form_() == maxwell._cache_form_()
     # a user-specified origin is never replaced, but origin='auto' is
     with pytest.raises(ConfigurationError, match='origin_fallback=True has no effect'):
         RawMaxwell('raw', origin=(0., 0., 0.04), origin_fallback=True)
@@ -299,10 +298,9 @@ def test_maxwell_ill_conditioned_context():
         with pytest.raises(DataError, match="in the Maxwell filter, after bad channel detection.*digitization") as exc_info:
             RawMaxwell('raw', flat_duration=None)._make(raw.copy(), path=path)
         assert 'Bad MEG channels' not in str(exc_info.value)
-        # the head shape supports the automatic origin fit, which is resolved before passing it to MNE
-        head_center = mne.bem.fit_sphere_to_headshape(raw.info, units='m', verbose=False)[1]
+        # the head shape supports the automatic origin fit, which is left to MNE
         for function in heavy.values():
-            assert_array_equal(function.call_args.kwargs['origin'], head_center)
+            assert 'origin' not in function.call_args.kwargs
 
         # before any interval was processed
         heavy['find_bad_channels_maxwell'].side_effect = detector_log()
@@ -347,7 +345,7 @@ def test_maxwell_ill_conditioned_context():
                 RawMaxwell('raw', flat_duration=None, origin_fallback=True, **origin_kwargs)._make(raw_no_dig.copy(), path=path, raw_name='raw', log=log)
             for function in heavy.values():
                 assert_array_equal(function.call_args.kwargs['origin'], raw.info['dev_head_t']['trans'][:3, 3])
-            assert any('using the device origin instead' in call.args[0] for call in log.warning.call_args_list)
+            assert any('using the origin of the device coordinate frame instead' in call.args[0] for call in log.warning.call_args_list)
 
         # a user-specified origin is never overridden; without digitization, the sensor positions cannot be checked
         with pytest.raises(DataError, match=r"misplace the automatically fitted origin.*MEG sensor positions could not be checked against the head sphere"):
@@ -355,11 +353,16 @@ def test_maxwell_ill_conditioned_context():
         for function in heavy.values():
             assert_array_equal(function.call_args.kwargs['origin'], (0., 0., 0.04))
 
+        # the filtered data are marked when the device origin was used (for RawDerivative.artifact_metadata)
+        heavy['maxwell_filter'].side_effect = lambda raw, **kwargs: raw
+        assert RawMaxwell('raw', flat_duration=None, origin_fallback=True)._make(raw_no_dig.copy(), path=path).info['temp'] == {'origin': 'device'}
+        assert RawMaxwell('raw', flat_duration=None, origin_fallback=True)._make(raw.copy(), path=path).info.get('temp') is None
+
         # without a device-to-head transform, there is no fallback
         heavy['find_bad_channels_maxwell'].reset_mock()
         with raw_no_dig.info._unlock():
             raw_no_dig.info['dev_head_t'] = None
-        with pytest.raises(DataError, match=r"insufficient for fitting the SSS origin .*device coordinate frame is not available as a fallback"):
+        with pytest.raises(DataError, match=r"insufficient for fitting the SSS origin .*requires a device-to-head transform"):
             RawMaxwell('raw', flat_duration=None, origin_fallback=True)._make(raw_no_dig, path=path)
         heavy['find_bad_channels_maxwell'].assert_not_called()
 

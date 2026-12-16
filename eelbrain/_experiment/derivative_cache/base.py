@@ -1169,9 +1169,9 @@ class Derivative(DependencyNode[T]):
     ) -> dict[str, Any]:
         """Return serializer metadata for this artifact.
 
-        Override this when :meth:`load` or named views need small pieces of
-        metadata about the serialized artifact beyond the main fingerprint,
-        such as file lists or saved selection arrays.
+        Override this when :meth:`load`, a named view, or :meth:`fingerprint`
+        need small pieces of metadata about the serialized artifact beyond the
+        fingerprint. Can read it through :attr:`Request.artifact_metadata`.
         """
         return {}
 
@@ -1837,7 +1837,6 @@ class Request(Generic[T]):
             fingerprint: dict[str, Any],
             dependencies: dict[str, Any],
             software: dict[str, Any] | None = None,
-            artifact_metadata: dict[str, Any] | None = None,
     ) -> ArtifactManifest:
         """Manifest describing this request's artifact, given its fingerprint and dependency entries.
 
@@ -1857,7 +1856,7 @@ class Request(Generic[T]):
             dependencies=dependencies,
             cache_policy=self.node.cache_policy.value,
             software=software,
-            artifact_metadata=artifact_metadata or {},
+            artifact_metadata=self._artifact_metadata or {},
             resolve_state=resolve_state,
             resolve_options=resolve_options,
         )
@@ -1869,7 +1868,8 @@ class Request(Generic[T]):
         """Return why ``manifest`` is stale for this request, or ``None`` if valid."""
         self._require_derivative()
         # The stored software and artifact metadata are kept: they describe the artifact as built, which this check does not change
-        current = self._current_manifest(self.current_fingerprint(), self.dependency_fingerprints(stored=manifest.dependencies), manifest.software, manifest.artifact_metadata)
+        self._artifact_metadata = manifest.artifact_metadata
+        current = self._current_manifest(self.current_fingerprint(), self.dependency_fingerprints(stored=manifest.dependencies), manifest.software)
         reason = compare_manifests(manifest, current)
         if reason is None and not self.registry._readonly and (current.dependencies != manifest.dependencies or manifest.resolve_state is None):
             # A quick fingerprint drifted while the full fingerprint still
@@ -2035,6 +2035,7 @@ class Request(Generic[T]):
             read.
         """
         derivative = self._require_derivative()
+        self._artifact_metadata = self.registry.canonicalize(derivative.artifact_metadata(self, artifact))
         if provenance is not None:
             # A job result reaches here without passing through load_artifact's
             # protected check, so repeat it: a protected artifact is never
@@ -2049,15 +2050,13 @@ class Request(Generic[T]):
         else:
             dependencies = self.dependency_fingerprints()
             fingerprint = self.current_fingerprint()
-        artifact_metadata = self.registry.canonicalize(derivative.artifact_metadata(self, artifact))
         self.artifact_path.parent.mkdir(parents=True, exist_ok=True)
         derivative.save(self, self.artifact_path, artifact)
-        manifest = self._current_manifest(fingerprint, dependencies, artifact_metadata=artifact_metadata)
+        manifest = self._current_manifest(fingerprint, dependencies)
         self.registry.write_manifest(self.manifest_path, manifest)
         if provenance is None:
             # Only an in-place build is guaranteed to be up-to-date; a job result may already be stale
             self.registry._record_valid(self)
-        self._artifact_metadata = manifest.artifact_metadata
         with self._state_check_context():
             return derivative.load(self, self.artifact_path)
 
