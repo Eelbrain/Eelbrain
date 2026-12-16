@@ -27,7 +27,8 @@ Within that framework:
 
 Manifests store the derivative fingerprint plus dependency fingerprints, so a
 cache hit is valid when the artifact, its normalized key, and its dependency
-graph still match the current pipeline configuration.
+graph still match the current pipeline configuration (see
+:class:`ArtifactManifest` for the structure).
 
 Dependency edges are validated for key-field coverage (see
 :meth:`DerivativeRegistry._check_edge_key_coverage`): when a dependency's output
@@ -187,7 +188,46 @@ class CachePolicy(str, Enum):
 
 @dataclass
 class ArtifactManifest:
-    """Sidecar metadata used to validate one cached artifact."""
+    """Sidecar metadata used to validate one cached artifact.
+
+    The two parts that determine validity are:
+
+    ``fingerprint``
+        The fingerprint of the node itself (:meth:`DependencyNode.fingerprint`),
+        i.e., its own parameters.
+    ``dependencies``
+        One *dependency entry* for each dependency edge, keyed by the edge
+        label (:attr:`Dependency.label`).
+
+    A dependency entry is what the node recorded about one dependency when the
+    artifact was built (see :meth:`Request.describe_dependency`):
+
+    ``name``
+        The name of the node the edge points to.
+    ``fingerprint``
+        The full fingerprint of the dependency
+        (:meth:`DependencyNode.dependency_fingerprint`).
+    ``quick_fingerprint``
+        Its cheap fingerprint, when the node has one
+        (:meth:`DependencyNode.dependency_fingerprint_quick`); while it is
+        unchanged, the full fingerprint and the sub-dependencies are not
+        recomputed.
+    ``dependencies``
+        The dependency entries of the dependency itself, recursively.
+    ``view``
+        The view of the dependency that is used, if any.
+    ``key``, ``manifest``
+        For a cached dependency, its cache key and the path of its own
+        manifest.
+
+    A stored manifest is migrated to the current schema when it is read, with
+    hooks that differ in what they receive:
+    :meth:`DependencyNode.normalize_stored_fingerprint` (a fingerprint of the
+    node, in its own manifest or in an entry of a dependent),
+    :meth:`DependencyNode.normalize_stored_dependencies` (all the entries of
+    the node), and :meth:`DependencyNode.normalize_stored_dependency_entry`
+    (one entry about the node, in the manifest of any dependent).
+    """
 
     schema_version: int
     derivative: str
@@ -593,13 +633,11 @@ class DependencyNode(Generic[T]):
     def validate_options(self, ctx: Request) -> None:
         """Normalize and reject invalid combinations of option values.
 
-        Called exactly once per request, after :class:`OptionSpec` normalization
-        and before the cache key is computed, so an invalid combination can fail
-        before any expensive work. Combinations that are canonical only in
+        Called once per request, after :class:`OptionSpec` normalization
+        and determining ``ctx.state``. Let an invalid combination fail before
+        any expensive work. Combinations that are canonical only in
         combination may be normalized by updating ``ctx.options`` in place, so
-        equivalent spellings share one canonical key; such normalization must be
-        idempotent, since child requests are normalized again when they are
-        resolved.
+        equivalent spellings share one canonical key.
 
         Override this for constraints or canonicalization spanning several
         options, or options and state (handle individual options in
@@ -685,7 +723,8 @@ class DependencyNode(Generic[T]):
         in the copies embedded in dependents' manifests. Override to migrate
         stored fingerprints after a change to :meth:`fingerprint` /
         :meth:`dependency_fingerprint` (e.g., drop a removed key) without
-        invalidating existing caches. The default does nothing.
+        invalidating existing caches. The default does nothing. See
+        :class:`ArtifactManifest` for where fingerprints are stored.
 
         Parameters
         ----------
@@ -702,7 +741,7 @@ class DependencyNode(Generic[T]):
         migrate stored dependency entries after a change to
         :meth:`dependencies` (e.g., drop an edge that turned out not to affect
         the artifact) without invalidating existing caches. The default does
-        nothing.
+        nothing. See :class:`ArtifactManifest` for the structure of the entries.
 
         When the full fingerprint of a dependency changed its form, removing
         the stored ``fingerprint`` from an entry that has a
