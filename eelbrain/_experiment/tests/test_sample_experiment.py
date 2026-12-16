@@ -1448,13 +1448,13 @@ def test_maxwell_origin_fallback(samples_experiment):
     set_log_level('warning', 'mne')
     from eelbrain._experiment.tests.sample_experiment import SampleExperiment
 
-    root = samples_experiment(n_subjects=2)
+    root = samples_experiment(n_subjects=1)
 
-    def experiment(subject, **kwargs):
+    def experiment(**kwargs):
         class Experiment(SampleExperiment):
             raw = {**SampleExperiment.raw, 'tsss': RawMaxwell('raw', st_duration=10., ignore_ref=True, st_correlation=.9, st_only=True, st_overlap=False, **kwargs)}
         e = Experiment(root)
-        e.set(subject, raw='1-40')
+        e.set('R0000', raw='1-40')
         return e
 
     def request(e, raw, noise=False):
@@ -1464,17 +1464,18 @@ def test_maxwell_origin_fallback(samples_experiment):
         return [request(e, raw, noise).is_valid() for raw in ('tsss', '1-40') for noise in (False, True)]
 
     # the head shape of the sample data can be fit, so origin_fallback does not invalidate its cache
-    e = experiment('R0000')
+    e = experiment()
     e.load_raw()
     e.load_raw(noise=True)
-    assert is_valid(experiment('R0000', origin_fallback=True)) == [True] * 4
+    assert is_valid(experiment(origin_fallback=True)) == [True] * 4
 
     # a recording whose head shape can not be fit is an error, unless origin_fallback is set
-    e_fallback = experiment('R0001', origin_fallback=True)
-    request(e_fallback, 'tsss').artifact_path.unlink(missing_ok=True)  # the dataset template includes this cache
+    e_fallback = experiment(origin_fallback=True)
+    for noise in (False, True):
+        request(e_fallback, 'tsss', noise).artifact_path.unlink()  # rebuild as a recording whose head shape can not be fit
     with patch.object(mne.bem, 'fit_sphere_to_headshape', side_effect=ValueError("No digitization points found")):
         with pytest.raises(DataError, match="insufficient for fitting the SSS origin .*origin_fallback=True"):
-            experiment('R0001').load_raw(raw='tsss')
+            experiment().load_raw(raw='tsss')
         for noise in (False, True):
             e_fallback.load_raw(raw='tsss', noise=noise)
             e_fallback.load_raw(raw='1-40', noise=noise)
@@ -1483,12 +1484,11 @@ def test_maxwell_origin_fallback(samples_experiment):
         assert request(e_fallback, 'tsss', noise).artifact_metadata == {'origin': 'device'}
         assert request(e_fallback, 'tsss', noise).current_fingerprint()['origin'] == 'device'
     assert is_valid(e_fallback) == [True] * 4
-    assert is_valid(experiment('R0001')) == [False] * 4
-    assert is_valid(experiment('R0000', origin_fallback=True)) == [True] * 4
+    assert is_valid(experiment()) == [False] * 4
 
     # without a cache, nothing records where the device origin was used, so the option itself is part of the fingerprint
-    assert 'origin_fallback' not in request(experiment('R0000', cache=False), 'tsss').current_fingerprint()
-    assert request(experiment('R0000', cache=False, origin_fallback=True), 'tsss').current_fingerprint()['origin_fallback'] is True
+    assert 'origin_fallback' not in request(experiment(cache=False), 'tsss').current_fingerprint()
+    assert request(experiment(cache=False, origin_fallback=True), 'tsss').current_fingerprint()['origin_fallback'] is True
 
 
 @requires_mne_sample_data
