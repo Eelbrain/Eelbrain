@@ -1015,9 +1015,21 @@ class RawDerivative(Derivative[mne.io.BaseRaw]):
 
     def fingerprint(self, ctx: Request) -> dict[str, Any]:
         fingerprint = {'pipe': self.pipe, 'raw': self.raw_name}
-        if ctx.options['noise'] and isinstance(self.pipe, RawMaxwell):
-            fingerprint['empty_room'] = 'head'  # filtered in the task recording's head frame (previously the device frame)
+        if isinstance(self.pipe, RawMaxwell):
+            if ctx.options['noise']:
+                fingerprint['empty_room'] = 'head'  # filtered in the task recording's head frame (previously the device frame)
+            # origin_fallback only matters for recordings that use the device origin. The artifact metadata records where it was used, so that changing the option only invalidates those recordings. Without a cache there is no such record, so the option itself is recorded
+            if self.pipe.origin_fallback:
+                if not self.pipe.cache:
+                    fingerprint['origin_fallback'] = True
+                elif ctx.artifact_metadata.get('origin') == 'device':
+                    fingerprint['origin'] = 'device'
         return fingerprint
+
+    def artifact_metadata(self, ctx: Request, value: mne.io.BaseRaw) -> dict[str, Any]:
+        if isinstance(self.pipe, RawMaxwell):
+            return value.info.get('temp') or {}  # RawMaxwell marks the recordings for which it used the device origin (see fingerprint())
+        return {}
 
     def dependency_fingerprint(self, ctx: Request, view: str | None = None) -> dict[str, Any]:
         if view == 'bads':

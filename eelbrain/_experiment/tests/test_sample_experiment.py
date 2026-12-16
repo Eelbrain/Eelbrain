@@ -21,7 +21,7 @@ from numpy.testing import assert_allclose, assert_almost_equal, assert_array_equ
 from eelbrain import *
 from eelbrain import gui
 from eelbrain.pipeline import *
-from eelbrain._exceptions import ConfigurationError
+from eelbrain._exceptions import ConfigurationError, DataError
 from eelbrain._experiment.covariance import EpochCovariance
 from eelbrain._experiment.derivative_cache import ALLOW_PROTECTED_OVERWRITE, DependencyTree, ProtectedArtifactError
 from eelbrain._experiment.derivative_cache.garbage_collection import GCCategory
@@ -1440,6 +1440,55 @@ def test_maxwell_st_only_destination(samples_experiment):
         json.dump(filter_manifest, fid)
     assert request('tsss').is_valid()
     assert request('1-40').is_valid()
+
+
+@requires_mne_sample_data
+def test_maxwell_origin_fallback(samples_experiment):
+    "origin_fallback only invalidates the recordings that use the device origin, which the artifact metadata records"
+    set_log_level('warning', 'mne')
+    from eelbrain._experiment.tests.sample_experiment import SampleExperiment
+
+    root = samples_experiment(n_subjects=1)
+
+    def experiment(**kwargs):
+        class Experiment(SampleExperiment):
+            raw = {**SampleExperiment.raw, 'tsss': RawMaxwell('raw', st_duration=10., ignore_ref=True, st_correlation=.9, st_only=True, st_overlap=False, **kwargs)}
+        e = Experiment(root)
+        e.set('R0000', raw='1-40')
+        return e
+
+    def request(e, raw, noise=False):
+        return e._derivatives.resolve(raw_node_name(raw), state={**e.state, 'raw': raw}, options={'noise': noise})
+
+    def is_valid(e):
+        return [request(e, raw, noise).is_valid() for raw in ('tsss', '1-40') for noise in (False, True)]
+
+    # the head shape of the sample data can be fit, so origin_fallback does not invalidate its cache
+    e = experiment()
+    e.load_raw()
+    e.load_raw(noise=True)
+    assert is_valid(experiment(origin_fallback=True)) == [True] * 4
+
+    # a recording whose head shape can not be fit is an error, unless origin_fallback is set
+    e_fallback = experiment(origin_fallback=True)
+    for noise in (False, True):
+        request(e_fallback, 'tsss', noise).artifact_path.unlink()  # rebuild as a recording whose head shape can not be fit
+    with patch.object(mne.bem, 'fit_sphere_to_headshape', side_effect=ValueError("No digitization points found")):
+        with pytest.raises(DataError, match="insufficient for fitting the SSS origin .*origin_fallback=True"):
+            experiment().load_raw(raw='tsss')
+        for noise in (False, True):
+            e_fallback.load_raw(raw='tsss', noise=noise)
+            e_fallback.load_raw(raw='1-40', noise=noise)
+    # the task and the empty room recording record the device origin; their cache is only valid with origin_fallback, and so are its dependents
+    for noise in (False, True):
+        assert request(e_fallback, 'tsss', noise).artifact_metadata == {'origin': 'device'}
+        assert request(e_fallback, 'tsss', noise).current_fingerprint()['origin'] == 'device'
+    assert is_valid(e_fallback) == [True] * 4
+    assert is_valid(experiment()) == [False] * 4
+
+    # without a cache, nothing records where the device origin was used, so the option itself is part of the fingerprint
+    assert 'origin_fallback' not in request(experiment(cache=False), 'tsss').current_fingerprint()
+    assert request(experiment(cache=False, origin_fallback=True), 'tsss').current_fingerprint()['origin_fallback'] is True
 
 
 @requires_mne_sample_data

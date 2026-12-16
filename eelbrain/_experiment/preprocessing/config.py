@@ -1001,6 +1001,14 @@ class RawMaxwell(CachedRawPipe):
         :func:`mne.preprocessing.maxwell_filter`). With ``st_only=True``,
         the data keep their original head position instead of being moved to the
         canonical head position.
+    origin_fallback
+        For recordings whose head shape digitization is insufficient for fitting
+        the SSS origin (``origin='auto'``), use the origin of the device
+        coordinate frame instead (default ``False``, which raises an error for
+        those recordings). The digitization may have been lost in data
+        conversion, which is better fixed in the data; use this option only
+        when the digitization is not available. Can not be combined with a
+        specified ``origin``.
     ...
         Supported :func:`mne.preprocessing.maxwell_filter` parameters are
         ``origin``, ``int_order``, ``ext_order``, ``regularize``,
@@ -1063,6 +1071,7 @@ class RawMaxwell(CachedRawPipe):
         translation_velocity_limit: float | None = None,
         mean_distance_limit: float | None = None,
         st_only: bool = False,
+        origin_fallback: bool = False,
         **kwargs,
     ):
         CachedRawPipe.__init__(self, source, cache)
@@ -1089,6 +1098,10 @@ class RawMaxwell(CachedRawPipe):
         self.rotation_velocity_limit = rotation_velocity_limit
         self.translation_velocity_limit = translation_velocity_limit
         self.mean_distance_limit = mean_distance_limit
+        # 'auto' is the only string origin MNE accepts
+        if origin_fallback and not isinstance(kwargs.get('origin', 'auto'), str):
+            raise ConfigurationError("RawMaxwell: origin_fallback=True has no effect when origin is specified")
+        self.origin_fallback = origin_fallback
 
     def _make(
             self,
@@ -1122,6 +1135,19 @@ class RawMaxwell(CachedRawPipe):
 
         shared_kwargs = {key: value for key, value in self.kwargs.items() if key in self._shared_kwargs}
         shared_kwargs.update(calibration=calibration, cross_talk=cross_talk, bad_condition=self.bad_condition, coord_frame='head', head_pos=head_pos)
+        device_origin = False
+        if isinstance(shared_kwargs.get('origin', 'auto'), str):  # 'auto' is the only string origin MNE accepts
+            # origin='auto' uses the head shape; try this fit to determine appropriate error message or fallback
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')  # MNE repeats the warnings when it fits the origin itself
+                    mne.bem.fit_sphere_to_headshape(raw.info, units='m', verbose=False)
+            except (RuntimeError, ValueError) as fit_error:
+                if not self.origin_fallback or raw.info['dev_head_t'] is None:
+                    raise DataError(f"{fpath}: the head shape digitization is insufficient for fitting the SSS origin ({fit_error}). Check whether the digitization was lost in data conversion; alternatively, set the origin explicitly, or use RawMaxwell(origin_fallback=True) to use the origin of the device coordinate frame instead (which requires a device-to-head transform).") from fit_error
+                logger.warning("Raw %s: the head shape digitization is insufficient for fitting the SSS origin (%s); using the origin of the device coordinate frame instead", raw_name, fit_error)
+                shared_kwargs['origin'] = raw.info['dev_head_t']['trans'][:3, 3].copy()  # also MNE's default origin in the 'meg' coordinate frame
+                device_origin = True
         # Preprocess by annotating saturated channels
         if self.flat_duration is not None:
             annotations, flat_bads = mne.preprocessing.annotate_amplitude(raw, flat=self._flat_limits, bad_percent=self._flat_bad_percent, min_duration=self.flat_duration, picks='meg', verbose=False)
@@ -1189,7 +1215,10 @@ class RawMaxwell(CachedRawPipe):
                 sensor_locs = mne.transforms.apply_trans(raw.info['dev_head_t'], numpy.array([raw.info['chs'][i]['loc'][:3] for i in picks]))
                 misplaced = [raw.ch_names[i] for i, distance in zip(picks, numpy.linalg.norm(sensor_locs - origin, axis=1)) if distance < radius]
                 sensor_check = ''
-            generic_hint = "an inaccurate head digitization or device-to-head transform, which misplace the automatically fitted origin, or too many bad channels. Check the recording's digitization and head position; alternatively, set the origin explicitly, lower int_order, or use RawMaxwell(bad_condition='warning') to proceed anyway."
+            if device_origin:
+                generic_hint = "an SSS origin far from the center of the head, or too many bad channels. The head shape digitization is insufficient for fitting the origin, so the origin of the device coordinate frame was used instead. Set the origin explicitly to the center of the head (in m, in the head frame) or add the head shape digitization; alternatively, lower int_order, or use RawMaxwell(bad_condition='warning') to proceed anyway."
+            else:
+                generic_hint = "an inaccurate head digitization or device-to-head transform, which misplace the automatically fitted origin, or too many bad channels. Check the recording's digitization and head position; alternatively, set the origin explicitly, lower int_order, or use RawMaxwell(bad_condition='warning') to proceed anyway."
             if misplaced:
                 hint = f"{n_of(len(misplaced), 'MEG sensor')} located inside the head sphere (radius {radius * 1000:.0f} mm), indicating wrong channel positions: {', '.join(misplaced)}. Mark these channels as bad or fix their positions."
             elif phase == 'detection' and mne_log.excluded:
@@ -1213,6 +1242,8 @@ class RawMaxwell(CachedRawPipe):
                 # after maxwell_filter, raw_sss.info['dev_head_t'] is the compensation target (the destination, or the initial head position), so distances are measured from the position the data were compensated to (with st_only, from the initial head position)
                 annotations, _ = mne.preprocessing.annotate_movement(raw_sss, head_pos, rotation_velocity_limit=self.rotation_velocity_limit, translation_velocity_limit=self.translation_velocity_limit, mean_distance_limit=self.mean_distance_limit, use_dev_head_trans='info')
                 raw_sss.set_annotations(raw_sss.annotations + annotations)
+        if device_origin:
+            raw_sss.info['temp'] = {'origin': 'device'}  # not saved with the data; RawDerivative.artifact_metadata records it
         return raw_sss
 
     def _make_info(
