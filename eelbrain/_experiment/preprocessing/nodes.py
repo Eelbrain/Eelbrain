@@ -396,7 +396,8 @@ class RawSourceInput(Input[mne.io.BaseRaw]):
                 raise RuntimeError(f"Unrecognized file format: {path.suffix}")
         return reader(path, **kwargs)
 
-    def fingerprint(self, ctx: Request) -> dict[str, Any]:
+    def _file_fingerprints(self, ctx: Request) -> dict[str, Any]:
+        """The part of the fingerprint that does not require reading any file"""
         path = resolve_raw_bids_path(ctx, self.extension)
         fp = {
             'raw': self.raw_name,
@@ -413,6 +414,19 @@ class RawSourceInput(Input[mne.io.BaseRaw]):
                 fp['electrodes'] = file_fingerprint(ctx.root, elec_path)
                 fp['coordsystem'] = file_fingerprint(ctx.root, coord_path)
         return fp
+
+    def fingerprint(self, ctx: Request) -> dict[str, Any]:
+        fp = self._file_fingerprints(ctx)
+        if ctx.options['noise'] and self._read_raw(self.path(ctx), preload=False).info['comps']:
+            # CTF: the empty room is loaded with the compensation grade of the task recording (see _load_raw)
+            fp['compensation_grade'] = ctx.load(self.name, options={'noise': False, 'preload': False}).compensation_grade
+        return fp
+
+    def dependency_fingerprint_quick(self, ctx: Request, view: str | None = None) -> dict[str, Any] | None:
+        if ctx.options['noise']:
+            # The fingerprint of an empty room requires reading the headers of the empty room and the task recording; it can only change when one of those files changes
+            task_ctx = ctx.registry.resolve(self.name, ctx.state, {'noise': False})
+            return {**self._file_fingerprints(ctx), 'reference': file_fingerprint(ctx.root, self.path(task_ctx))}
 
     def normalize_stored_fingerprint(self, fingerprint: dict[str, Any]) -> None:
         montage = fingerprint['pipe']['montage']  # None, a montage name, or a Sensor form for a DigMontage
@@ -440,6 +454,12 @@ class RawSourceInput(Input[mne.io.BaseRaw]):
         """
         path = resolve_raw_bids_path(ctx, self.extension, require=True)
         raw = self._read_raw(path.fpath, preload=preload)
+        if raw.info['comps'] and ctx.options['noise']:
+            # CTF: empty room recordings may be stored with a different compensation grade than the task recording; ICA and noise covariance need the grade of the task data.
+            # The grade is part of the fingerprint, so that caches are invalidated when the grade of the task recording changes
+            grade = ctx.load(self.name, options={'noise': False, 'preload': False}).compensation_grade
+            if grade != raw.compensation_grade:
+                raw.apply_gradient_compensation(grade, verbose=MNE_VERBOSITY)
         self._apply_bids_channels(path, raw)
         self._apply_bids_line_freq(path, raw)
         if self.pipe.montage:
