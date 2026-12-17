@@ -484,7 +484,7 @@ class Pipeline(StateModel):
 
         # Register BIDS entity fields
         self._register_field('subject', self._subjects, repr=True)
-        self._register_field('session', self._sessions or None, repr=True)
+        self._register_field('session', self._sessions or ('',), repr=True, allow_empty=True)  # a dataset without sessions only has the empty session
         self._register_field('task', self._tasks, depends_on=('epoch',), slave_handler=self._update_task, repr=True)
         self._register_field('acquisition', self._acquisitions, repr=True, allow_empty=True, depends_on=('epoch', 'subject', 'session', 'task'), slave_handler=self._update_acquisition)
         self._register_field('run', self._runs, repr=True, depends_on=('epoch', 'subject', 'session', 'task', 'acquisition'), slave_handler=self._update_run)
@@ -3445,12 +3445,12 @@ class Pipeline(StateModel):
             StateModel.set(self, subject=subject)
 
     def _post_set_group(self, _: str, group: str) -> None:
-        if group == '*' or group not in self._groups:
+        if group not in self._groups:
             return
         group_members = self._groups[group]
         self._field_values['subject'] = group_members
         subject = self.get('subject')
-        if subject != '*' and subject not in group_members and group_members:
+        if subject not in group_members and group_members:
             self.set(group_members[0])
 
     def set_inv(
@@ -3623,8 +3623,6 @@ class Pipeline(StateModel):
     def _update_mrisubject(self, fields: dict) -> str:
         subject = fields['subject']
         mri = fields['mri']
-        if subject == '*' or mri == '*':
-            return '*'
         try:
             return self._mri_subjects[mri][subject]
         except MissingMRISubjectError:  # a subject the mapping omits can still be iterated over, see _mrisubject
@@ -3642,9 +3640,7 @@ class Pipeline(StateModel):
         if epoch in self._epochs:
             epoch = self._epochs[epoch]
             return epoch.tasks[0]
-        elif not epoch or epoch == '*':
-            return  # don't force task
-        return '*'  # if a named epoch is not in _epochs it might be a removed epoch
+        return  # don't force task
 
     def _update_run(self, fields: dict) -> str | None:
         if not self._runs:
@@ -4350,8 +4346,7 @@ class Pipeline(StateModel):
                 # for task in self.iter('task'):
                 #     pass
                 # FIXME: use ctx.node.exists()
-                fixed_state = {k: v for k, v in self._fields.items() if not (isinstance(v, str) and '*' in v)}
-                query = bids_path(self.root, fixed_state, self._raw_extension, datatype=self._datatype)
+                query = bids_path(self.root, self._fields, self._raw_extension, datatype=self._datatype)
                 matches = query.match()
                 basenames = [match.basename for match in matches]
                 raw_list.append(', '.join(basenames))

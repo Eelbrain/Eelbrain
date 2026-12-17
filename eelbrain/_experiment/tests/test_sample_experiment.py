@@ -3997,6 +3997,7 @@ def test_mri_subjects(samples_experiment):
     with pytest.raises(ConfigurationError, match="R0001"):
         e.plot_brain()
     ds = e.show_subjects(mri=True, mrisubject=True, asds=True)
+    e.show_subjects(raw=True, asds=True)
     assert list(ds['mrisubject']) == ['sub-R0000', '', '']
     assert list(ds['mri'][1:]) == ['*not mapped', '*not mapped']
 
