@@ -441,8 +441,8 @@ class RawSourceInput(Input[mne.io.BaseRaw]):
         path = resolve_raw_bids_path(ctx, self.extension, require=True)
         raw = self._read_raw(path.fpath, preload=preload)
         if raw.info['comps'] and ctx.options['noise']:
-            # CTF: empty room recordings may be stored with a different compensation grade than the task recordings.
-            # Empty room noise covariance computaion need the compensation grade of the task data
+            # CTF: empty room recordings may be stored with a different compensation grade than the task recording; ICA and noise covariance need the grade of the task data.
+            # Not tracked by the cache because that would mean reading the header on every cache check
             grade = ctx.load(self.name, options={'noise': False, 'preload': False}).compensation_grade
             if grade != raw.compensation_grade:
                 raw.apply_gradient_compensation(grade, verbose=MNE_VERBOSITY)
