@@ -2936,20 +2936,20 @@ def test_trf_ncrf_dependencies(samples_trf_experiment):
     assert deps['response'].name == 'epochs'
     assert deps['response'].state == {'reference': ''}
     assert 'annot' in deps  # the parc state masks the source space
-    assert 'reference' not in ctx.node._get_key_fields(ctx)
-    assert 'parc' in ctx.node._get_key_fields(ctx)
+    assert 'reference' not in ctx.key_fields
+    assert 'parc' in ctx.key_fields
     # NCRF does not use the inv state, so the request is the same, and the pipeline state is unchanged
-    assert 'inv' not in ctx.node._get_key_fields(ctx)
+    assert 'inv' not in ctx.key_fields
     e.set(inv='free-6-MNE')
     assert e._trf_options('env', 0., 0.1, 'ncrf', None, None, False) == options
     assert e._resolve_derivative('trf', options=options).key() == ctx.key()
     group_ctx = e._derivatives.resolve('trf-group-dataset', state={**e.state, 'group': 'all'}, options=options)
-    assert 'inv' not in group_ctx.node._get_key_fields(group_ctx)
+    assert 'inv' not in group_ctx.key_fields
     assert e.get('inv') == 'free-6-MNE-0'
     e.set(inv='')
     # boosting on sensor data is keyed on the reference
     boosting_ctx = e._resolve_derivative('trf', options=e._trf_options('env', 0., 0.1, 'boosting', None, None, False))
-    assert 'reference' in boosting_ctx.node._get_key_fields(boosting_ctx)
+    assert 'reference' in boosting_ctx.key_fields
     # explicit sensor data selects sensor space regardless of the inv state
     mag_ctx = e._resolve_derivative('trf', options=e._trf_options('env', 0., 0.1, 'boosting', 'mag', None, False))
     e.set(inv='free-6-MNE')
@@ -2963,12 +2963,12 @@ def test_trf_ncrf_dependencies(samples_trf_experiment):
     e._derivatives.resolve('trf-group-dataset', state={**e.state, 'group': 'all'}, options=options).dependency_tree()
     # NCRF results are in source space: morphed to the common brain, and smoothing is available
     group_ctx = e._derivatives.resolve('trf-group-dataset', state={**e.state, 'group': 'all'}, options={**options, 'smooth': 0.005})
-    assert 'common_brain' in group_ctx.node._get_key_fields(group_ctx)
-    assert 'reference' not in group_ctx.node._get_key_fields(group_ctx)
+    assert 'common_brain' in group_ctx.key_fields
+    assert 'reference' not in group_ctx.key_fields
     # the group keys on the mri mapping, not on the current subject's mrisubject (NCRF's extra input field, pinned per edge)
-    assert 'mri' in group_ctx.node._get_key_fields(group_ctx)
-    assert 'mrisubject' not in group_ctx.node._get_key_fields(group_ctx)
-    assert 'mrisubject' in ctx.node._get_key_fields(ctx)
+    assert 'mri' in group_ctx.key_fields
+    assert 'mrisubject' not in group_ctx.key_fields
+    assert 'mrisubject' in ctx.key_fields
     options = e._trf_options('env > 0', 0., 0.1, 'ncrf', None, None, False, comparison=True)
     e._derivatives.resolve('trf-model-test', state={**e.state, 'group': 'all'}, options={**options, 'metric': 'explained_variance'}).dependency_tree()
 
@@ -3997,6 +3997,7 @@ def test_mri_subjects(samples_experiment):
     with pytest.raises(ConfigurationError, match="R0001"):
         e.plot_brain()
     ds = e.show_subjects(mri=True, mrisubject=True, asds=True)
+    e.show_subjects(raw=True, asds=True)
     assert list(ds['mrisubject']) == ['sub-R0000', '', '']
     assert list(ds['mri'][1:]) == ['*not mapped', '*not mapped']
 

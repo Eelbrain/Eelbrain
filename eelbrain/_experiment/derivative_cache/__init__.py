@@ -26,7 +26,6 @@ from .base import (
     UncachedDerivative,
     UnverifiableArtifactError,
     VersionedInput,
-    canonical_state_subset,
     compare_manifests,
     dependencies_match,
     dependency_difference,

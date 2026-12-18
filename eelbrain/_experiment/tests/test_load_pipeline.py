@@ -13,27 +13,27 @@ PIPELINE = (
     "class {name}(Pipeline):\n"
     "    datatype = 'meg'\n"
     "    extension = '.fif'\n"
-    "    defaults = {{'session': {session!r}}}\n"
+    "    marker = {marker!r}\n"
 )
 
 
 def test_load_pipeline_from_file(tmp_path):
     path = tmp_path / 'experiment.py'
-    path.write_text(PIPELINE.format(name='Experiment', session='test'))
+    path.write_text(PIPELINE.format(name='Experiment', marker='test'))
 
     e = eelbrain.load_pipeline(path, root=tmp_path)
 
     assert isinstance(e, eelbrain.Pipeline)
     assert e.__class__.__name__ == 'Experiment'
     assert e.root == Path(tmp_path).absolute()
-    assert e.get('session') == 'test'
+    assert e.marker == 'test'
 
 
 def test_load_pipeline_overrides_screen_log_level(tmp_path):
     path = tmp_path / 'experiment.py'
     path.write_text(
         f"root = {str(tmp_path)!r}\n\n"
-        + PIPELINE.format(name='Experiment', session='test')
+        + PIPELINE.format(name='Experiment', marker='test')
     )
 
     e = eelbrain.load_pipeline(path, log_level='DEBUG')
@@ -44,7 +44,7 @@ def test_load_pipeline_overrides_screen_log_level(tmp_path):
 
 def test_load_pipeline_uses_root_from_module(tmp_path):
     path = tmp_path / 'experiment.py'
-    path.write_text(f"root = {str(tmp_path)!r}\n\n" + PIPELINE.format(name='Experiment', session='test'))
+    path.write_text(f"root = {str(tmp_path)!r}\n\n" + PIPELINE.format(name='Experiment', marker='test'))
 
     e = eelbrain.load_pipeline(path)
 
@@ -53,7 +53,7 @@ def test_load_pipeline_uses_root_from_module(tmp_path):
 
 def test_load_pipeline_uses_case_insensitive_root_from_module(tmp_path):
     path = tmp_path / 'experiment.py'
-    path.write_text(f"ROOT = {str(tmp_path)!r}\n\n" + PIPELINE.format(name='Experiment', session='test'))
+    path.write_text(f"ROOT = {str(tmp_path)!r}\n\n" + PIPELINE.format(name='Experiment', marker='test'))
 
     e = eelbrain.load_pipeline(path)
 
@@ -63,23 +63,23 @@ def test_load_pipeline_uses_case_insensitive_root_from_module(tmp_path):
 def test_load_pipeline_from_file_with_named_class(tmp_path):
     path = tmp_path / 'experiment.py'
     path.write_text(
-        PIPELINE.format(name='Pilot', session='pilot')
+        PIPELINE.format(name='Pilot', marker='pilot')
         + "\n"
-        + PIPELINE.format(name='Main', session='main')
+        + PIPELINE.format(name='Main', marker='main')
     )
 
     e = eelbrain.load_pipeline(f'{path}:Main', root=tmp_path)
 
     assert e.__class__.__name__ == 'Main'
-    assert e.get('session') == 'main'
+    assert e.marker == 'main'
 
 
 def test_load_pipeline_errors_for_ambiguous_file(tmp_path):
     path = tmp_path / 'experiment.py'
     path.write_text(
-        PIPELINE.format(name='Pilot', session='pilot')
+        PIPELINE.format(name='Pilot', marker='pilot')
         + "\n"
-        + PIPELINE.format(name='Main', session='main')
+        + PIPELINE.format(name='Main', marker='main')
     )
 
     with pytest.raises(ValueError, match="Found multiple Pipeline subclasses"):
@@ -107,7 +107,7 @@ def test_load_pipeline_errors_for_non_pipeline_class(tmp_path):
 
 def test_load_pipeline_errors_without_root(tmp_path):
     path = tmp_path / 'experiment.py'
-    path.write_text(PIPELINE.format(name='Experiment', session='test'))
+    path.write_text(PIPELINE.format(name='Experiment', marker='test'))
 
     with pytest.raises(TypeError, match="No experiment root specified"):
         eelbrain.load_pipeline(path)
@@ -117,29 +117,29 @@ def test_load_pipeline_from_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, 'path', sys.path.copy())
     # local import should work (as when running the file as a script)
     (tmp_path / '_local_pipeline_helpers.py').write_text("SESSION = 'test'\n")
-    (tmp_path / 'experiment.py').write_text("from _local_pipeline_helpers import SESSION\n\n" + PIPELINE.format(name='Experiment', session='test'))
+    (tmp_path / 'experiment.py').write_text("from _local_pipeline_helpers import SESSION\n\n" + PIPELINE.format(name='Experiment', marker='test'))
 
     e = eelbrain.load_pipeline(tmp_path, root=tmp_path)
 
     assert e.__class__.__name__ == 'Experiment'
-    assert e.get('session') == 'test'
+    assert e.marker == 'test'
 
 
 def test_load_pipeline_prefers_pipeline_py(tmp_path):
-    (tmp_path / 'pipeline.py').write_text(PIPELINE.format(name='PipelineExperiment', session='pipeline'))
-    (tmp_path / 'experiment.py').write_text(PIPELINE.format(name='Experiment', session='experiment'))
+    (tmp_path / 'pipeline.py').write_text(PIPELINE.format(name='PipelineExperiment', marker='pipeline'))
+    (tmp_path / 'experiment.py').write_text(PIPELINE.format(name='Experiment', marker='experiment'))
 
     e = eelbrain.load_pipeline(tmp_path, root=tmp_path)
 
     assert e.__class__.__name__ == 'PipelineExperiment'
-    assert e.get('session') == 'pipeline'
+    assert e.marker == 'pipeline'
 
 
 def test_load_pipeline_defaults_to_current_directory(tmp_path, monkeypatch):
-    (tmp_path / 'pipeline.py').write_text(f"root = {str(tmp_path)!r}\n\n" + PIPELINE.format(name='Experiment', session='cwd'))
+    (tmp_path / 'pipeline.py').write_text(f"root = {str(tmp_path)!r}\n\n" + PIPELINE.format(name='Experiment', marker='cwd'))
     monkeypatch.chdir(tmp_path)
 
     e = eelbrain.load_pipeline()
 
     assert e.__class__.__name__ == 'Experiment'
-    assert e.get('session') == 'cwd'
+    assert e.marker == 'cwd'
