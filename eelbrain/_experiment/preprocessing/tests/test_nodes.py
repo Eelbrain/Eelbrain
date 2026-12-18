@@ -1,5 +1,6 @@
 # Author: Christian Brodbeck <christianbrodbeck@nyu.edu>
 from copy import deepcopy
+import json
 import logging
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -7,6 +8,7 @@ from warnings import catch_warnings, filterwarnings
 
 import mne
 import numpy as np
+from numpy.testing import assert_allclose
 import pandas as pd
 import pytest
 from mne_bids import BIDSPath
@@ -63,6 +65,54 @@ def test_read_raw_applies_bids_channels(tmp_path):
     RawSourceInput._apply_bids_line_freq(bids_path, raw_read)
     assert raw_read.info['line_freq'] == 60.
 
+
+def test_read_raw_applies_bids_electrodes(tmp_path):
+    "RawSourceInput._apply_bids_electrodes transforms electrode positions to head coordinates"
+    bids_path = BIDSPath(root=tmp_path, subject='01', task='test', datatype='eeg', suffix='eeg', extension='.fif')
+    bids_path.fpath.parent.mkdir(parents=True)
+    electrodes_path = bids_path.copy().update(suffix='electrodes', extension='.tsv').fpath
+    coordsystem_path = bids_path.copy().update(suffix='coordsystem', extension='.json').fpath
+    # Positions in mm; Fpz is anterior, T7 is left
+    electrodes_path.write_text('name\tx\ty\tz\nFpz\t90\t0\t10\nT7\t0\t80\t10\nCz\t0\t0\t100\nEXG1\tn/a\tn/a\tn/a\n')
+
+    def load(coordsystem: dict) -> mne.Info:
+        coordsystem_path.write_text(json.dumps({'EEGCoordinateUnits': 'mm', **coordsystem}))
+        raw = mne.io.RawArray(np.zeros((3, 10)), mne.create_info(['Fpz', 'T7', 'Cz'], 100, 'eeg'), verbose='error')
+        RawSourceInput._apply_bids_electrodes(bids_path, raw)
+        return raw.info
+
+    def positions(info: mne.Info) -> np.ndarray:
+        return np.array([ch['loc'][:3] for ch in info['chs']])
+
+    def fiducials(info: mne.Info) -> np.ndarray:
+        "LPA, nasion, RPA"
+        return np.array([d['r'] for d in info['dig'][:3]])
+
+    # CTF coordinates (ALS) without landmarks are rotated
+    info = load({'EEGCoordinateSystem': 'CTF'})
+    assert_allclose(positions(info), [[0, .09, .01], [-.08, 0, .01], [0, 0, .1]], atol=1e-15)
+    # Landmarks define the transformation; here the origin of the head coordinate system is 10 mm anterior
+    landmarks = {'NAS': [100, 0, 0], 'LPA': [10, 70, 0], 'RPA': [10, -70, 0]}
+    info = load({'EEGCoordinateSystem': 'CTF', 'AnatomicalLandmarkCoordinates': landmarks})
+    assert_allclose(positions(info), [[0, .08, .01], [-.08, -.01, .01], [0, -.01, .1]], atol=1e-9)
+    assert_allclose(fiducials(info), [[-.07, 0, 0], [0, .09, 0], [.07, 0, 0]], atol=1e-9)
+    # Landmarks in another coordinate system are ignored
+    info = load({'EEGCoordinateSystem': 'CTF', 'AnatomicalLandmarkCoordinates': landmarks, 'AnatomicalLandmarkCoordinateSystem': 'CapTrak'})
+    assert_allclose(positions(info), [[0, .09, .01], [-.08, 0, .01], [0, 0, .1]], atol=1e-15)
+
+    # Head coordinates (RAS) are applied as they are
+    info = load({'EEGCoordinateSystem': 'CapTrak'})
+    assert_allclose(positions(info), [[.09, 0, .01], [0, .08, .01], [0, 0, .1]])
+    # Landmarks are stored as fiducials
+    landmarks = {'NAS': [0, 95, 0], 'LPA': [-75, 0, 0], 'RPA': [75, 0, 0]}
+    info = load({'EEGCoordinateSystem': 'CapTrak', 'AnatomicalLandmarkCoordinates': landmarks})
+    assert_allclose(positions(info), [[.09, 0, .01], [0, .08, .01], [0, 0, .1]])
+    assert_allclose(fiducials(info), [[-.075, 0, 0], [0, .095, 0], [.075, 0, 0]])
+    # Other coordinate systems are transformed based on the landmarks
+    landmarks = {'NAS': [0, 100, -20], 'LPA': [-70, 10, -20], 'RPA': [70, 10, -20]}
+    info = load({'EEGCoordinateSystem': 'MNI305', 'AnatomicalLandmarkCoordinates': landmarks})
+    assert_allclose(positions(info), [[.09, -.01, .03], [0, .07, .03], [0, -.01, .12]], atol=1e-9)
+    assert_allclose(fiducials(info), [[-.07, 0, 0], [0, .09, 0], [.07, 0, 0]], atol=1e-9)
 
 def generate_head_positions(n: int) -> np.ndarray:
     """Synthetic (n, 10) head positions in MaxFilter format"""

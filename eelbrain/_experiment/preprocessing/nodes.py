@@ -45,6 +45,7 @@ from .config import (
 REINDEX_ICA = 'reindex_ica'
 # Scaling factors from BIDS coordinate units to metres
 COORD_SCALE = {'mm': 1e-3, 'cm': 1e-2, 'm': 1.0}
+BIDS_FIDUCIALS = {'NAS': 'nasion', 'LPA': 'lpa', 'RPA': 'rpa'}  # AnatomicalLandmarkCoordinates key: make_dig_montage parameter
 BIDS_MEG_CHANNEL_TYPES = (
     'MEGGRADAXIAL', 'MEGMAG', 'MEGGRAD', 'MEGREFGRADAXIAL',
     'MEGGRADPLANAR', 'MEGREFMAG', 'MEGOTHER', 'HLU',
@@ -565,7 +566,18 @@ class RawSourceInput(Input[mne.io.BaseRaw]):
             name: numpy.array([x, y, z]) * scale
             for name, x, y, z in zip(elec_df.loc[valid, 'name'], numeric.loc[valid, 'x'], numeric.loc[valid, 'y'], numeric.loc[valid, 'z'])
         }
-        montage = mne.channels.make_dig_montage(ch_pos=ch_pos, coord_frame=coord_frame)
+        # MNE transforms positions to head coordinates based on the fiducials, and applies them unchanged when there are none
+        fiducials = {}
+        landmarks = coordsystem.get('AnatomicalLandmarkCoordinates', {})
+        landmark_frame_bids = coordsystem.get('AnatomicalLandmarkCoordinateSystem', coord_frame_bids)
+        landmark_scale = COORD_SCALE.get(coordsystem.get('AnatomicalLandmarkCoordinateUnits', coord_unit))
+        if all(key in landmarks for key in BIDS_FIDUCIALS) and landmark_frame_bids == coord_frame_bids and landmark_scale is not None:
+            fiducials = {name: numpy.array(landmarks[key], float) * landmark_scale for key, name in BIDS_FIDUCIALS.items()}
+        elif coord_frame == 'ctf_head':
+            # Without fiducials, assume that the axes are aligned with the head: rotate ALS to RAS
+            ch_pos = {name: numpy.array([-y, x, z]) for name, (x, y, z) in ch_pos.items()}
+            coord_frame = 'head'
+        montage = mne.channels.make_dig_montage(ch_pos=ch_pos, coord_frame=coord_frame, **fiducials)
         raw.set_montage(montage, on_missing='warn')
 
 
