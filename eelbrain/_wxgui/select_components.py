@@ -229,6 +229,10 @@ class Document(FileDocument):
         self.accept = np.ones(self.ica.n_components_, bool)
         self.accept[ica.exclude] = False
         self.epochs = epochs = ds['epochs']
+        # The ICA file stores the electrode positions from when it was estimated; use the current ones
+        montage = epochs.get_montage()
+        if montage is not None:
+            ica.info.set_montage(montage, on_missing='ignore')
         self.epochs_ndvar = epochs_ndvar
         self.ds = ds
         # Build per-channel-type component maps from the ICA mixing matrix
