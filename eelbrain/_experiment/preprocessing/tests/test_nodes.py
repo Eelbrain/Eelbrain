@@ -114,6 +114,7 @@ def test_read_raw_applies_bids_electrodes(tmp_path):
     assert_allclose(positions(info), [[.09, -.01, .03], [0, .07, .03], [0, -.01, .12]], atol=1e-9)
     assert_allclose(fiducials(info), [[-.07, 0, 0], [0, .09, 0], [.07, 0, 0]], atol=1e-9)
 
+
 def generate_head_positions(n: int) -> np.ndarray:
     """Synthetic (n, 10) head positions in MaxFilter format"""
     out = np.empty((n, 10))

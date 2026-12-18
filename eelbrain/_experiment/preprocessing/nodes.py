@@ -568,12 +568,19 @@ class RawSourceInput(Input[mne.io.BaseRaw]):
         }
         # MNE transforms positions to head coordinates based on the fiducials, and applies them unchanged when there are none
         fiducials = {}
-        landmarks = coordsystem.get('AnatomicalLandmarkCoordinates', {})
+        landmarks = coordsystem.get('AnatomicalLandmarkCoordinates')
         landmark_frame_bids = coordsystem.get('AnatomicalLandmarkCoordinateSystem', coord_frame_bids)
         landmark_scale = COORD_SCALE.get(coordsystem.get('AnatomicalLandmarkCoordinateUnits', coord_unit))
-        if all(key in landmarks for key in BIDS_FIDUCIALS) and landmark_frame_bids == coord_frame_bids and landmark_scale is not None:
-            fiducials = {name: numpy.array(landmarks[key], float) * landmark_scale for key, name in BIDS_FIDUCIALS.items()}
-        elif coord_frame == 'ctf_head':
+        if landmark_frame_bids == coord_frame_bids and landmark_scale is not None:
+            try:
+                points = numpy.array([landmarks[key] for key in BIDS_FIDUCIALS], float)
+                points *= landmark_scale
+            except (KeyError, TypeError, ValueError):
+                points = None  # missing landmarks or placeholders like 'n/a'
+            # Only use landmarks that are three distinct, finite points
+            if points is not None and points.shape == (3, 3) and numpy.isfinite(points).all() and len(numpy.unique(points, axis=0)) == 3:
+                fiducials = dict(zip(BIDS_FIDUCIALS.values(), points))
+        if not fiducials and coord_frame == 'ctf_head':
             # Without fiducials, assume that the axes are aligned with the head: rotate ALS to RAS
             ch_pos = {name: numpy.array([-y, x, z]) for name, (x, y, z) in ch_pos.items()}
             coord_frame = 'head'
