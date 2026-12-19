@@ -671,14 +671,14 @@ class ICAInput(Input[mne.preprocessing.ICA]):
         if tasks is None:
             tasks = self.pipe.fit_tasks(ctx)
         subject = ctx.state['subject']
-        session = ctx.state.get('session') or ''
-        acquisition = ctx.state.get('acquisition') or ''
+        session = ctx.state['session'] or ''
+        acquisition = ctx.state['acquisition'] or ''
         if self.pipe._concatenate_runs:
             # Spans every run, so identity is keyed on subject/session/acquisition only; the
             # ambient run must not be read (it is not in key_fields here).
             runs = self._runs
         else:
-            runs = [ctx.state.get('run') or '']
+            runs = [ctx.state['run'] or '']
         states = []
         for task in tasks:
             for run in runs:
@@ -716,7 +716,7 @@ class ICAInput(Input[mne.preprocessing.ICA]):
         bad_channels = self._load_bad_channels(ctx)
         states = self._source_states(ctx, tasks)
         if not states:
-            raise FileMissingError(f"No source recordings found to estimate ICA {self.raw_name!r} ({ctx.state['subject']=}, session={ctx.state.get('session')!r}).")
+            raise FileMissingError(f"No source recordings found to estimate ICA {self.raw_name!r} ({ctx.state['subject']=}, session={ctx.state['session']!r}).")
         raw = load_raw_dependency(ctx, self.pipe.source, preload=preload, state=states[0])
         raw.info['bads'] = bad_channels
         for state in states[1:]:
@@ -1161,8 +1161,8 @@ class MaxwellCalibrationInput(Input[Path]):
         for ext in ('.dat', '.fif'):
             p = BIDSPath(
                 root=ctx.root,
-                subject=ctx.state.get('subject') or None,
-                session=ctx.state.get('session') or None,
+                subject=ctx.state['subject'] or None,
+                session=ctx.state['session'] or None,
                 acquisition='calibration',
                 suffix='meg',
                 extension=ext,
@@ -1172,8 +1172,8 @@ class MaxwellCalibrationInput(Input[Path]):
                 return p
         return BIDSPath(
             root=ctx.root,
-            subject=ctx.state.get('subject') or None,
-            session=ctx.state.get('session') or None,
+            subject=ctx.state['subject'] or None,
+            session=ctx.state['session'] or None,
             acquisition='calibration',
             suffix='meg',
             extension='.dat',
@@ -1199,8 +1199,8 @@ class MaxwellCrosstalkInput(Input[Path]):
     def path(self, ctx: Request) -> Path:
         return BIDSPath(
             root=ctx.root,
-            subject=ctx.state.get('subject') or None,
-            session=ctx.state.get('session') or None,
+            subject=ctx.state['subject'] or None,
+            session=ctx.state['session'] or None,
             acquisition='crosstalk',
             suffix='meg',
             extension='.fif',
@@ -1259,16 +1259,16 @@ class RawHeadPositionDerivative(Derivative[numpy.ndarray]):
             try:
                 chpi_locs = mne.chpi.extract_chpi_locs_kit(raw)
             except RuntimeError:  # the stim channel exists but does not carry cHPI data
-                ctx.registry.log.warning("Raw head position: no cHPI data in the KIT stim channel for %s; using the static dev_head_t", ctx.state.get('subject'))
+                ctx.registry.log.warning("Raw head position: no cHPI data in the KIT stim channel for %s; using the static dev_head_t", ctx.state['subject'])
         if chpi_locs is not None:
             # The weighted fit uses all coils, weighted by goodness of fit and inter-coil distance error, which avoids jumps when coils switch in and out of the best 3-coil subset that the unweighted fit selects. It is only enabled for coils driven at known frequencies, where compute_chpi_locs provides the goodness of fit. CTF has exactly 3 coils, so there is no subset to select. KIT has 5, and extract_chpi_locs_kit reads a goodness of fit from the stim channel, but the weighted fit has not been verified on KIT data yet.
             if method == 'kit':
-                ctx.registry.log.info("Raw head position: using the unweighted 3-coil fit for KIT recording %s (the weighted fit has not been verified for KIT cHPI data); expect jumps when coils switch in and out of the fit", ctx.state.get('subject'))
+                ctx.registry.log.info("Raw head position: using the unweighted 3-coil fit for KIT recording %s (the weighted fit has not been verified for KIT cHPI data); expect jumps when coils switch in and out of the fit", ctx.state['subject'])
             head_pos = mne.chpi.compute_head_pos(info, chpi_locs, weighted=method == 'freqs')
             if len(head_pos):
                 return head_pos
             # compute_head_pos returns (0, 10) when every fit is rejected; fall back to the static transform so that consumers always see at least one sample
-            ctx.registry.log.warning("Raw head position: cHPI is active but no head position could be estimated for %s; using the static dev_head_t", ctx.state.get('subject'))
+            ctx.registry.log.warning("Raw head position: cHPI is active but no head position could be estimated for %s; using the static dev_head_t", ctx.state['subject'])
         dev_head_t = info.get('dev_head_t')
         if dev_head_t is None:
             return None
@@ -1341,8 +1341,8 @@ class CanonicalHeadPositionDerivative(Derivative):
 
     def dependencies(self, ctx: Request) -> tuple[Dependency, ...]:
         subject = ctx.state['subject']
-        session = ctx.state.get('session') or ''
-        acquisition = ctx.state.get('acquisition') or ''
+        session = ctx.state['session'] or ''
+        acquisition = ctx.state['acquisition'] or ''
         deps = []
         for task, run in itertools.product(self._tasks, self._runs):
             if (subject, session, task, acquisition, run) in self._recordings:
@@ -1392,7 +1392,7 @@ def load_raw_dependency(
         *,
         preload: bool = False,
         noise: bool = False,
-        state: dict[str, Any] | None = None,
+        state: dict[str, str] | None = None,
 ) -> mne.io.BaseRaw:
     merged_state = dict(state or ())
     if raw is None:
@@ -1406,7 +1406,7 @@ def load_raw_info_dependency(
         raw: str | None = None,
         *,
         noise: bool = False,
-        state: dict[str, Any] | None = None,
+        state: dict[str, str] | None = None,
 ) -> mne.Info:
     merged_state = dict(state or ())
     if raw is None:

@@ -129,7 +129,7 @@ class DependencyTreeNode:
     kind: Literal['derivative', 'uncached', 'input']
     label: str | None
     key: dict[str, Any] | None
-    state: dict[str, Any]
+    state: dict[str, str]
     options: dict[str, Any]
     view: str | None
     identity: str

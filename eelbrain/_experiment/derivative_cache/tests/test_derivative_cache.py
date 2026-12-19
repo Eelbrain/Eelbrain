@@ -871,30 +871,73 @@ def test_nested_load_reuses_dependency_descriptions():
     assert fourth.build_calls == 2
 
 
-def test_restricted_state_get_is_checked():
+def test_restricted_state_optional_fields():
+    "The restricted state consists of the declared fields: ``in`` and ``.get()`` treat other fields as missing"
     root, registry, _ = make_source_registry()
 
-    class SneakyDerivative(ValueDerivative):
-        name = 'sneaky'
+    class OptionalFieldDerivative(ValueDerivative):
+        name = 'optional-field'
+
+        def override_key_fields(self, ctx: Request) -> tuple[str, ...]:
+            if ctx.options['use_mode']:
+                return 'subject', 'mode'
+            return 'subject',
+
+        key_options = {'use_mode': False}
 
         def build(self, ctx: Request) -> str:
-            return str(ctx.state.get('mode'))
+            values = [ctx.state.get('mode', 'fallback'), 'mode' in ctx.state, ctx.state.get('no-such-field', 'fallback'), 'no-such-field' in ctx.state, 'subject' in ctx.state]
+            if not ctx.options['use_mode']:
+                with pytest.raises(RuntimeError, match="not declared in this node's key_fields"):
+                    ctx.state['mode']
+            return repr(values)
 
-    class AbsentFieldDerivative(ValueDerivative):
-        name = 'absent-field'
+    registry.register(OptionalFieldDerivative(root))
+    assert registry.resolve('optional-field', state=DEFAULT_STATE).load() == repr(['fallback', False, 'fallback', False, True])
+    assert registry.resolve('optional-field', state=DEFAULT_STATE, options={'use_mode': True}).load() == repr(['default', True, 'fallback', False, True])
+
+
+def test_key_fields_are_evaluated_once():
+    "Key fields are evaluated with the full state when the request is created, and may not depend on what validate_options() changes"
+    root, registry, _ = make_source_registry()
+
+    class ConditionalFieldDerivative(ValueDerivative):
+        name = 'conditional-field'
+
+        def override_key_fields(self, ctx: Request) -> tuple[str, ...]:
+            if ctx.state['mode'] == 'default':  # 'mode' is only a key field when it is not the default
+                return 'subject',
+            return 'subject', 'mode'
 
         def build(self, ctx: Request) -> str:
-            return str(ctx.state.get('no-such-field', 'fallback'))
+            return ctx.state.get('mode', 'default')
 
-    registry.register(SneakyDerivative(root))
-    registry.register(AbsentFieldDerivative(root))
+    class InconsistentDerivative(ValueDerivative):
+        name = 'inconsistent'
+        key_options = {'use_mode': 'yes'}
 
-    # .get() of an undeclared state field is checked like item access
-    with pytest.raises(RuntimeError, match="not declared in this node's key_fields"):
-        registry.resolve('sneaky', state=DEFAULT_STATE).load()
+        def override_key_fields(self, ctx: Request) -> tuple[str, ...]:
+            if ctx.options['use_mode']:
+                return 'subject', 'mode'
+            return 'subject',
 
-    # .get() of a field that is not part of state at all stays allowed
-    assert registry.resolve('absent-field', state=DEFAULT_STATE).load() == 'fallback'
+        def validate_options(self, ctx: Request) -> None:
+            ctx.options['use_mode'] = ctx.options['use_mode'] == 'yes'
+
+    registry.register(ConditionalFieldDerivative(root))
+    registry.register(InconsistentDerivative(root))
+
+    request = registry.resolve('conditional-field', state=DEFAULT_STATE)
+    assert request.key_fields == ('subject',)
+    assert request.key() == {'subject': 's1'}
+    assert request.load() == 'default'
+    request = registry.resolve('conditional-field', state={**DEFAULT_STATE, 'mode': 'a'})
+    assert request.key_fields == ('subject', 'mode')
+    assert request.load() == 'a'
+
+    assert registry.resolve('inconsistent', state=DEFAULT_STATE).key_fields == ('subject', 'mode')
+    with pytest.raises(RuntimeError, match="validate_options\\(\\) changed the key fields"):
+        registry.resolve('inconsistent', state=DEFAULT_STATE, options={'use_mode': 'no'})
 
 
 def test_dependency_key_change_invalidates_parent():

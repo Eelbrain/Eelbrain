@@ -371,7 +371,7 @@ class CovDerivative(Derivative[mne.Covariance]):
         elif isinstance(cov, RawCovariance):
             # Only the noise recording's sensor data is used; pin a canonical
             # recording so identity does not depend on the ambient task/run.
-            recording = canonical_recording(self._recordings, ctx.state['subject'], ctx.state.get('session'), ctx.state.get('acquisition'))
+            recording = canonical_recording(self._recordings, ctx.state['subject'], ctx.state['session'], ctx.state['acquisition'])
             raw_state = {'task': recording[0], 'run': recording[1]} if recording else None
             return (Dependency(raw_node_name(ctx.state['raw']), options={'noise': True}, label='raw', state=raw_state),)
         raise NotImplementedError(f"{cov=}")
