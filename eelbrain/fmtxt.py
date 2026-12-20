@@ -2428,8 +2428,8 @@ class Report(Section):
                 name = 'Eelbrain'
             elif package == 'mne':
                 name = 'MNE-Python'
-            elif package == 'surfer':
-                name = 'PySurfer'
+            elif package == 'pyvista':
+                name = 'PyVista'
             else:
                 name = package
             info.append(f"{name} version {mod.__version__}")

@@ -9,6 +9,7 @@ from typing import Any, Literal
 from collections.abc import Sequence
 
 import matplotlib
+from matplotlib.colors import ListedColormap
 import mne
 from nibabel.freesurfer import read_annot
 import numpy as np
@@ -16,10 +17,9 @@ import numpy as np
 from .._data_obj import NDVar, SourceSpace, UTS
 from .._types import ColorArg, PathArg
 from .._stats.testnd import NDTest, NDDifferenceTest, MultiEffectNDTest
-from .._utils import deprecated
 from ..fmtxt import im_table
 from .._text import ms, ms_window
-from ._base import EelFigure, ImLayout, ColorBarMixin, brain_data, butterfly_data, use_inline_backend
+from ._base import EelFigure, ImLayout, ColorBarMixin, brain_data, butterfly_data
 from ._color_luts import dspm_lut, p_lut
 from ._colors import ColorList
 from ._utsnd import Butterfly
@@ -56,7 +56,7 @@ def annot(
     surf
         Freesurfer surface to use as brain geometry.
     borders
-        Show only label borders (PySurfer Brain.add_annotation() argument).
+        Show only label borders (:meth:`mne.viz.Brain.add_annotation` argument).
     alpha
         Alpha of the annotation (1=opaque, 0=transparent, default 0.7).
     hemi
@@ -79,7 +79,7 @@ def annot(
         ``'high_contrast'``, ``'low_contrast'``, ``'bone'``. Can also be a
         single color (e.g. ``'red'``, ``(0.1, 0.4, 1.)``) or a tuple of two
         colors for gyri and sulci (e.g. ``['red', 'blue']`` or ``[(1, 0, 0),
-        (0, 0, 1)]``). For all options see the PySurfer documentation.
+        (0, 0, 1)]``). For all options see :class:`mne.viz.Brain`.
     title
         title for the window (default is the parcellation name).
     subjects_dir
@@ -89,8 +89,8 @@ def annot(
 
     Returns
     -------
-    brain : surfer.Brain
-        PySurfer Brain instance.
+    brain : Brain
+        Brain instance containing the plot.
 
     Notes
     -----
@@ -244,9 +244,9 @@ def dspm(
         time values (in seconds; default is ``'ms'``).
     w, h, axw, axh : scalar
         Layout parameters (figure width/height, subplot width/height).
-    foreground : mayavi color
+    foreground : matplotlib color
         Figure foreground color (i.e., the text color).
-    background : mayavi color
+    background : matplotlib color
         Figure background color.
     parallel : bool
         Set views to parallel projection (default ``True``).
@@ -255,12 +255,12 @@ def dspm(
         ``'high_contrast'``, ``'low_contrast'``, ``'bone'``. Can also be a
         single color (e.g. ``'red'``, ``(0.1, 0.4, 1.)``) or a tuple of two
         colors for gyri and sulci (e.g. ``['red', 'blue']`` or ``[(1, 0, 0),
-        (0, 0, 1)]``). For all options see the PySurfer documentation.
+        (0, 0, 1)]``). For all options see :class:`mne.viz.Brain`.
     title : str
         title for the window (default is the subject name).
     smoothing_steps : None | int
-        Number of smoothing steps if data is spatially undersampled (pysurfer
-        ``Brain.add_data()`` argument).
+        Number of smoothing steps if data is spatially undersampled
+        (:meth:`mne.viz.Brain.add_data` argument).
     mask : bool | matplotlib color
         Shade areas that are not in ``src``. Can be matplotlib color, including
         alpha (e.g., ``(1, 1, 1, 0.5)`` for semi-transparent white).
@@ -271,8 +271,8 @@ def dspm(
 
     Returns
     -------
-    brain : surfer.Brain
-        PySurfer Brain instance containing the plot.
+    brain : Brain
+        Brain instance containing the plot.
     """
     if fmid is None:
         fmid = (fmax + fmin) / 2
@@ -324,9 +324,9 @@ def p_map(
         time values (in seconds; default is ``'ms'``).
     w, h, axw, axh : scalar
         Layout parameters (figure width/height, subplot width/height).
-    foreground : mayavi color
+    foreground : matplotlib color
         Figure foreground color (i.e., the text color).
-    background : mayavi color
+    background : matplotlib color
         Figure background color.
     parallel : bool
         Set views to parallel projection (default ``True``).
@@ -335,12 +335,12 @@ def p_map(
         ``'high_contrast'``, ``'low_contrast'``, ``'bone'``. Can also be a
         single color (e.g. ``'red'``, ``(0.1, 0.4, 1.)``) or a tuple of two
         colors for gyri and sulci (e.g. ``['red', 'blue']`` or ``[(1, 0, 0),
-        (0, 0, 1)]``). For all options see the PySurfer documentation.
+        (0, 0, 1)]``). For all options see :class:`mne.viz.Brain`.
     title : str
         title for the window (default is the subject name).
     smoothing_steps : None | int
-        Number of smoothing steps if data is spatially undersampled (pysurfer
-        ``Brain.add_data()`` argument).
+        Number of smoothing steps if data is spatially undersampled
+        (:meth:`mne.viz.Brain.add_data` argument).
     mask : bool | matplotlib color
         Shade areas that are not in ``p_map``. Can be matplotlib color,
         including alpha (e.g., ``(1, 1, 1, 0.5)`` for semi-transparent white).
@@ -351,8 +351,8 @@ def p_map(
 
     Returns
     -------
-    brain : surfer.Brain
-        PySurfer Brain instance containing the plot.
+    brain : Brain
+        Brain instance containing the plot.
 
     Notes
     -----
@@ -413,9 +413,9 @@ def cluster(cluster: NDVar, vmax: float = None, *args, **kwargs):
         time values (in seconds; default is ``'ms'``).
     w, h, axw, axh : scalar
         Layout parameters (figure width/height, subplot width/height).
-    foreground : mayavi color
+    foreground : matplotlib color
         Figure foreground color (i.e., the text color).
-    background : mayavi color
+    background : matplotlib color
         Figure background color.
     parallel : bool
         Set views to parallel projection (default ``True``).
@@ -424,12 +424,12 @@ def cluster(cluster: NDVar, vmax: float = None, *args, **kwargs):
         ``'high_contrast'``, ``'low_contrast'``, ``'bone'``. Can also be a
         single color (e.g. ``'red'``, ``(0.1, 0.4, 1.)``) or a tuple of two
         colors for gyri and sulci (e.g. ``['red', 'blue']`` or ``[(1, 0, 0),
-        (0, 0, 1)]``). For all options see the PySurfer documentation.
+        (0, 0, 1)]``). For all options see :class:`mne.viz.Brain`.
     title : str
         title for the window (default is the subject name).
     smoothing_steps : None | int
-        Number of smoothing steps if data is spatially undersampled (pysurfer
-        ``Brain.add_data()`` argument).
+        Number of smoothing steps if data is spatially undersampled
+        (:meth:`mne.viz.Brain.add_data` argument).
     mask : bool | matplotlib color
         Shade areas that are not in ``cluster``. Can be matplotlib color,
         including alpha (e.g., ``(1, 1, 1, 0.5)`` for semi-transparent white).
@@ -440,8 +440,8 @@ def cluster(cluster: NDVar, vmax: float = None, *args, **kwargs):
 
     Returns
     -------
-    brain : surfer.Brain
-        PySurfer Brain instance containing the plot.
+    brain : Brain
+        Brain instance containing the plot.
     """
     if vmax is None:
         vmax = max(cluster.x.max(), -cluster.x.min())
@@ -480,6 +480,8 @@ def brain(
         subjects_dir: PathArg = None,
         name: str = None,
         pos: tuple[int, int] = None,
+        show: bool = True,
+        interactive: bool = None,
 ):
     """Create a :class:`~plot._brain_object.Brain` object with a data layer
 
@@ -527,13 +529,13 @@ def brain(
         ``'high_contrast'``, ``'low_contrast'``, ``'bone'``. Can also be a
         single color (e.g. ``'red'``, ``(0.1, 0.4, 1.)``) or a tuple of two
         colors for gyri and sulci (e.g. ``['red', 'blue']`` or ``[(1, 0, 0),
-        (0, 0, 1)]``). For all options see the PySurfer documentation.
+        (0, 0, 1)]``). For all options see :class:`mne.viz.Brain`.
     title
         title for the window (default is based on the subject name and
         ``src``).
     smoothing_steps
-        Number of smoothing steps if data is spatially undersampled (pysurfer
-        ``Brain.add_data()`` argument).
+        Number of smoothing steps if data is spatially undersampled
+        (:meth:`mne.viz.Brain.add_data` argument).
     mask
         Shade areas that are not in ``src``. Can be matplotlib color, including
         alpha (e.g., ``(1, 1, 1, 0.5)`` for semi-transparent white). If
@@ -546,15 +548,17 @@ def brain(
         Equivalent to ``title``, for consistency with other plotting functions.
     pos
         Position of the new window on the screen.
+    show
+        Show the brain in a window (default ``True``).
+    interactive
+        Make the brain interactive when it is displayed in a notebook (see
+        :class:`~plot._brain_object.Brain`).
 
     Returns
     -------
     brain : Brain
         Brain instance containing the plot.
     """
-    if not use_inline_backend():
-        from .._wxgui import get_app
-        get_app(jumpstart=True)
     from ._brain_object import Brain, get_source_dim
 
     if isinstance(src, SourceSpace):
@@ -608,7 +612,7 @@ def brain(
     if subjects_dir is None:
         subjects_dir = source.subjects_dir
 
-    brain = Brain(subject, hemi, surf, title, cortex, views=views, w=w, h=h, axw=axw, axh=axh, foreground=foreground, background=background, subjects_dir=subjects_dir, name=name, pos=pos, source_space=source)
+    brain = Brain(subject, hemi, surf, title, cortex, views=views, w=w, h=h, axw=axw, axh=axh, foreground=foreground, background=background, subjects_dir=subjects_dir, name=name, pos=pos, source_space=source, show=show, interactive=interactive)
 
     if ndvar is not None:
         if ndvar.x.dtype.kind == 'b':
@@ -626,11 +630,6 @@ def brain(
     return brain
 
 
-@deprecated("0.25", brain)
-def surfer_brain(*args, **kwargs):
-    pass
-
-
 def _voxel_brain(data, lut, vmin, vmax):
     """Plot spheres for volume source space
 
@@ -642,19 +641,23 @@ def _voxel_brain(data, lut, vmin, vmax):
         Color LUT.
     vmin, vmax : scalar
         Data range.
+
+    Returns
+    -------
+    plotter : pyvista.Plotter
+        Plotter with the spheres; call ``plotter.show()`` to display it.
     """
     if data.dimnames != ('source',):
         raise ValueError("Can only plot 1 dimensional source space NDVars")
 
-    from mayavi import mlab
+    import pyvista
 
-    x, y, z = data.source.coordinates.T
-
-    figure = mlab.figure()
-    mlab.points3d(x, y, z, scale_factor=0.002, opacity=0.5)
-    pts = mlab.points3d(x, y, z, data.x, vmin=vmin, vmax=vmax)
-    pts.module_manager.scalar_lut_manager.lut.table = lut
-    return figure
+    plotter = pyvista.Plotter()
+    points = pyvista.PolyData(data.source.coordinates)
+    points['data'] = data.x
+    cmap = ListedColormap(np.asarray(lut) / 255.)
+    plotter.add_points(points, scalars='data', cmap=cmap, clim=(vmin, vmax), point_size=10, render_points_as_spheres=True)
+    return plotter
 
 
 ################################################################################
@@ -933,9 +936,9 @@ def dspm_bin_table(ndvar, fmin=2, fmax=8, fmid=None,
         Default is extrema.
     axw, axh : scalar
         Subplot width/height (default axw=300, axh=250).
-    foreground : mayavi color
+    foreground : matplotlib color
         Figure foreground color (i.e., the text color).
-    background : mayavi color
+    background : matplotlib color
         Figure background color.
     parallel : bool
         Set views to parallel projection (default ``True``).
@@ -944,10 +947,10 @@ def dspm_bin_table(ndvar, fmin=2, fmax=8, fmid=None,
         ``'high_contrast'``, ``'low_contrast'``, ``'bone'``. Can also be a
         single color (e.g. ``'red'``, ``(0.1, 0.4, 1.)``) or a tuple of two
         colors for gyri and sulci (e.g. ``['red', 'blue']`` or ``[(1, 0, 0),
-        (0, 0, 1)]``). For all options see the PySurfer documentation.
+        (0, 0, 1)]``). For all options see :class:`mne.viz.Brain`.
     smoothing_steps : None | int
-        Number of smoothing steps if data is spatially undersampled (pysurfer
-        ``Brain.add_data()`` argument).
+        Number of smoothing steps if data is spatially undersampled
+        (:meth:`mne.viz.Brain.add_data` argument).
     mask : bool | matplotlib color
         Shade areas that are not in ``ndvar``. Can be matplotlib color,
         including alpha (e.g., ``(1, 1, 1, 0.5)`` for semi-transparent white).
@@ -1023,9 +1026,9 @@ def bin_table(ndvar, tstart=None, tstop=None, tstep=0.1, surf='smoothwm',
         Image object that
     axw, axh : scalar
         Subplot width/height (default axw=300, axh=250).
-    foreground : mayavi color
+    foreground : matplotlib color
         Figure foreground color (i.e., the text color).
-    background : mayavi color
+    background : matplotlib color
         Figure background color.
     parallel : bool
         Set views to parallel projection (default ``True``).
@@ -1034,10 +1037,10 @@ def bin_table(ndvar, tstart=None, tstop=None, tstep=0.1, surf='smoothwm',
         ``'high_contrast'``, ``'low_contrast'``, ``'bone'``. Can also be a
         single color (e.g. ``'red'``, ``(0.1, 0.4, 1.)``) or a tuple of two
         colors for gyri and sulci (e.g. ``['red', 'blue']`` or ``[(1, 0, 0),
-        (0, 0, 1)]``). For all options see the PySurfer documentation.
+        (0, 0, 1)]``). For all options see :class:`mne.viz.Brain`.
     smoothing_steps : None | int
-        Number of smoothing steps if data is spatially undersampled (pysurfer
-        ``Brain.add_data()`` argument).
+        Number of smoothing steps if data is spatially undersampled
+        (:meth:`mne.viz.Brain.add_data` argument).
     mask : bool | matplotlib color
         Shade areas that are not in ``ndvar``. Can be matplotlib color,
         including alpha (e.g., ``(1, 1, 1, 0.5)`` for semi-transparent white).
@@ -1081,8 +1084,7 @@ def _dspm_bin_table_ims(fmin, fmax, fmid, data, surf, views, hemi, axw, axh,
         fmax = max(data.max(), -data.min())
 
     def brain_(hemi_):
-        return dspm(data, fmin, fmax, fmid, surf, views[0], hemi_, False, None,
-                    axw, axh, *args, **kwargs)
+        return dspm(data, fmin, fmax, fmid, surf, views[0], hemi_, False, None, axw, axh, *args, show=False, **kwargs)
 
     return _bin_table_ims(data, hemi, views, brain_)
 
@@ -1099,8 +1101,7 @@ def _cluster_bin_table_ims(vmax, data, surf, views, hemi, axw, axh, *args,
         vmax = -vmax
 
     def brain_(hemi_):
-        return cluster(data, vmax, surf, views[0], hemi_, False, None, axw,
-                       axh, None, None, *args, **kwargs)
+        return cluster(data, vmax, surf, views[0], hemi_, False, None, axw, axh, None, None, *args, show=False, **kwargs)
 
     return _bin_table_ims(data, hemi, views, brain_)
 
@@ -1128,10 +1129,10 @@ def _bin_table_ims(data, hemi, views, brain_func):
 
         hemi_lines = [[] for _ in views]
         for i in range(len(data.time)):
-            brain.set_data_time_index(i)
+            brain.set_time_point(i)
             for line, view in zip(hemi_lines, views):
                 brain.show_view(view)
-                im = brain.screenshot_single('rgba', True)
+                im = brain.screenshot('rgba', True)
                 line.append(im)
         ims += hemi_lines
         if cmap_params is None:
@@ -1767,7 +1768,7 @@ class SequencePlotter:
         source_space = self._source or self._subject
         for hemi in hemis:
             # plot brain
-            b = brain(source_space, hemi=hemi, views='lateral', w=w, h=h, time_label='', subjects_dir=self._subjects_dir, **self._brain_args)
+            b = brain(source_space, hemi=hemi, views='lateral', w=w, h=h, time_label='', subjects_dir=self._subjects_dir, show=False, **self._brain_args)
 
             if self._bin_kind == SPLayer.SEQUENCE:
                 for l in self._data:
@@ -1778,7 +1779,7 @@ class SequencePlotter:
                 # capture images
                 for i in bins:
                     if i is not None:
-                        b.set_data_time_index(i)
+                        b.set_time_point(i)
                         self._capture(b, views, mode, antialiased, ims, hemi, i, hemi_shift)
             elif self._bin_kind in (SPLayer.ITEM, SPLayer.UNDEFINED):  # UNDEFINED: has overlays only
                 for i in bins:
@@ -1804,7 +1805,7 @@ class SequencePlotter:
             else:
                 b.show_view(view[0])
                 b.set_parallel_view(*view[1:])
-            im = b.screenshot_single(mode, antialiased)
+            im = b.screenshot(mode, antialiased)
             if shift:
                 if hemi == 'lh':
                     im = np.concatenate([im[:, -shift:], im[:, :-shift]], axis=1)
@@ -1823,25 +1824,22 @@ def adjacency(source):
 
     Returns
     -------
-    figure : mayavi Figure
-        The figure.
+    plotter : pyvista.Plotter
+        Plotter with the adjacency graph; call ``plotter.show()`` to display it
+        (which blocks until the window is closed).
     """
-    from mayavi import mlab
+    import pyvista
 
     if isinstance(source, NDVar):
         source = source.get_dim('source')
 
     connections = source.adjacency()
-    coords = source.coordinates
-    x, y, z = coords.T
-
-    figure = mlab.figure()
-    src = mlab.pipeline.scalar_scatter(x, y, z, figure=figure)
-    src.mlab_source.dataset.lines = connections
-    lines = mlab.pipeline.stripper(src)
-    mlab.pipeline.surface(lines, colormap='Accent', line_width=1, opacity=1.,
-                          figure=figure)
-    return figure
+    lines = np.column_stack([np.full(len(connections), 2), connections]).ravel()
+    mesh = pyvista.PolyData(source.coordinates, lines=lines)
+    plotter = pyvista.Plotter()
+    plotter.add_mesh(mesh, color='black', line_width=1)
+    plotter.add_points(pyvista.PolyData(source.coordinates), color='red', point_size=5, render_points_as_spheres=True)
+    return plotter
 
 
 def copy(brain):
@@ -1862,7 +1860,9 @@ def butterfly(
         smoothing_steps: int = None,
         mask: bool | ColorArg = True,
         xlim: float | tuple[float, float] = None,
+        t: float = None,
         name: str = None,
+        interactive: bool = None,
 ):
     """Shortcut for a Butterfly-plot with a time-linked brain plot
 
@@ -1893,8 +1893,8 @@ def butterfly(
     h
         Plot height (inches; applies to butterfly and brain plot).
     smoothing_steps
-        Number of smoothing steps if data is spatially undersampled (pysurfer
-        ``Brain.add_data()`` argument).
+        Number of smoothing steps if data is spatially undersampled
+        (:meth:`mne.viz.Brain.add_data` argument).
     mask
         Shade areas that are not in ``src``. Can be matplotlib color, including
         alpha (e.g., ``(1, 1, 1, 0.5)`` for semi-transparent white). If
@@ -1904,8 +1904,14 @@ def butterfly(
     xlim
         Initial x-axis view limits as ``(left, right)`` tuple or as ``length``
         scalar (default is the full x-axis in the data).
+    t
+        Time to display initially (default is the first time point).
     name
         The window title (default is y.name).
+    interactive
+        Make both plots interactive when they are displayed in a notebook
+        (e.g., click on the butterfly plot to set the time of the brain plot;
+        see :ref:`general-layout-parameters`).
 
     Returns
     -------
@@ -1920,13 +1926,15 @@ def butterfly(
         name = brain_data.name
 
     # butterfly-plot
-    p = Butterfly(bfly_data, vmin=vmin, vmax=vmax, xlim=xlim, h=h, w=w, columns=1, name=name, color='black', ylabel=hemis, axtitle=False)
+    p = Butterfly(bfly_data, vmin=vmin, vmax=vmax, xlim=xlim, h=h, w=w, columns=1, name=name, color='black', ylabel=hemis, axtitle=False, interactive=interactive)
 
     # Brain plot
     brain_h = h * p._layout.dpi
-    p_brain = brain(brain_data, cmap, vmin, vmax, surf, views, hemi, mask=mask, smoothing_steps=smoothing_steps, axh=brain_h, name=name)
+    p_brain = brain(brain_data, cmap, vmin, vmax, surf, views, hemi, mask=mask, smoothing_steps=smoothing_steps, axh=brain_h, name=name, interactive=interactive)
 
     p._auto_position(p_brain)
     p.link_time_axis(p_brain)
+    if t is not None:
+        p.set_time(t)
 
     return p, p_brain
