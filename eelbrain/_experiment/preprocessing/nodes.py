@@ -1051,6 +1051,10 @@ class RawDerivative(Derivative[mne.io.BaseRaw]):
             return value.info.get('temp') or {}  # RawMaxwell marks the recordings for which it used the device origin (see fingerprint())
         return {}
 
+    def normalize_stored_fingerprint(self, fingerprint: dict[str, Any]) -> None:
+        if isinstance(fingerprint.get('pipe'), dict):
+            fingerprint['pipe'].pop('n_jobs', None)  # previously recorded for RawFilter although it does not affect the result
+
     def dependency_fingerprint(self, ctx: Request, view: str | None = None) -> dict[str, Any]:
         if view == 'bads':
             return {

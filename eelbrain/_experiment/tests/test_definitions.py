@@ -474,10 +474,11 @@ def test_raw_pipe_semantic_dict():
         'source': 'raw',
         'l_freq': 1,
         'h_freq': 40,
-        'n_jobs': 2,
         'kwargs': {'method': 'iir'},
     }
     assert 'name' not in pipe._cache_form_()
+    # n_jobs does not affect the result
+    assert RawFilter('raw', 1, 40, method='iir')._cache_form_() == pipe._cache_form_()
 
     ica = RawICA('raw', 'task-a')
     assert ica.task == ('task-a',)

@@ -14,7 +14,8 @@ from .._utils.parse import find_variables
 
 class Configuration:
     CACHE_ATTRS = None
-    # CACHE_ATTRS entries with defaults that are omitted in _cache_form_(), so that adding a field does not invalidate caches built before it existed
+    # CACHE_ATTRS entries are omitted from _cache_form_() when they equal the value given here. This allows adding a new field without invalidating caches built before it existed; i.e., an entry records what the absence of the key meant when those caches were built.
+    # Upstream defaults: when a wrapped function (e.g., in MNE) announces a default change, make the parameter explicit before that change is released: add it to the signature with the old value, and add the old value to CACHE_DEFAULTS. Adopting the new default later then only changes the Configuration signature.
     CACHE_DEFAULTS = {}
     name = None
 

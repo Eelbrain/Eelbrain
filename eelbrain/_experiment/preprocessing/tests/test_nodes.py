@@ -12,9 +12,9 @@ import pytest
 from mne_bids import BIDSPath
 
 from eelbrain._experiment.derivative_cache.base import DerivativeRegistry
-from eelbrain._experiment.preprocessing import RawSource
+from eelbrain._experiment.preprocessing import RawFilter, RawSource
 from eelbrain._experiment.preprocessing.config import CHPI_MIN_ACTIVE_FRACTION
-from eelbrain._experiment.preprocessing.nodes import CanonicalHeadPositionDerivative, RawHeadPositionDerivative, RawSourceInput, find_chpi
+from eelbrain._experiment.preprocessing.nodes import CanonicalHeadPositionDerivative, RawDerivative, RawHeadPositionDerivative, RawSourceInput, find_chpi
 from eelbrain.testing import requires_mne_testing_data
 
 
@@ -88,6 +88,15 @@ def test_source_fingerprint_legacy_montage_names():
         expected = deepcopy(fingerprint)
         node.normalize_stored_fingerprint(fingerprint)
         assert fingerprint == expected
+
+
+def test_raw_fingerprint_legacy_n_jobs():
+    "Stored fingerprints that recorded RawFilter.n_jobs match the current fingerprint"
+    current = DerivativeRegistry.canonicalize({'raw': '1-40', 'pipe': RawFilter('raw', 1, 40, n_jobs=2)})
+    stored = deepcopy(current)
+    stored['pipe']['n_jobs'] = 1
+    RawDerivative.normalize_stored_fingerprint(None, stored)
+    assert stored == current
 
 
 @pytest.mark.parametrize('n', [1, 5])
