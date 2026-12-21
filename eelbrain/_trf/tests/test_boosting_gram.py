@@ -115,6 +115,85 @@ def test_gram_low_level_equivalence(selective_stopping: int, n_workers: int) -> 
     assert_allclose(gram_h, original_h, atol=1e-12, rtol=0)
 
 
+@pytest.mark.parametrize(
+    ('seed', 'selective_stopping', 'mindelta', 'n_workers', 'target_chunk_size'),
+    [
+        (0, 0, 0.02, 1, 1),
+        (1, 1, 0.02, 1, 2),
+        (2, 2, 0.02, 1, 7),
+        (3, 0, 0.005, 2, 2),
+        (4, 1, 0.005, 2, 3),
+        (5, 2, 0.005, 2, 7),
+    ],
+)
+def test_gram_randomized_differential(
+        seed: int,
+        selective_stopping: int,
+        mindelta: float,
+        n_workers: int,
+        target_chunk_size: int,
+) -> None:
+    """Gram and residual solvers agree across deterministic random workloads."""
+    rng = np.random.default_rng(seed)
+    n_times = 240
+    x = np.ascontiguousarray(rng.standard_normal((3, n_times)))
+    x_pads = np.array([0.0, 0.2, -0.15])
+    i_start = np.array([-3, 0, 1], dtype=np.int64)
+    i_stop = np.array([2, 4, 5], dtype=np.int64)
+    split_train = [
+        np.array([[0, 80], [160, 240]], dtype=np.int64),
+        np.array([[40, 120], [200, 240]], dtype=np.int64),
+    ]
+    split_validate = [
+        np.array([[80, 160]], dtype=np.int64),
+        np.array([[0, 40], [120, 200]], dtype=np.int64),
+    ]
+    split_update = [
+        np.array([[0, 240]], dtype=np.int64),
+        np.array([[0, 240]], dtype=np.int64),
+    ]
+
+    design, _, _, _ = lagged_design(x, x_pads, split_update[0], i_start, i_stop)
+    weights = rng.uniform(-0.08, 0.08, (design.shape[1], 7))
+    y = np.ascontiguousarray(
+        (design @ weights + 0.025 * rng.standard_normal((n_times, 7))).T)
+    delta = 0.02
+
+    original_h, original_failed = _boosting_opt.boosting_runs(
+        y,
+        x,
+        x_pads,
+        package_splits(split_train),
+        package_splits(split_validate),
+        package_splits(split_update),
+        i_start,
+        i_stop,
+        delta,
+        mindelta,
+        2,
+        selective_stopping,
+        n_workers,
+    )
+    gram_h, gram_failed = boosting_runs(
+        y,
+        x,
+        x_pads,
+        split_train,
+        split_validate,
+        split_update,
+        i_start,
+        i_stop,
+        delta,
+        mindelta,
+        selective_stopping,
+        n_workers,
+        target_chunk_size=target_chunk_size,
+    )
+
+    assert_array_equal(gram_failed, original_failed)
+    assert_allclose(gram_h, original_h, atol=1e-12, rtol=0)
+
+
 def test_gram_public_api() -> None:
     """Public dispatch is compatible and preserves held-out fit results."""
     configure(n_workers=1)
