@@ -184,6 +184,9 @@ functions. See also :class:`NDVar` methods.
 Temporal Response Functions
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+See :ref:`gram-boosting` for the optional Gram-matrix L2 boosting backend and
+its computational trade-offs.
+
 .. autosummary::
    :toctree: generated
 
