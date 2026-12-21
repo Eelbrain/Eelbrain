@@ -81,7 +81,8 @@ Eelbrain segment semantics
 The single-design equations above are insufficient at cross-validation
 boundaries. The original solver evaluates candidate predictor values using the
 training segments, but updates its residual over the combined training and
-validation segment list. The Gram backend therefore keeps three designs:
+validation segment list. The Gram derivation therefore distinguishes three
+conceptual designs:
 
 ``A_c``
     Candidate design on training segments.
@@ -90,54 +91,72 @@ validation segment list. The Gram backend therefore keeps three designs:
 ``A_v``
     The same residual-update design, restricted to validation rows.
 
+The implementation materializes ``A_c`` and one design for the combined
+train-and-validation segments. It selects the rows for ``A_u`` and ``A_v`` in
+chunks while accumulating the sufficient statistics, so separate dense
+``A_u`` and ``A_v`` arrays are not retained.
+
 The sufficient statistics are::
 
-    D_c  = diag(A_c.T @ A_c)
-    Q_cu = A_c.T @ A_u
-    Q_u  = A_u.T @ A_u
-    Q_v  = A_v.T @ A_v
+    d_c  = diag(A_c.T @ A_c)
+    G_cu = A_c.T @ A_u
+    G_u  = A_u.T @ A_u
+    G_v  = A_v.T @ A_v
 
     q_c = A_c.T @ r_u
     q_u = A_u.T @ r_u
     q_v = A_v.T @ r_v
 
-Candidate selection uses ``E_u``, ``q_c``, and ``D_c``. An accepted update
+Candidate selection uses ``E_u``, ``q_c``, and ``d_c``. An accepted update
 uses the pre-update values of ``q_u[j]`` and ``q_v[j]``::
 
-    E_u_new = E_u - 2 s q_u[j] + s**2 Q_u[j, j]
-    E_v_new = E_v - 2 s q_v[j] + s**2 Q_v[j, j]
+    E_c_j(s) = E_u - 2 s q_c[j] + s**2 d_c[j]
 
-    q_c_new = q_c - s Q_cu[:, j]
-    q_u_new = q_u - s Q_u[:, j]
-    q_v_new = q_v - s Q_v[:, j]
+    E_u_new = E_u - 2 s q_u[j] + s**2 G_u[j, j]
+    E_v_new = E_v - 2 s q_v[j] + s**2 G_v[j, j]
 
-The Cython core stores ``Q_cu.T``, ``Q_u.T``, and ``Q_v.T`` in C-contiguous
+    q_c_new = q_c - s G_cu[:, j]
+    q_u_new = q_u - s G_u[:, j]
+    q_v_new = q_v - s G_v[:, j]
+
+The Cython core stores ``G_cu.T``, ``G_u.T``, and ``G_v.T`` in C-contiguous
 arrays. Thus mathematical column *j*, required by each update, is accessed as
 a contiguous row.
+
+For a target batch ``Y``, the initial state has ``h = 0`` and therefore
+``r = Y``. The implementation computes ``B_c = A_c.T @ Y_u``,
+``B_u = A_u.T @ Y_u``, and ``B_v = A_v.T @ Y_v`` directly as the initial
+``q_c``, ``q_u``, and ``q_v`` arrays. It stores their transposes so targets
+are contiguous. The scalar ``c = y.T @ y`` is stored as each target's initial
+error; no separate persistent ``b`` or ``c`` array is needed after
+initialization.
 
 Notation-to-code mapping
 ------------------------
 
-=======================  =================================  =====================
-Symbol                   Code variable                      Shape
-=======================  =================================  =====================
-``A_c``                  ``candidate_design``               ``(T_u, P)``
-``A_u``                  ``update_design[training_positions]`` ``(T_u, P)``
-``A_v``                  ``update_design[validation_positions]`` ``(T_v, P)``
-``y``                    ``training_response``              ``(T_u, V_chunk)``
-``h``                    ``h`` / ``weights``                ``(P,)`` / ``(V, P)``
-``r``                    represented by ``q`` and ``E``     not materialized
-``D_c``                  ``candidate_diagonal``             ``(P,)``
-``Q_cu.T``               ``candidate_update_rows``          ``(P, P)``
-``Q_u.T``                ``training_gram_rows``             ``(P, P)``
-``Q_v.T``                ``validation_gram_rows``           ``(P, P)``
-``q_c``                  ``candidate_q``                    ``(V_chunk, P)``
-``q_u``                  ``training_q``                     ``(V_chunk, P)``
-``q_v``                  ``validation_q``                   ``(V_chunk, P)``
-``E_u``                  ``training_error``                 scalar per target
-``E_v``                  ``validation_error``               scalar per target
-=======================  =================================  =====================
+=======================  =========================================================  =====================
+Symbol                   Code variable                                              Shape
+=======================  =========================================================  =====================
+``A_c``                  ``candidate_train``                                        ``(T_u, P)``
+``A_u``                  ``update_train_chunk`` selected from                       chunk of ``(T_u, P)``
+                         ``combined_update_design[training_positions]``
+``A_v``                  ``update_validate_chunk`` selected from                    chunk of ``(T_v, P)``
+                         ``combined_update_design[validation_positions]``
+``Y_u``                  ``training_response``                                      ``(T_u, V_chunk)``
+``Y_v``                  ``validation_response``                                    ``(T_v, V_chunk)``
+``h``                    ``h`` / ``weights``                                        ``(P,)`` / ``(V, P)``
+``r``                    represented by ``q`` and ``E``                             not materialized
+``d_c``                  ``candidate_diagonal``                                     ``(P,)``
+``G_cu.T``               ``candidate_update_rows``                                  ``(P, P)``
+``G_u.T``                ``update_gram_rows``                                       ``(P, P)``
+``G_v.T``                ``validation_gram_rows``                                   ``(P, P)``
+``B_c.T`` / ``q_c.T``    ``candidate_q``                                            ``(V_chunk, P)``
+``B_u.T`` / ``q_u.T``    ``update_q``                                               ``(V_chunk, P)``
+``B_v.T`` / ``q_v.T``    ``validation_q``                                           ``(V_chunk, P)``
+``E_u``                  ``training_error``                                         scalar per target
+``E_v``                  ``validation_error``                                       scalar per target
+=======================  =========================================================  =====================
 
-The notation follows the implementation specification. No separate local
-technical-report source was available when this documentation was written; the
-symbols should be checked against the final report notation before publication.
+This notation follows the technical report's mathematical mapping. Array names
+ending in ``_rows`` emphasize that the mathematical Gram matrices are stored
+transposed for contiguous Cython updates.

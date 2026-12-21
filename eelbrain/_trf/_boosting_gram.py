@@ -136,13 +136,16 @@ def _subset_positions(all_rows: np.ndarray, subset_rows: np.ndarray) -> np.ndarr
 
 
 def _gram_statistics(
-        candidate_design: np.ndarray,
-        update_design: np.ndarray,
+        candidate_train: np.ndarray,
+        combined_update_design: np.ndarray,
         training_positions: np.ndarray,
         validation_positions: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute predictor-only statistics for one cross-validation split.
 
+    ``candidate_train`` is A_c from the report. ``combined_update_design`` is
+    the design for the combined train-and-validation segments; A_u and A_v are
+    selected from it in row chunks instead of being materialized separately.
     A_c and A_u can differ at cross-validation segment boundaries. Candidate
     selection uses the training-only design A_c, whereas accepted residual
     updates use A_u, whose segments are the train-and-validation ranges passed
@@ -150,30 +153,30 @@ def _gram_statistics(
     the original boosting trajectory.
 
     The returned row-oriented matrices are the transposes of the mathematical
-    products. The update q <- q - s Q[:, j] needs column j of Q; storing Q.T in
+    products. The update q <- q - s G[:, j] needs column j of G; storing G.T in
     C-contiguous order makes that column available as a contiguous row.
     """
-    n_coefficients = candidate_design.shape[1]
-    candidate_diagonal = np.einsum("ij,ij->j", candidate_design, candidate_design)
+    n_coefficients = candidate_train.shape[1]
+    candidate_diagonal = np.einsum("ij,ij->j", candidate_train, candidate_train)
     candidate_update = np.zeros((n_coefficients, n_coefficients), dtype=np.float64)
-    training_gram = np.zeros_like(candidate_update)
+    update_gram = np.zeros_like(candidate_update)
     for start in range(0, len(training_positions), ROW_CHUNK_SIZE):
         stop = min(start + ROW_CHUNK_SIZE, len(training_positions))
-        update_chunk = update_design[training_positions[start:stop]]
-        candidate_chunk = candidate_design[start:stop]
-        candidate_update += candidate_chunk.T @ update_chunk
-        training_gram += update_chunk.T @ update_chunk
+        update_train_chunk = combined_update_design[training_positions[start:stop]]
+        candidate_train_chunk = candidate_train[start:stop]
+        candidate_update += candidate_train_chunk.T @ update_train_chunk
+        update_gram += update_train_chunk.T @ update_train_chunk
 
     validation_gram = np.zeros_like(candidate_update)
     for start in range(0, len(validation_positions), ROW_CHUNK_SIZE):
         positions = validation_positions[start:start + ROW_CHUNK_SIZE]
-        update_chunk = update_design[positions]
-        validation_gram += update_chunk.T @ update_chunk
+        update_validate_chunk = combined_update_design[positions]
+        validation_gram += update_validate_chunk.T @ update_validate_chunk
 
     return (
         np.ascontiguousarray(candidate_diagonal),
         np.ascontiguousarray(candidate_update.T),
-        np.ascontiguousarray(training_gram.T),
+        np.ascontiguousarray(update_gram.T),
         np.ascontiguousarray(validation_gram.T),
     )
 
@@ -183,25 +186,30 @@ def _response_statistics(
         target_slice: slice,
         training_rows: np.ndarray,
         validation_rows: np.ndarray,
-        candidate_design: np.ndarray,
-        update_design: np.ndarray,
+        candidate_train: np.ndarray,
+        combined_update_design: np.ndarray,
         training_positions: np.ndarray,
         validation_positions: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute q = A.T @ r and initial squared errors for target chunk."""
+    """Compute initial q_c, q_u, q_v and E_u, E_v for a target chunk.
+
+    At h = 0, r = y and these cross-products are also the transposes of the
+    report's target batches B_c, B_u, and B_v. Arrays are target-major for the
+    Cython solver, with shape (V_chunk, P).
+    """
     training_response = np.ascontiguousarray(y[target_slice][:, training_rows].T)
     validation_response = np.ascontiguousarray(y[target_slice][:, validation_rows].T)
-    candidate_q = np.ascontiguousarray((candidate_design.T @ training_response).T)
+    candidate_q = np.ascontiguousarray((candidate_train.T @ training_response).T)
     update_q = np.zeros_like(candidate_q)
     for start in range(0, len(training_positions), ROW_CHUNK_SIZE):
         stop = min(start + ROW_CHUNK_SIZE, len(training_positions))
-        update_chunk = update_design[training_positions[start:stop]]
-        update_q += (update_chunk.T @ training_response[start:stop]).T
+        update_train_chunk = combined_update_design[training_positions[start:stop]]
+        update_q += (update_train_chunk.T @ training_response[start:stop]).T
     validation_q = np.zeros_like(candidate_q)
     for start in range(0, len(validation_positions), ROW_CHUNK_SIZE):
         stop = min(start + ROW_CHUNK_SIZE, len(validation_positions))
-        update_chunk = update_design[validation_positions[start:stop]]
-        validation_q += (update_chunk.T @ validation_response[start:stop]).T
+        update_validate_chunk = combined_update_design[validation_positions[start:stop]]
+        validation_q += (update_validate_chunk.T @ validation_response[start:stop]).T
     training_error = np.ascontiguousarray(np.einsum("ij,ij->j", training_response, training_response))
     validation_error = np.ascontiguousarray(np.einsum("ij,ij->j", validation_response, validation_response))
     return candidate_q, update_q, validation_q, training_error, validation_error
@@ -254,8 +262,8 @@ def boosting_runs(
 
     for split_index, (training_segments, validation_segments, update_segments) in enumerate(zip(split_train, split_validate, split_train_and_validate)):
         start = perf_counter()
-        candidate_design, training_rows, coefficient_predictors, coefficient_lags = lagged_design(x, x_pads, training_segments, i_start_by_x, i_stop_by_x)
-        update_design, update_rows, update_predictors, update_lags = lagged_design(x, x_pads, update_segments, i_start_by_x, i_stop_by_x)
+        candidate_train, training_rows, coefficient_predictors, coefficient_lags = lagged_design(x, x_pads, training_segments, i_start_by_x, i_stop_by_x)
+        combined_update_design, update_rows, update_predictors, update_lags = lagged_design(x, x_pads, update_segments, i_start_by_x, i_stop_by_x)
         if not np.array_equal(coefficient_predictors, update_predictors) or not np.array_equal(coefficient_lags, update_lags):
             raise RuntimeError("candidate and update coefficient orders differ")
         validation_rows = rows_for_segments(validation_segments)
@@ -263,7 +271,7 @@ def boosting_runs(
         validation_positions = _subset_positions(update_rows, validation_rows)
         design_seconds += perf_counter() - start
         start = perf_counter()
-        statistics = _gram_statistics(candidate_design, update_design, training_positions, validation_positions)
+        statistics = _gram_statistics(candidate_train, combined_update_design, training_positions, validation_positions)
         gram_seconds += perf_counter() - start
 
         for target_start in range(0, n_targets, target_chunk_size):
@@ -275,8 +283,8 @@ def boosting_runs(
                 target_slice,
                 training_rows,
                 validation_rows,
-                candidate_design,
-                update_design,
+                candidate_train,
+                combined_update_design,
                 training_positions,
                 validation_positions,
             )

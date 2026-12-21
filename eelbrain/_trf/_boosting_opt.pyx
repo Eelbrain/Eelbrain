@@ -593,11 +593,11 @@ cdef void gram_apply_update(
         Py_ssize_t coordinate,
         double update,
         FLOAT64[:, ::1] candidate_update_rows,
-        FLOAT64[:, ::1] training_gram_rows,
+        FLOAT64[:, ::1] update_gram_rows,
         FLOAT64[:, ::1] validation_gram_rows,
         FLOAT64 *h,
         FLOAT64 *candidate_q,
-        FLOAT64 *training_q,
+        FLOAT64 *update_q,
         FLOAT64 *validation_q,
         double *training_error,
         double *validation_error,
@@ -605,9 +605,9 @@ cdef void gram_apply_update(
 ) noexcept nogil:
     """Apply one coefficient update to the Gram sufficient statistics.
 
-    In mathematical notation, q = A.T @ r and Q = A.T @ A. Changing
-    coefficient j by s changes q to q - s Q[:, j]. The matrices passed here
-    are Q.T in C-contiguous layout, so mathematical column j is accessed as
+    In mathematical notation, q = A.T @ r and G = A.T @ A. Changing
+    coefficient j by s changes q to q - s G[:, j]. The matrices passed here
+    are G.T in C-contiguous layout, so mathematical column j is accessed as
     contiguous row j.
 
     A candidate is evaluated with the training-only design A_c. Accepted
@@ -616,26 +616,26 @@ cdef void gram_apply_update(
     """
     cdef:
         Py_ssize_t index
-        double training_q_j = training_q[coordinate]
+        double update_q_j = update_q[coordinate]
         double validation_q_j = validation_q[coordinate]
 
     # Error updates must use q[j] from before the cross-product update.
-    training_error[0] += -2.0 * update * training_q_j + update * update * training_gram_rows[coordinate, coordinate]
+    training_error[0] += -2.0 * update * update_q_j + update * update * update_gram_rows[coordinate, coordinate]
     validation_error[0] += -2.0 * update * validation_q_j + update * update * validation_gram_rows[coordinate, coordinate]
     h[coordinate] += update
     for index in range(n_coefficients):
         candidate_q[index] -= update * candidate_update_rows[coordinate, index]
-        training_q[index] -= update * training_gram_rows[coordinate, index]
+        update_q[index] -= update * update_gram_rows[coordinate, index]
         validation_q[index] -= update * validation_gram_rows[coordinate, index]
 
 
 cdef BoostingRunResult * gram_boosting_run(
         FLOAT64[::1] candidate_diagonal,
         FLOAT64[:, ::1] candidate_update_rows,
-        FLOAT64[:, ::1] training_gram_rows,
+        FLOAT64[:, ::1] update_gram_rows,
         FLOAT64[:, ::1] validation_gram_rows,
         FLOAT64[::1] candidate_q_initial,
-        FLOAT64[::1] training_q_initial,
+        FLOAT64[::1] update_q_initial,
         FLOAT64[::1] validation_q_initial,
         double training_error,
         double validation_error,
@@ -646,7 +646,7 @@ cdef BoostingRunResult * gram_boosting_run(
         FLOAT64[::1] h,
         # Per-thread buffers
         FLOAT64 *candidate_q,
-        FLOAT64 *training_q,
+        FLOAT64 *update_q,
         FLOAT64 *validation_q,
         INT8 *predictor_active,
         Py_ssize_t n_predictors,
@@ -667,7 +667,7 @@ cdef BoostingRunResult * gram_boosting_run(
     for index in range(n_coefficients):
         h[index] = 0.0
         candidate_q[index] = candidate_q_initial[index]
-        training_q[index] = training_q_initial[index]
+        update_q[index] = update_q_initial[index]
         validation_q[index] = validation_q_initial[index]
     for index in range(n_predictors):
         predictor_active[index] = 1
@@ -719,7 +719,7 @@ cdef BoostingRunResult * gram_boosting_run(
                         break
                     for index in range(undo):
                         if step.delta:
-                            gram_apply_update(step.i_time, -step.delta, candidate_update_rows, training_gram_rows, validation_gram_rows, &h[0], candidate_q, training_q, validation_q, &training_error, &validation_error, n_coefficients)
+                            gram_apply_update(step.i_time, -step.delta, candidate_update_rows, update_gram_rows, validation_gram_rows, &h[0], candidate_q, update_q, validation_q, &training_error, &validation_error, n_coefficients)
                         step_j = step.previous
                         free(step)
                         step = step_j
@@ -728,7 +728,7 @@ cdef BoostingRunResult * gram_boosting_run(
                 break
 
         # For h_new = h + s e_j, the candidate squared error is
-        # E_new = E - 2 s q_c[j] + s**2 D_c[j]. Candidate order and tie
+        # E_new = E - 2 s q_c[j] + s**2 d_c[j]. Candidate order and tie
         # breaking are identical to generate_options() in the original solver.
         e_min = inf
         coordinate = -1
@@ -774,7 +774,7 @@ cdef BoostingRunResult * gram_boosting_run(
             step.delta = 0.0
             break
 
-        gram_apply_update(step.i_time, step.delta, candidate_update_rows, training_gram_rows, validation_gram_rows, &h[0], candidate_q, training_q, validation_q, &training_error, &validation_error, n_coefficients)
+        gram_apply_update(step.i_time, step.delta, candidate_update_rows, update_gram_rows, validation_gram_rows, &h[0], candidate_q, update_q, validation_q, &training_error, &validation_error, n_coefficients)
     else:
         return boosting_run_result(2, history)
 
@@ -792,10 +792,10 @@ cdef BoostingRunResult * gram_boosting_run(
 def gram_boosting_runs(
         FLOAT64[::1] candidate_diagonal,
         FLOAT64[:, ::1] candidate_update_rows,
-        FLOAT64[:, ::1] training_gram_rows,
+        FLOAT64[:, ::1] update_gram_rows,
         FLOAT64[:, ::1] validation_gram_rows,
         FLOAT64[:, ::1] candidate_q_initial,
-        FLOAT64[:, ::1] training_q_initial,
+        FLOAT64[:, ::1] update_q_initial,
         FLOAT64[:, ::1] validation_q_initial,
         FLOAT64[::1] training_error_initial,
         FLOAT64[::1] validation_error_initial,
@@ -819,24 +819,24 @@ def gram_boosting_runs(
         FLOAT64[:, ::1] hs = np.empty((n_targets, n_coefficients), dtype=np.float64)
         INT8[::1] failed = np.zeros(n_targets, dtype=np.int8)
         FLOAT64 *candidate_q
-        FLOAT64 *training_q
+        FLOAT64 *update_q
         FLOAT64 *validation_q
         INT8 *predictor_active
         BoostingRunResult *result
 
     with nogil, parallel(num_threads=num_threads):
         candidate_q = <FLOAT64 *> malloc(sizeof(FLOAT64) * n_coefficients)
-        training_q = <FLOAT64 *> malloc(sizeof(FLOAT64) * n_coefficients)
+        update_q = <FLOAT64 *> malloc(sizeof(FLOAT64) * n_coefficients)
         validation_q = <FLOAT64 *> malloc(sizeof(FLOAT64) * n_coefficients)
         predictor_active = <INT8 *> malloc(sizeof(INT8) * n_predictors)
 
         for target in prange(n_targets, schedule='guided'):
-            result = gram_boosting_run(candidate_diagonal, candidate_update_rows, training_gram_rows, validation_gram_rows, candidate_q_initial[target], training_q_initial[target], validation_q_initial[target], training_error_initial[target], validation_error_initial[target], coefficient_predictors, delta, mindelta, selective_stopping, hs[target], candidate_q, training_q, validation_q, predictor_active, n_predictors)
+            result = gram_boosting_run(candidate_diagonal, candidate_update_rows, update_gram_rows, validation_gram_rows, candidate_q_initial[target], update_q_initial[target], validation_q_initial[target], training_error_initial[target], validation_error_initial[target], coefficient_predictors, delta, mindelta, selective_stopping, hs[target], candidate_q, update_q, validation_q, predictor_active, n_predictors)
             failed[target] = result.failed
             free_history(result)
 
         free(candidate_q)
-        free(training_q)
+        free(update_q)
         free(validation_q)
         free(predictor_active)
 

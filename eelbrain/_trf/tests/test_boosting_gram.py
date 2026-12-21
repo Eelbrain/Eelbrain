@@ -25,32 +25,42 @@ def test_gram_statistics() -> None:
     i_start = np.array([-1, 0], dtype=np.int64)
     i_stop = np.array([2, 3], dtype=np.int64)
 
-    candidate_design, training_rows, _, _ = lagged_design(x, x_pads, training_segments, i_start, i_stop)
-    update_design, update_rows, _, _ = lagged_design(x, x_pads, update_segments, i_start, i_stop)
+    candidate_train, training_rows, _, _ = lagged_design(x, x_pads, training_segments, i_start, i_stop)
+    combined_update_design, update_rows, _, _ = lagged_design(x, x_pads, update_segments, i_start, i_stop)
     validation_rows = rows_for_segments(validation_segments)
     training_positions = _subset_positions(update_rows, training_rows)
     validation_positions = _subset_positions(update_rows, validation_rows)
-    candidate_diagonal, candidate_update_rows, training_gram_rows, validation_gram_rows = _gram_statistics(candidate_design, update_design, training_positions, validation_positions)
-    candidate_q, training_q, validation_q, training_error, validation_error = _response_statistics(y, slice(0, 1), training_rows, validation_rows, candidate_design, update_design, training_positions, validation_positions)
+    candidate_diagonal, candidate_update_rows, update_gram_rows, validation_gram_rows = _gram_statistics(candidate_train, combined_update_design, training_positions, validation_positions)
+    candidate_q, update_q, validation_q, training_error, validation_error = _response_statistics(y, slice(0, 1), training_rows, validation_rows, candidate_train, combined_update_design, training_positions, validation_positions)
 
     training_response = y[0, training_rows]
     validation_response = y[0, validation_rows]
-    update_training = update_design[training_positions]
-    update_validation = update_design[validation_positions]
-    for coordinate in range(candidate_design.shape[1]):
+    update_train = combined_update_design[training_positions]
+    update_validate = combined_update_design[validation_positions]
+
+    # Lock the report-to-code mapping, including the transposed row storage.
+    assert_allclose(candidate_diagonal, np.diag(candidate_train.T @ candidate_train))
+    assert_allclose(candidate_update_rows, (candidate_train.T @ update_train).T)
+    assert_allclose(update_gram_rows, (update_train.T @ update_train).T)
+    assert_allclose(validation_gram_rows, (update_validate.T @ update_validate).T)
+    assert_allclose(candidate_q, (candidate_train.T @ training_response[:, None]).T)
+    assert_allclose(update_q, (update_train.T @ training_response[:, None]).T)
+    assert_allclose(validation_q, (update_validate.T @ validation_response[:, None]).T)
+
+    for coordinate in range(candidate_train.shape[1]):
         for step in (-0.05, 0.05):
-            direct_error = np.sum((training_response - step * candidate_design[:, coordinate]) ** 2)
+            direct_error = np.sum((training_response - step * candidate_train[:, coordinate]) ** 2)
             gram_error = training_error[0] - 2 * step * candidate_q[0, coordinate] + step**2 * candidate_diagonal[coordinate]
             assert_allclose(gram_error, direct_error, atol=1e-14, rtol=1e-14)
 
     coordinate = 2
     step = -0.05
-    updated_training_residual = training_response - step * update_training[:, coordinate]
-    updated_validation_residual = validation_response - step * update_validation[:, coordinate]
-    assert_allclose(candidate_q[0] - step * candidate_update_rows[coordinate], candidate_design.T @ updated_training_residual, atol=1e-14)
-    assert_allclose(training_q[0] - step * training_gram_rows[coordinate], update_training.T @ updated_training_residual, atol=1e-14)
-    assert_allclose(validation_q[0] - step * validation_gram_rows[coordinate], update_validation.T @ updated_validation_residual, atol=1e-14)
-    assert_allclose(training_error[0] - 2 * step * training_q[0, coordinate] + step**2 * training_gram_rows[coordinate, coordinate], updated_training_residual @ updated_training_residual, atol=1e-14)
+    updated_training_residual = training_response - step * update_train[:, coordinate]
+    updated_validation_residual = validation_response - step * update_validate[:, coordinate]
+    assert_allclose(candidate_q[0] - step * candidate_update_rows[coordinate], candidate_train.T @ updated_training_residual, atol=1e-14)
+    assert_allclose(update_q[0] - step * update_gram_rows[coordinate], update_train.T @ updated_training_residual, atol=1e-14)
+    assert_allclose(validation_q[0] - step * validation_gram_rows[coordinate], update_validate.T @ updated_validation_residual, atol=1e-14)
+    assert_allclose(training_error[0] - 2 * step * update_q[0, coordinate] + step**2 * update_gram_rows[coordinate, coordinate], updated_training_residual @ updated_training_residual, atol=1e-14)
     assert_allclose(validation_error[0] - 2 * step * validation_q[0, coordinate] + step**2 * validation_gram_rows[coordinate, coordinate], updated_validation_residual @ updated_validation_residual, atol=1e-14)
 
 
