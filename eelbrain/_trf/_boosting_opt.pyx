@@ -308,7 +308,12 @@ cdef BoostingRunResult * boosting_run(
     # pre-assign iterators
     for i_step in range(999999):
         # evaluate current h
-        e_test = error_for_indexes_c(y_error, split_validate, error)
+        # Halving delta leaves the model at the previous history entry. In
+        # particular, undoing a step can leave roundoff in the residual.
+        if step.previous != NULL and step.delta == 0:
+            e_test = step.previous.e_test
+        else:
+            e_test = error_for_indexes_c(y_error, split_validate, error)
         step.e_test = e_test
 
         # evaluate stopping conditions
@@ -316,7 +321,7 @@ cdef BoostingRunResult * boosting_run(
             # print(' ', e_test, '<', best_test_error)
             best_test_error = e_test
             best_step_i = step.i_step
-        elif e_test > step.previous[0].e_test and i_step >= 2:
+        elif i_step >= 2 and step.delta != 0 and e_test > step.previous[0].e_test:
             step_j = step.previous
             if selective_stopping:
                 undo = 1
@@ -587,3 +592,262 @@ def boosting_fit(
         step = step.previous
     free_history(result)
     return np.asarray(h), out
+
+
+cdef void gram_apply_update(
+        Py_ssize_t coordinate,
+        double update,
+        FLOAT64[:, ::1] candidate_update_rows,
+        FLOAT64[:, ::1] update_gram_rows,
+        FLOAT64[:, ::1] validation_gram_rows,
+        FLOAT64 *h,
+        FLOAT64 *candidate_q,
+        FLOAT64 *update_q,
+        FLOAT64 *validation_q,
+        double *training_error,
+        double *validation_error,
+        Py_ssize_t n_coefficients,
+) noexcept nogil:
+    """Apply one coefficient update to the Gram sufficient statistics.
+
+    In mathematical notation, q = A.T @ r and G = A.T @ A. Changing
+    coefficient j by s changes q to q - s G[:, j]. The matrices passed here
+    are G.T in C-contiguous layout, so mathematical column j is accessed as
+    contiguous row j.
+
+    A candidate is evaluated with the training-only design A_c. Accepted
+    updates use A_u for the residual and A_v for validation; these designs can
+    differ at cross-validation segment boundaries.
+    """
+    cdef:
+        Py_ssize_t index
+        double update_q_j = update_q[coordinate]
+        double validation_q_j = validation_q[coordinate]
+
+    # Error updates must use q[j] from before the cross-product update.
+    training_error[0] += -2.0 * update * update_q_j + update * update * update_gram_rows[coordinate, coordinate]
+    validation_error[0] += -2.0 * update * validation_q_j + update * update * validation_gram_rows[coordinate, coordinate]
+    h[coordinate] += update
+    for index in range(n_coefficients):
+        candidate_q[index] -= update * candidate_update_rows[coordinate, index]
+        update_q[index] -= update * update_gram_rows[coordinate, index]
+        validation_q[index] -= update * validation_gram_rows[coordinate, index]
+
+
+cdef BoostingRunResult * gram_boosting_run(
+        FLOAT64[::1] candidate_diagonal,
+        FLOAT64[:, ::1] candidate_update_rows,
+        FLOAT64[:, ::1] update_gram_rows,
+        FLOAT64[:, ::1] validation_gram_rows,
+        FLOAT64[::1] candidate_q_initial,
+        FLOAT64[::1] update_q_initial,
+        FLOAT64[::1] validation_q_initial,
+        double training_error,
+        double validation_error,
+        INT64[::1] coefficient_predictors,
+        double delta,
+        double mindelta,
+        int selective_stopping,
+        FLOAT64[::1] h,
+        # Per-thread buffers
+        FLOAT64 *candidate_q,
+        FLOAT64 *update_q,
+        FLOAT64 *validation_q,
+        INT8 *predictor_active,
+        Py_ssize_t n_predictors,
+) noexcept nogil:
+    """Fit one target using Gram statistics and the original state machine."""
+    cdef:
+        Py_ssize_t n_coefficients = candidate_diagonal.shape[0]
+        Py_ssize_t n_predictors_active = n_predictors
+        Py_ssize_t coordinate, index, i_step, undo
+        Py_ssize_t best_step_i = -1
+        int direction, n_bad
+        double best_validation_error = inf
+        double e_add, e_sub, e_new, e_min, quadratic, update
+        BoostingStep *step
+        BoostingStep *step_j
+        BoostingStep *history
+
+    for index in range(n_coefficients):
+        h[index] = 0.0
+        candidate_q[index] = candidate_q_initial[index]
+        update_q[index] = update_q_initial[index]
+        validation_q[index] = validation_q_initial[index]
+    for index in range(n_predictors):
+        predictor_active[index] = 1
+
+    # The initial history entry mirrors boosting_run(): step -1 represents the
+    # zero kernel and is not considered a fitted model for failure reporting.
+    step = <BoostingStep *> malloc(sizeof(BoostingStep))
+    step.previous = NULL
+    step.i_step = -1
+    step.i_stim = -1
+    step.i_time = -1
+    step.delta = 0.0
+    step.e_train = training_error
+    history = step
+
+    for i_step in range(999999):
+        if step.previous != NULL and step.delta == 0:
+            validation_error = step.previous.e_test
+        step.e_test = validation_error
+
+        # Preserve the validation stopping and selective rollback semantics of
+        # boosting_run(), including strict comparisons and traversal order.
+        if validation_error < best_validation_error:
+            best_validation_error = validation_error
+            best_step_i = step.i_step
+        elif i_step >= 2 and step.delta != 0 and validation_error > step.previous[0].e_test:
+            step_j = step.previous
+            if selective_stopping:
+                undo = 1
+                if selective_stopping > 1:
+                    n_bad = 1
+                    while True:
+                        undo += 1
+                        if step_j.i_stim == step.i_stim:
+                            if step_j.e_test > step_j.previous[0].e_test:
+                                n_bad += 1
+                                if n_bad == selective_stopping:
+                                    break
+                            else:
+                                undo = 0
+                                break
+                        step_j = step_j.previous
+                        if step_j == NULL or step_j.e_test > validation_error:
+                            undo = 0
+                            break
+
+                if undo:
+                    predictor_active[step.i_stim] = 0
+                    n_predictors_active -= 1
+                    if n_predictors_active == 0:
+                        break
+                    for index in range(undo):
+                        if step.delta:
+                            gram_apply_update(step.i_time, -step.delta, candidate_update_rows, update_gram_rows, validation_gram_rows, &h[0], candidate_q, update_q, validation_q, &training_error, &validation_error, n_coefficients)
+                        step_j = step.previous
+                        free(step)
+                        step = step_j
+                    history = step
+            elif i_step > 10 and validation_error > step_j.previous[0].e_test:
+                break
+
+        # For h_new = h + s e_j, the candidate squared error is
+        # E_new = E - 2 s q_c[j] + s**2 d_c[j]. Candidate order and tie
+        # breaking are identical to generate_options() in the original solver.
+        e_min = inf
+        coordinate = -1
+        direction = 0
+        for index in range(n_coefficients):
+            if predictor_active[coefficient_predictors[index]] == 0:
+                continue
+            quadratic = delta * delta * candidate_diagonal[index]
+            e_add = training_error - 2.0 * delta * candidate_q[index] + quadratic
+            e_sub = training_error + 2.0 * delta * candidate_q[index] + quadratic
+            if e_add > e_sub:
+                e_new = e_sub
+                update = -delta
+            else:
+                e_new = e_add
+                update = delta
+            if e_new < e_min:
+                e_min = e_new
+                coordinate = index
+                direction = 1 if update > 0 else -1
+
+        step = <BoostingStep *> malloc(sizeof(BoostingStep))
+        step.previous = history
+        step.i_step = i_step
+        step.i_stim = coefficient_predictors[coordinate]
+        step.i_time = coordinate
+        step.delta = delta * direction
+        step.e_test = history.e_test
+        step.e_train = e_min
+        history = step
+
+        if step.e_train > step.previous.e_train:
+            step.e_train = step.previous.e_train
+            step.delta = 0.0
+            step.i_stim = -1
+            step.i_time = -1
+            delta *= 0.5
+            if delta >= mindelta:
+                continue
+            break
+
+        if step.delta == -step.previous.delta and step.i_time == step.previous.i_time:
+            step.delta = 0.0
+            break
+
+        gram_apply_update(step.i_time, step.delta, candidate_update_rows, update_gram_rows, validation_gram_rows, &h[0], candidate_q, update_q, validation_q, &training_error, &validation_error, n_coefficients)
+    else:
+        return boosting_run_result(2, history)
+
+    # As in boosting_run(), restore the kernel at the best validation step.
+    # The sufficient statistics are no longer needed, so only h is rolled back.
+    if best_step_i > -1:
+        while step.i_step > best_step_i:
+            if step.delta:
+                h[step.i_time] -= step.delta
+            step = step.previous
+        return boosting_run_result(0, history)
+    return boosting_run_result(1, history)
+
+
+def gram_boosting_runs(
+        FLOAT64[::1] candidate_diagonal,
+        FLOAT64[:, ::1] candidate_update_rows,
+        FLOAT64[:, ::1] update_gram_rows,
+        FLOAT64[:, ::1] validation_gram_rows,
+        FLOAT64[:, ::1] candidate_q_initial,
+        FLOAT64[:, ::1] update_q_initial,
+        FLOAT64[:, ::1] validation_q_initial,
+        FLOAT64[::1] training_error_initial,
+        FLOAT64[::1] validation_error_initial,
+        INT64[::1] coefficient_predictors,
+        double delta,
+        double mindelta,
+        int selective_stopping,
+        int num_threads,
+):
+    """Fit independent L2 targets from shared Gram statistics.
+
+    All arrays use FP64. Matrices ending in ``_rows`` store the transpose of
+    the corresponding mathematical product in C-contiguous order. Response
+    cross-products have shape ``(n_targets, n_coefficients)``.
+    """
+    cdef:
+        Py_ssize_t n_targets = candidate_q_initial.shape[0]
+        Py_ssize_t n_coefficients = candidate_diagonal.shape[0]
+        Py_ssize_t n_predictors = np.max(coefficient_predictors) + 1
+        Py_ssize_t target
+        FLOAT64[:, ::1] hs = np.empty((n_targets, n_coefficients), dtype=np.float64)
+        INT8[::1] failed = np.zeros(n_targets, dtype=np.int8)
+        FLOAT64 *candidate_q
+        FLOAT64 *update_q
+        FLOAT64 *validation_q
+        INT8 *predictor_active
+        BoostingRunResult *result
+
+    with nogil, parallel(num_threads=num_threads):
+        candidate_q = <FLOAT64 *> malloc(sizeof(FLOAT64) * n_coefficients)
+        update_q = <FLOAT64 *> malloc(sizeof(FLOAT64) * n_coefficients)
+        validation_q = <FLOAT64 *> malloc(sizeof(FLOAT64) * n_coefficients)
+        predictor_active = <INT8 *> malloc(sizeof(INT8) * n_predictors)
+
+        for target in prange(n_targets, schedule='guided'):
+            result = gram_boosting_run(candidate_diagonal, candidate_update_rows, update_gram_rows, validation_gram_rows, candidate_q_initial[target], update_q_initial[target], validation_q_initial[target], training_error_initial[target], validation_error_initial[target], coefficient_predictors, delta, mindelta, selective_stopping, hs[target], candidate_q, update_q, validation_q, predictor_active, n_predictors)
+            failed[target] = result.failed
+            free_history(result)
+
+        free(candidate_q)
+        free(update_q)
+        free(validation_q)
+        free(predictor_active)
+
+    failed_array = np.asarray(failed)
+    if np.any(failed_array == 2):
+        raise RuntimeError("Boosting: maximum number of iterations exceeded")
+    return np.asarray(hs), failed_array.astype(bool)
