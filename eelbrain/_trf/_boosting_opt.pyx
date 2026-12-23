@@ -308,7 +308,12 @@ cdef BoostingRunResult * boosting_run(
     # pre-assign iterators
     for i_step in range(999999):
         # evaluate current h
-        e_test = error_for_indexes_c(y_error, split_validate, error)
+        # Halving delta leaves the model at the previous history entry. In
+        # particular, undoing a step can leave roundoff in the residual.
+        if step.previous != NULL and step.delta == 0:
+            e_test = step.previous.e_test
+        else:
+            e_test = error_for_indexes_c(y_error, split_validate, error)
         step.e_test = e_test
 
         # evaluate stopping conditions
@@ -316,7 +321,7 @@ cdef BoostingRunResult * boosting_run(
             # print(' ', e_test, '<', best_test_error)
             best_test_error = e_test
             best_step_i = step.i_step
-        elif e_test > step.previous[0].e_test and i_step >= 2:
+        elif i_step >= 2 and step.delta != 0 and e_test > step.previous[0].e_test:
             step_j = step.previous
             if selective_stopping:
                 undo = 1
@@ -684,6 +689,8 @@ cdef BoostingRunResult * gram_boosting_run(
     history = step
 
     for i_step in range(999999):
+        if step.previous != NULL and step.delta == 0:
+            validation_error = step.previous.e_test
         step.e_test = validation_error
 
         # Preserve the validation stopping and selective rollback semantics of
@@ -691,7 +698,7 @@ cdef BoostingRunResult * gram_boosting_run(
         if validation_error < best_validation_error:
             best_validation_error = validation_error
             best_step_i = step.i_step
-        elif validation_error > step.previous[0].e_test and i_step >= 2:
+        elif i_step >= 2 and step.delta != 0 and validation_error > step.previous[0].e_test:
             step_j = step.previous
             if selective_stopping:
                 undo = 1
