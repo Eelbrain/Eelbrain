@@ -184,6 +184,11 @@ functions. See also :class:`NDVar` methods.
 Temporal Response Functions
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+.. toctree::
+   :maxdepth: 1
+
+   gram-boosting
+
 .. autosummary::
    :toctree: generated
 

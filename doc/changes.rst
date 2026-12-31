@@ -93,6 +93,10 @@ New in 0.43
 
 * Boosting:
 
+  - New optional ``backend='gram'`` for :func:`boosting` with squared L2 loss.
+    The default remains the original solver. The Gram backend shares
+    predictor-only statistics across response targets and can accelerate long,
+    multi-target fits at the cost of ``O(P**2)`` memory and additional setup.
   - API change: new defaults for cross-validation in :func:`boosting`
     (``test=1, partitions=5, split='time'``; see :ref:`exa-data_split`).
     To restore the previous TRF estimation, use ``test=0, partitions=10``

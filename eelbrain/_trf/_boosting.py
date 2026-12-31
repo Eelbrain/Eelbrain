@@ -44,7 +44,7 @@ from ._fit_metrics import get_evaluators
 from . import _boosting_opt as opt
 
 
-BOOSTING_VERSION: int = 6
+BOOSTING_VERSION: int = 7
 
 
 def to_array(ndvar: NDVar | tuple[NDVar, ...] | float) -> np.ndarray:
@@ -123,6 +123,9 @@ class BoostingResult(PickleableDataClass):
         As ``r``, the Spearman rank correlation.
     error
         The error evaluation method used.
+    backend
+        Solver backend used for coefficient fitting (``'original'`` or
+        ``'gram'``).
     residual : float | NDVar
         The residual of the final result
 
@@ -195,6 +198,7 @@ class BoostingResult(PickleableDataClass):
           - 3: Cython based convolution (Eelbrain 0.40)
           - 5: Delta-halving steps compare against the current training error; kernel time axis on the sample grid (Eelbrain 0.43; version 4 was only used during development)
           - 6: ``basis`` applied to each case separately (Eelbrain 0.43)
+          - 7: Delta-halving steps retain the validation error of the unchanged kernel after rollback.
 
     execution_context
         Information on the context in which the model was estimated (see
@@ -262,9 +266,10 @@ class BoostingResult(PickleableDataClass):
     train_r_l1: NDVar = None
     partition_results: list[BoostingResult] = None
     # store the version of the boosting algorithm with which model was fit
-    version: int = 18  # file format (updates when re-saving)
+    version: int = 19  # file format (updates when re-saving)
     algorithm_version: int = -1  # do not change when re-saving
     execution_context: ExecutionContext | tuple[ExecutionContext, ...] = None  # do not change when re-saving
+    backend: Literal['original', 'gram'] = 'original'
     # debug parameters
     y_pred: NDVar = None
     fit: Boosting = None
@@ -319,6 +324,8 @@ class BoostingResult(PickleableDataClass):
                     contexts = tuple(dict.fromkeys(ExecutionContext._from_legacy(c) for c in context if c is not None))
                     state['execution_context'] = contexts[0] if len(contexts) == 1 else contexts
             # version 18: nested splits (flat splits are converted in Splits.__setstate__)
+            if version < 19:
+                state['backend'] = 'original'
         PickleableDataClass.__setstate__(self, state)
 
     def __repr__(self):
@@ -351,6 +358,10 @@ class BoostingResult(PickleableDataClass):
                 if self.splits is None or self.splits.scheme == param.default:
                     continue
                 value = repr(self.splits.scheme)
+            elif name == 'backend':
+                if self.backend == param.default:
+                    continue
+                value = repr(self.backend)
             elif name == 'model':
                 if self.splits is None or self.splits.model is None:
                     continue
@@ -868,6 +879,7 @@ class Boosting:
     error = None
     delta = None
     mindelta = None
+    backend = 'original'
     # timing
     t_fit_start = None
     t_fit_done = None
@@ -878,6 +890,7 @@ class Boosting:
     split_results = None
     # eval result
     y_pred = None
+    gram_timing = None
 
     def __init__(
             self,
@@ -904,12 +917,17 @@ class Boosting:
             error: str = 'l1',
             delta: float = 0.005,  # coordinate search step
             mindelta: float = None,  # narrow search by reducing delta until reaching mindelta
+            backend: Literal['original', 'gram'] = 'original',
     ):
         self.data.check_data()
         if (self.data.x.mean is None) != (self.data.y.mean is None):
             raise ValueError("data with only x or only y normalized: boosting requires both or neither (see DeconvolutionData.normalize())")
         if error not in ('l1', 'l2'):
             raise ValueError(f"{error=}")
+        if backend not in ('original', 'gram'):
+            raise ValueError(f"{backend=}: needs to be 'original' or 'gram'")
+        if backend == 'gram' and error != 'l2':
+            raise ValueError("backend='gram' only supports squared L2 loss (error='l2')")
         error_id = int(error[1])
         if delta <= 0:
             raise ValueError(f"{delta=}: needs to be positive")
@@ -923,6 +941,8 @@ class Boosting:
         self.error = error
         self.delta = delta
         self.mindelta = mindelta
+        self.backend = backend
+        self.gram_timing = None
         # TRF extent in indices, per predictor and per row of x
         n_xs = [block.n_rows for block in self.data.x.blocks]
         tstep = self.data.time.tstep
@@ -952,11 +972,16 @@ class Boosting:
 
         # boosting: one run per leaf split
         runs = self.splits.leaves
-        train = package_splits([split.train for _, split in runs])
-        validate = package_splits([split.reserved for _, split in runs])
-        train_and_validate = package_splits([split.train_and_reserved for _, split in runs])
         self.n_workers = num_threads = CONFIG['n_workers']
-        self.hs, hs_failed = opt.boosting_runs(self.data.y.flat, self.data.x.flat, self.data.x.pads, train, validate, train_and_validate, i_start_by_x, i_stop_by_x, delta, mindelta_, error_id, selective_stopping, num_threads)
+        train = [split.train for _, split in runs]
+        validate = [split.reserved for _, split in runs]
+        train_and_validate = [split.train_and_reserved for _, split in runs]
+        if backend == 'original':
+            self.hs, hs_failed = opt.boosting_runs(self.data.y.flat, self.data.x.flat, self.data.x.pads, package_splits(train), package_splits(validate), package_splits(train_and_validate), i_start_by_x, i_stop_by_x, delta, mindelta_, error_id, selective_stopping, num_threads)
+        else:
+            from ._boosting_gram import boosting_runs as gram_boosting_runs
+
+            self.hs, hs_failed, self.gram_timing = gram_boosting_runs(self.data.y.flat, self.data.x.flat, self.data.x.pads, train, validate, train_and_validate, i_start_by_x, i_stop_by_x, delta, mindelta_, selective_stopping, num_threads, return_timing=True)
         self.split_results = [SplitResult(i, split, top_split, h_failed) for i, ((top_split, split), h_failed) in enumerate(zip(runs, hs_failed))]
 
         self.t_fit_done = time.time()
@@ -1145,7 +1170,7 @@ class Boosting:
                     h_i, self._get_h_failed(partition),
                     self.data.basis, self.data.basis_window, None,
                     int(np.sum(split.reserved[:, 1] - split.reserved[:, 0])), y_block.info, y_block.dims,
-                    algorithm_version=BOOSTING_VERSION, execution_context=execution_context,
+                    algorithm_version=BOOSTING_VERSION, execution_context=execution_context, backend=self.backend,
                     i_test=split.i_reserved if cross_fit else None, i_validate=None if cross_fit else split.i_reserved, **evaluations_i)
                 partition_results_list.append(result)
         else:
@@ -1162,7 +1187,7 @@ class Boosting:
             # advanced data properties
             n_samples, y_block.info, y_block.dims,
             partition_results=partition_results_list,
-            algorithm_version=BOOSTING_VERSION, execution_context=execution_context,
+            algorithm_version=BOOSTING_VERSION, execution_context=execution_context, backend=self.backend,
             i_test=i_test, **evaluations)
 
 
@@ -1179,6 +1204,7 @@ def boosting(
         basis: float = 0,
         basis_window: str = 'hamming',
         *,
+        backend: Literal['original', 'gram'] = 'original',
         partitions: int | None = 5,
         split: Literal['case', 'time', 'within-case'] | None = 'time',
         scheme: Literal['k-fold', 'walk-forward'] = 'k-fold',
@@ -1241,6 +1267,19 @@ def boosting(
     basis_window
         Basis window (see :func:`scipy.signal.get_window` for options; default
         is ``'hamming'``).
+    backend
+        Solver used for coefficient fitting. ``'original'`` (default) scans
+        the residual time series for every candidate. ``'gram'`` is an
+        optional squared-L2 backend that precomputes lagged-design Gram
+        statistics and then evaluates each candidate independently of the
+        number of time samples. The two backends implement the same boosting
+        and stopping rules in exact arithmetic, but floating-point operation
+        order can lead to different paths for nearly tied candidates.
+
+        The Gram backend trades setup time and ``O(P**2)`` memory for faster
+        iterations, where ``P`` is the number of predictor-lag coefficients.
+        It is most useful for long time series, many response targets, and
+        moderate ``P``; it is not necessarily faster for small fits.
     partitions
         Number of partitions (*k*) for cross-validation (default 5).
         The cross-validation parameters (``partitions``, ``split``,
@@ -1334,6 +1373,10 @@ def boosting(
         Computation in Neural Systems, 18(3), 191-212.
         `10.1080/09548980701609235 <https://doi.org/10.1080/09548980701609235>`_.
     """
+    if backend not in ('original', 'gram'):
+        raise ValueError(f"{backend=}: needs to be 'original' or 'gram'")
+    if backend == 'gram' and error != 'l2':
+        raise ValueError("backend='gram' only supports squared L2 loss (error='l2')")
     # scale_data
     if isinstance(scale_data, bool):
         scale_in_place = False
@@ -1357,7 +1400,7 @@ def boosting(
     splits = split_data(dec_data.segments, tstep=dec_data.time.tstep, partitions=partitions, split=split, scheme=scheme, validate=validate, test=test, model=model, min_section=min_section, data=data)
 
     fit = Boosting(dec_data, splits)
-    fit.fit(tstart, tstop, selective_stopping, error, delta, mindelta)
+    fit.fit(tstart, tstop, selective_stopping, error, delta, mindelta, backend)
     return fit.evaluate_fit(debug=debug, partition_results=partition_results)
 
 
