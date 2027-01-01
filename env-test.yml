@@ -21,7 +21,7 @@ dependencies:
 - appnope
 - psutil
 # mne-python (mne-base = core only, without heavy optional deps like vtk/pyvista/numba)
-- mne-base >= 1
+- mne-base >= 1  # TODO: >= 1.14 once released (plot.brain needs its offscreen 3D backend)
 - h5py
 - h5io  # for mne.SourceMorph.save()
 - pandas
@@ -44,6 +44,9 @@ dependencies:
 - pingouin >= 0.6.0  # breaking API used in tests
 # neuroimaging
 - nibabel >= 2.5
+- pyvista >= 0.44
+- vtk >= 9.4
+- imageio-ffmpeg
 - dipy >= 0.10.1
 - nilearn >= 0.10.4
 - mne-bids >= 0.17
